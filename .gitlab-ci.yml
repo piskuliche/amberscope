@@ -1,0 +1,43 @@
+stages:
+  - test
+  - publish
+
+variables:
+  UV_VERSION: "0.5"
+  PYTHON_VERSION: "3.12"
+  BASE_LAYER: bookworm-slim
+  UV_LINK_MODE: copy
+  TWINE_USERNAME: gitlab-ci-token
+  TWINE_PASSWORD: "$CI_JOB_TOKEN"
+
+before_script:
+  - apt-get update -y
+  - apt-get install -y git
+
+lint:
+  stage: test
+  image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-$BASE_LAYER
+  script:
+    - uv venv
+    - source .venv/bin/activate
+    - uv pip install "ruff>=0.12.8"
+    - ruff check src tests
+    - ruff format --check src tests
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: always
+
+publish:
+  stage: publish
+  image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-$BASE_LAYER
+  script:
+    - uv venv
+    - source .venv/bin/activate
+    - uv pip install hatch twine
+    - export PACKAGE_VERSION=$(hatch version)
+    - test "$CI_COMMIT_TAG" = "$PACKAGE_VERSION" || (printf 'Tag %s does not match built package version %s\n' "$CI_COMMIT_TAG" "$PACKAGE_VERSION" && exit 1)
+    - hatch build
+    - twine upload --repository-url ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/pypi dist/*
+  rules:
+    - if: $CI_COMMIT_TAG

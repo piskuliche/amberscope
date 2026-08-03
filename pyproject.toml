@@ -1,0 +1,83 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "amberscope"
+dynamic = ["version"]
+description = 'Trajectory analysis worknodes, artifacts, and flows built on top of amberstudio'
+readme = "README.rst"
+requires-python = ">=3.10"
+license = "MIT"
+keywords = []
+authors = [
+    { name = "pgbarletta", email = "pbarletta@gmail.com" },
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+# TODO: pin >= the amberstudio tag that removes these nodes. An amberstudio that
+# still defines ProteinLigandContacts et al. crashes at import next to amberscope
+# because WorkNodeRegistryMeta/ArtifactRegistry reject duplicate class names.
+dependencies = [
+    "amberstudio",
+]
+
+[project.optional-dependencies]
+analysis = ["prolif", "plotly", "matplotlib"]
+watpocket = ["watpocket>0.1.6"]
+dev = ["scipy-stubs", "ruff>=0.12.8", "pytest", "pytest-xdist", "mypy>=1.0.0"]
+
+all = ["amberscope[analysis,watpocket,dev]"]
+
+[project.urls]
+Documentation = "https://github.com/ATTMOS/amberscope#readme"
+Issues = "https://github.com/ATTMOS/amberscope/issues"
+Source = "https://github.com/ATTMOS/amberscope"
+
+[tool.hatch.build]
+packages = ["src/amberscope"]
+
+[tool.hatch.envs.types]
+extra-dependencies = [
+    "mypy>=1.0.0",
+]
+[tool.hatch.envs.types.scripts]
+check = "mypy --install-types --non-interactive {args:src/amberscope tests}"
+
+[tool.coverage.run]
+source_pkgs = ["amberscope", "tests"]
+branch = true
+parallel = true
+
+[tool.coverage.paths]
+amberscope = ["src/amberscope", "*/amberscope/src/amberscope"]
+tests = ["tests", "*/amberscope/tests"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "no cov",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.mypy]
+exclude = [
+    "^daux/",
+]
+
+[tool.ruff]
+extend-exclude = [
+    "daux/**",
+]

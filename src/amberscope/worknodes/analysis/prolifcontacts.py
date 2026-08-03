@@ -1,0 +1,226 @@
+import logging
+import warnings
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import MDAnalysis as mda
+
+import pandas as pd
+
+try:
+    import prolif
+except ImportError:
+    prolif = None
+
+from amberstudio.artifacts import ArtifactContainer, BaseTopologyFile, BaseTrajectoryFile
+from amberstudio.primitives import dirpath_t, filepath_t
+from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
+
+from amberscope.artifacts.analysis import ProLIFContactsCSVFile, ProLIFLigNetworkHTML
+
+__all__ = (
+    "ProteinLigandContacts",
+    "_load_prolif_contacts_dataframe",
+    "_prolif_contacts_to_long_dataframe",
+)
+
+
+def _load_prolif_contacts_dataframe(filepath: Path):
+    """Read a ProLIF CSV using the four-level column structure it is written with."""
+    dataframe = pd.read_csv(filepath, header=[0, 1, 2, 3], index_col=0)
+    dataframe.index.name = "frame"
+    return dataframe
+
+
+def _prolif_contacts_to_long_dataframe(filepath: Path):
+    """Expand a wide ProLIF table into one boolean contact row per frame."""
+    dataframe = _load_prolif_contacts_dataframe(filepath).fillna(0)
+    present = dataframe.astype(bool)
+    long_df = present.stack(list(range(present.columns.nlevels))).reset_index()
+    long_df.columns = ["frame", "ligand", "protein", "interaction", "atoms", "present"]
+    long_df["present"] = long_df["present"].astype(bool)
+    return long_df
+
+
+@worknodehelper(
+    file_exists=True,
+    input_artifact_types=(BaseTopologyFile, BaseTrajectoryFile),
+    output_artifact_types=(ProLIFContactsCSVFile, ProLIFLigNetworkHTML),
+    enforce_output_types=False,
+)
+class ProteinLigandContacts(BaseSingleWorkNode):
+    """Fingerprint protein-ligand interactions with ProLIF."""
+
+    def __init__(
+        self,
+        wnid: str,
+        *args,
+        ligand_selection: str = "resname LIG",
+        protein_selection: str = "protein",
+        interactions: Optional[list[str]] = None,
+        start: Optional[int] = None,
+        stop: Optional[int] = None,
+        step: int = 1,
+        n_jobs: Optional[int] = None,
+        parallel_strategy: Optional[Literal["chunk", "queue"]] = None,
+        write_lignetwork_html: bool = True,
+        lignetwork_kind: Literal["aggregate", "frame"] = "aggregate",
+        lignetwork_frame: int = 0,
+        lignetwork_display_all: bool = False,
+        lignetwork_threshold: float = 0.3,
+        lignetwork_width: str = "100%",
+        lignetwork_height: str = "500px",
+        lignetwork_fontsize: int = 20,
+        lignetwork_show_interaction_data: bool = False,
+        **kwargs,
+    ) -> None:
+        requested_min_cores = kwargs.get("min_cores", 1)
+        super().__init__(wnid=wnid, *args, **kwargs)
+        node_logger = self.node_logger or logging.getLogger(__name__)
+        if prolif is None:
+            err_msg = "prolif is not installed. Cannot use this worknode."
+            node_logger.error(err_msg)
+            raise ImportError(err_msg)
+        if step < 1:
+            err_msg = f"step must be >= 1. Got: {step}"
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+        if n_jobs is not None and n_jobs < 1:
+            err_msg = f"n_jobs must be >= 1 or None. Got: {n_jobs}"
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+        if n_jobs is not None and "min_cores" in kwargs and n_jobs != requested_min_cores:
+            err_msg = (
+                "ProteinLigandContacts received conflicting CPU settings: "
+                f"min_cores={requested_min_cores} and n_jobs={n_jobs}. Set one or make them equal."
+            )
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+        if parallel_strategy not in (None, "chunk", "queue"):
+            err_msg = f"parallel_strategy must be one of None, 'chunk', or 'queue'. Got: {parallel_strategy}"
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+        if lignetwork_kind not in ("aggregate", "frame"):
+            err_msg = f"lignetwork_kind must be 'aggregate' or 'frame'. Got: {lignetwork_kind}"
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+        if lignetwork_frame < 0:
+            err_msg = f"lignetwork_frame must be >= 0. Got: {lignetwork_frame}"
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+        if not 0.0 <= lignetwork_threshold <= 1.0:
+            err_msg = f"lignetwork_threshold must be between 0 and 1. Got: {lignetwork_threshold}"
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+        if lignetwork_fontsize < 1:
+            err_msg = f"lignetwork_fontsize must be >= 1. Got: {lignetwork_fontsize}"
+            node_logger.error(err_msg)
+            raise ValueError(err_msg)
+
+        self.ligand_selection = ligand_selection
+        self.protein_selection = protein_selection
+        self.interactions = interactions
+        self.start = start
+        self.stop = stop
+        self.step = step
+        self.n_jobs = self.min_cores if n_jobs is None else n_jobs  # type: ignore[has-type]
+        self.min_cores = self.n_jobs
+        self.parallel_strategy = parallel_strategy
+        self.write_lignetwork_html = write_lignetwork_html
+        self.lignetwork_kind = lignetwork_kind
+        self.lignetwork_frame = lignetwork_frame
+        self.lignetwork_display_all = lignetwork_display_all
+        self.lignetwork_threshold = lignetwork_threshold
+        self.lignetwork_width = lignetwork_width
+        self.lignetwork_height = lignetwork_height
+        self.lignetwork_fontsize = lignetwork_fontsize
+        self.lignetwork_show_interaction_data = lignetwork_show_interaction_data
+
+    def _run(
+        self,
+        *,
+        cwd: dirpath_t,
+        sysname: str,
+        binpath: Optional[filepath_t] = None,
+        **kwargs,
+    ) -> Any:
+        out_csv = self.work_dir / f"{ProLIFContactsCSVFile.prefix}{ProLIFContactsCSVFile.suffix}"
+        out_html = self.work_dir / f"{ProLIFLigNetworkHTML.prefix}{ProLIFLigNetworkHTML.suffix}"
+        if self.skippable and self._try_and_skip(sysname, out_csv=out_csv, out_html=out_html):
+            return self.output_artifacts  # type: ignore[has-type]
+
+        in_top = Path(self.input_artifacts["BaseTopologyFile"])
+        in_trj = Path(self.input_artifacts["BaseTrajectoryFile"])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            universe = mda.Universe(in_top, in_trj)
+
+        ligand_atoms = universe.select_atoms(self.ligand_selection)
+        if len(ligand_atoms) == 0:
+            err_msg = f"Ligand selection matched 0 atoms: {self.ligand_selection}"
+            self.node_logger.error(err_msg)
+            raise ValueError(err_msg)
+
+        protein_atoms = universe.select_atoms(self.protein_selection)
+        if len(protein_atoms) == 0:
+            err_msg = f"Protein selection matched 0 atoms: {self.protein_selection}"
+            self.node_logger.error(err_msg)
+            raise ValueError(err_msg)
+
+        fingerprint = prolif.Fingerprint(self.interactions)
+        fingerprint.run(
+            universe.trajectory[self.start : self.stop : self.step],
+            ligand_atoms,
+            protein_atoms,
+            progress=False,
+            n_jobs=self.n_jobs,
+            parallel_strategy=self.parallel_strategy,
+        )
+        dataframe = fingerprint.to_dataframe()
+        dataframe.to_csv(out_csv)
+        if self.write_lignetwork_html:
+            ligand_mol = prolif.Molecule.from_mda(ligand_atoms)
+            from prolif.plotting.network import LigNetwork
+
+            ligplot = LigNetwork.from_fingerprint(
+                fp=fingerprint,
+                ligand_mol=ligand_mol,
+                kind=self.lignetwork_kind,
+                frame=self.lignetwork_frame,
+                display_all=self.lignetwork_display_all,
+                threshold=self.lignetwork_threshold,
+            )
+            ligplot.save(
+                out_html,
+                width=self.lignetwork_width,
+                height=self.lignetwork_height,
+                fontsize=self.lignetwork_fontsize,
+                show_interaction_data=self.lignetwork_show_interaction_data,
+            )
+
+        self.output_artifacts = self.fill_output_artifacts(sysname, out_csv=out_csv, out_html=out_html)
+        return self.output_artifacts
+
+    def _try_and_skip(self, sysname: str, *, out_csv: Path, out_html: Path) -> bool:
+        if self.skippable:
+            try:
+                self.output_artifacts = self.fill_output_artifacts(sysname, out_csv=out_csv, out_html=out_html)
+                self.node_logger.info(f"Skipped {self.id} WorkNode.")
+                return True
+            except (FileNotFoundError, ValueError) as exc:
+                self.node_logger.debug(f"Can't skip {self.id}. Got: {exc}")
+        return False
+
+    def fill_output_artifacts(self, sysname: str, *, out_csv: Path, out_html: Path) -> ArtifactContainer:
+        if not out_csv.exists():
+            err_msg = f"Expected ProteinLigandContacts output not found: {out_csv}"
+            self.node_logger.error(err_msg)
+            raise FileNotFoundError(err_msg)
+        artifacts: list[Any] = [ProLIFContactsCSVFile(out_csv)]
+        if self.write_lignetwork_html:
+            if not out_html.exists():
+                err_msg = f"Expected ProteinLigandContacts LigNetwork output not found: {out_html}"
+                self.node_logger.error(err_msg)
+                raise FileNotFoundError(err_msg)
+            artifacts.append(ProLIFLigNetworkHTML(out_html))
+        return ArtifactContainer(sysname, artifacts)

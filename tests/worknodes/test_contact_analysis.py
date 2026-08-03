@@ -1,0 +1,1077 @@
+"""Unit tests for the amberscope contact / bridge / dihedral / report worknodes.
+
+Migrated verbatim out of ``amberstudio/tests/worknodes/test_contact_analysis.py``
+when these worknodes moved to amberscope. The RMSD, RMSF, and hydrogen-bond
+tests stayed behind with their worknodes.
+"""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tests._workspace_harness import require_plotly, require_prolif
+
+from amberstudio.artifacts import (
+    ArtifactContainer,
+    BinderLigandTopology,
+    BinderLigandTrajectoryNC,
+)
+from amberstudio.artifacts.analysis import (
+    BindingSiteRMSDBlockSummaryCSVFile,
+    BindingSiteRMSDDataFile,
+    BindingSiteRMSFCSVFile,
+    LigandRMSDDataFile,
+    ProteinLigandHBondCSVFile,
+    ProteinRMSDDataFile,
+)
+
+from amberscope.artifacts.analysis import (
+    ContactBarcodePlotPNG,
+    ContactFrequencySummaryCSVFile,
+    LigandRotatableBondDihedralDiagramsCSVFile,
+    LigandRotatableBondDihedralsCSVFile,
+    ProLIFContactsCSVFile,
+    ProLIFLigNetworkHTML,
+    ProteinLigandSaltBridgeCSVFile,
+    ProteinLigandWaterBridgeCSVFile,
+    WatpocketCSVFile,
+)
+from amberscope.worknodes.analysis import (
+    AnalysisHTMLReport,
+    ContactBarcodePlot,
+    ContactFrequencySummary,
+    LigandRotatableBondDihedrals,
+    ProteinLigandContacts,
+    ProteinLigandSaltBridgeAnalysis,
+    ProteinLigandWaterBridgeAnalysis,
+)
+from amberscope.worknodes.analysis import bridges as bridges_analysis
+from amberscope.worknodes.analysis import prolifcontacts as prolif_contacts_analysis
+from amberscope.worknodes.analysis import dihedrals as dihedrals_analysis
+from amberscope.worknodes.analysis import report as report_analysis
+
+
+class _FakeAtomGroup:
+    def __init__(self, size: int, indices=None) -> None:
+        self._size = size
+        self.indices = np.arange(size, dtype=int) if indices is None else np.array(indices, dtype=int)
+
+    def __len__(self) -> int:
+        return self._size
+
+
+class _FakeAtom:
+    def __init__(
+        self,
+        *,
+        segid: str,
+        resid: int,
+        resname: str,
+        name: str,
+        index: int,
+        element: str | None = None,
+        bonded_atoms: list["_FakeAtom"] | None = None,
+    ) -> None:
+        self.segid = segid
+        self.resid = resid
+        self.resname = resname
+        self.name = name
+        self.index = index
+        self.element = element
+        self.bonded_atoms = bonded_atoms or []
+        self.position = np.zeros(3, dtype=float)
+
+
+class _FakeSelectedAtomGroup(_FakeAtomGroup):
+    def __init__(self, atoms: list[_FakeAtom]) -> None:
+        super().__init__(len(atoms), indices=[atom.index for atom in atoms])
+        self.atoms = atoms
+
+    def __getitem__(self, item):
+        return self.atoms[item]
+
+    def __iter__(self):
+        return iter(self.atoms)
+
+
+class _FakeUniverse:
+    def __init__(self, top_path: Path, traj_path: Path) -> None:
+        self.top_path = Path(top_path)
+        self.traj_path = Path(traj_path)
+        self.trajectory = [object(), object(), object()]
+
+    def select_atoms(self, selection: str) -> _FakeAtomGroup:
+        if selection in {"resname BAD", "name BAD"}:
+            return _FakeAtomGroup(0)
+        if selection.startswith("index "):
+            indices = [int(value) for value in selection.split()[1:]]
+            return _FakeAtomGroup(len(indices), indices=indices)
+        return _FakeAtomGroup(5)
+
+
+class _FakeRotatableTrajectory:
+    def __init__(self, atom_group) -> None:
+        self.atom_group = atom_group
+        self.frames = [
+            SimpleNamespace(frame=0, time=0.0),
+            SimpleNamespace(frame=1, time=2.0),
+        ]
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            frames = self.frames[item]
+            atom_group = self.atom_group
+
+            class _Slice:
+                def __iter__(self_nonlocal):
+                    for frame_index, frame in enumerate(frames):
+                        atom_group.frame_index = frame_index
+                        yield frame
+
+            return _Slice()
+        return self.frames[item]
+
+
+class _FakeRotatableAtomGroup(_FakeSelectedAtomGroup):
+    def __init__(self, atoms: list[_FakeAtom], positions_by_frame: list[np.ndarray]) -> None:
+        super().__init__(atoms)
+        self.positions_by_frame = positions_by_frame
+        self.frame_index = 0
+
+    @property
+    def positions(self) -> np.ndarray:
+        return self.positions_by_frame[self.frame_index]
+
+
+class _FakeRotatableUniverse:
+    def __init__(self, top_path: Path, traj_path: Path) -> None:
+        self.top_path = Path(top_path)
+        self.traj_path = Path(traj_path)
+        atoms = [
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C1", index=0),
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C2", index=1),
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C3", index=2),
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C4", index=3),
+        ]
+        positions_by_frame = [
+            np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                ]
+            ),
+            np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [1.0, 1.0, -1.0],
+                ]
+            ),
+        ]
+        self.ligand_atoms = _FakeRotatableAtomGroup(atoms, positions_by_frame)
+        self.trajectory = _FakeRotatableTrajectory(self.ligand_atoms)
+
+    def select_atoms(self, selection: str):
+        if selection == "resname BAD":
+            return _FakeAtomGroup(0)
+        return self.ligand_atoms
+
+
+class _FakeRDKitBond:
+    def __init__(self, begin_idx: int, end_idx: int, *, in_ring: bool = False) -> None:
+        self._begin_idx = begin_idx
+        self._end_idx = end_idx
+        self._in_ring = in_ring
+
+    def IsInRing(self) -> bool:
+        return self._in_ring
+
+    def GetBeginAtomIdx(self) -> int:
+        return self._begin_idx
+
+    def GetEndAtomIdx(self) -> int:
+        return self._end_idx
+
+
+class _FakeRDKitAtom:
+    def __init__(self, idx: int, atomic_num: int = 6) -> None:
+        self._idx = idx
+        self._atomic_num = atomic_num
+        self._neighbors: list["_FakeRDKitAtom"] = []
+
+    def GetIdx(self) -> int:
+        return self._idx
+
+    def GetAtomicNum(self) -> int:
+        return self._atomic_num
+
+    def GetNeighbors(self):
+        return list(self._neighbors)
+
+    def GetDegree(self) -> int:
+        return len(self._neighbors)
+
+
+class _FakeRDKitMol:
+    def __init__(self) -> None:
+        self._atoms = [_FakeRDKitAtom(idx) for idx in range(4)]
+        self._bonds = [
+            _FakeRDKitBond(0, 1, in_ring=True),
+            _FakeRDKitBond(1, 2, in_ring=False),
+            _FakeRDKitBond(2, 3, in_ring=True),
+        ]
+        self._atoms[0]._neighbors = [self._atoms[1]]
+        self._atoms[1]._neighbors = [self._atoms[0], self._atoms[2]]
+        self._atoms[2]._neighbors = [self._atoms[1], self._atoms[3]]
+        self._atoms[3]._neighbors = [self._atoms[2]]
+
+    def GetBonds(self):
+        return list(self._bonds)
+
+    def GetAtomWithIdx(self, idx: int):
+        return self._atoms[idx]
+
+
+class _FakeLigandAtomsForBondDetection(_FakeSelectedAtomGroup):
+    def __init__(self) -> None:
+        atoms = [
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C1", index=0),
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C2", index=1),
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C3", index=2),
+            _FakeAtom(segid="L", resid=1, resname="LIG", name="C4", index=3),
+        ]
+        super().__init__(atoms)
+        self._mol = _FakeRDKitMol()
+
+    def convert_to(self, target: str):
+        assert target == "RDKIT"
+        return self._mol
+
+
+class _FakeBridgeTrajectory:
+    def __init__(self, universe) -> None:
+        self.universe = universe
+        self.frames = [
+            SimpleNamespace(frame=0, time=0.0),
+            SimpleNamespace(frame=1, time=2.0),
+        ]
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            frames = self.frames[item]
+            universe = self.universe
+
+            class _Slice:
+                def __iter__(self_nonlocal):
+                    for frame in frames:
+                        universe.current_frame = frame.frame
+                        yield frame
+
+            return _Slice()
+        return self.frames[item]
+
+
+class _FakeBridgeUniverse:
+    def __init__(self, top_path: Path, traj_path: Path) -> None:
+        self.top_path = Path(top_path)
+        self.traj_path = Path(traj_path)
+        self.current_frame = 0
+        self.trajectory = _FakeBridgeTrajectory(self)
+        self._protein_pos_atoms = [_FakeAtom(segid="A", resid=127, resname="ARG", name="NH1", index=0)]
+        self._protein_neg_atoms = [_FakeAtom(segid="A", resid=53, resname="GLU", name="OE1", index=1)]
+        self._ligand_pos_atoms = [_FakeAtom(segid="L", resid=1, resname="LIG", name="N1", index=2)]
+        self._ligand_neg_atoms = [_FakeAtom(segid="L", resid=1, resname="LIG", name="O1", index=3)]
+        self._ligand_atoms = self._ligand_pos_atoms + self._ligand_neg_atoms
+        self._protein_atoms = self._protein_pos_atoms + self._protein_neg_atoms
+        self._water_atoms = [_FakeAtom(segid="W", resid=101, resname="WAT", name="O", index=4)]
+        self._protein_pos_positions = {0: np.array([[0.0, 0.0, 0.0]]), 1: np.array([[0.0, 0.0, 0.0]])}
+        self._protein_neg_positions = {0: np.array([[9.0, 9.0, 9.0]]), 1: np.array([[1.0, 1.0, 0.0]])}
+        self._ligand_pos_positions = {0: np.array([[8.0, 8.0, 8.0]]), 1: np.array([[0.0, 3.2, 0.0]])}
+        self._ligand_neg_positions = {0: np.array([[0.0, 3.1, 0.0]]), 1: np.array([[8.0, 8.0, 8.0]])}
+        self._ligand_positions = {
+            0: np.array([[0.0, 3.1, 0.0], [8.0, 8.0, 8.0]]),
+            1: np.array([[0.0, 3.2, 0.0], [8.0, 8.0, 8.0]]),
+        }
+        self._protein_positions = {
+            0: np.array([[0.0, 0.0, 0.0], [9.0, 9.0, 9.0]]),
+            1: np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+        }
+        self._water_positions = {0: np.array([[0.0, 1.5, 0.0]]), 1: np.array([[6.0, 6.0, 6.0]])}
+
+    def _dynamic_group(self, atoms: list[_FakeAtom], positions_by_frame: dict[int, np.ndarray]):
+        universe = self
+
+        class _DynamicGroup(_FakeAtomGroup):
+            def __init__(self) -> None:
+                super().__init__(len(atoms))
+                self.atoms = atoms
+
+            @property
+            def positions(self) -> np.ndarray:
+                return positions_by_frame[universe.current_frame]
+
+        return _DynamicGroup()
+
+    def select_atoms(self, selection: str):
+        if selection == "protein and (resname ARG LYS) and not name H*":
+            return self._dynamic_group(self._protein_pos_atoms, self._protein_pos_positions)
+        if selection == "protein and (resname ASP GLU) and not name H*":
+            return self._dynamic_group(self._protein_neg_atoms, self._protein_neg_positions)
+        if selection == "resname LIG and name N*":
+            return self._dynamic_group(self._ligand_pos_atoms, self._ligand_pos_positions)
+        if selection == "resname LIG and (name O* or name S*)":
+            return self._dynamic_group(self._ligand_neg_atoms, self._ligand_neg_positions)
+        if selection == "resname LIG":
+            return self._dynamic_group(self._ligand_atoms, self._ligand_positions)
+        if selection == "protein":
+            return self._dynamic_group(self._protein_atoms, self._protein_positions)
+        if selection == "(resname WAT HOH H2O TIP3 TIP4 TIP5 SOL) and (name O or name OW or name OH2)":
+            return self._dynamic_group(self._water_atoms, self._water_positions)
+        raise AssertionError(f"Unexpected selection: {selection}")
+
+
+def _make_contacts_node(tmp_path: Path, **kwargs) -> ProteinLigandContacts:
+    node = ProteinLigandContacts("protein_ligand_contacts", logger=False, **kwargs)
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    return node
+
+
+def _make_rotatable_bond_node(tmp_path: Path, **kwargs) -> LigandRotatableBondDihedrals:
+    node = LigandRotatableBondDihedrals("ligand_rotatable_bond_dihedrals", logger=False, **kwargs)
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    return node
+
+
+def _make_salt_bridge_node(tmp_path: Path, **kwargs) -> ProteinLigandSaltBridgeAnalysis:
+    node = ProteinLigandSaltBridgeAnalysis("protein_ligand_salt_bridges", logger=False, **kwargs)
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    return node
+
+
+def _make_water_bridge_node(tmp_path: Path, **kwargs) -> ProteinLigandWaterBridgeAnalysis:
+    node = ProteinLigandWaterBridgeAnalysis("protein_ligand_water_bridges", logger=False, **kwargs)
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    return node
+
+
+def _make_contact_summary_node(tmp_path: Path, **kwargs) -> ContactFrequencySummary:
+    node = ContactFrequencySummary("contact_frequency_summary", logger=False, **kwargs)
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    return node
+
+
+def _make_contact_barcode_node(tmp_path: Path, **kwargs) -> ContactBarcodePlot:
+    node = ContactBarcodePlot("contact_barcode", logger=False, **kwargs)
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    return node
+
+
+def _make_analysis_report_node(tmp_path: Path, **kwargs) -> AnalysisHTMLReport:
+    node = AnalysisHTMLReport("analysis_report", logger=False, **kwargs)
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    return node
+
+
+def _write_prolif_contacts_csv(path: Path) -> None:
+    dataframe = pd.DataFrame(
+        {
+            ("LIG", "A:TYR32", "HBDonor", "(1,)"): [True, False, True],
+            ("LIG", "A:ARG54", "Hydrophobic", "(3,)"): [False, True, True],
+        },
+        index=pd.Index([0, 1, 2], name="frame"),
+    )
+    dataframe.columns = pd.MultiIndex.from_tuples(
+        dataframe.columns,
+        names=["ligand", "protein", "interaction", "atoms"],
+    )
+    dataframe.to_csv(path)
+
+
+def test_count_by_frame_uses_scaffold_to_fill_zero_frames() -> None:
+    dataframe = pd.DataFrame(
+        [
+            {"frame": 0, "time_ps": 0.0, "value": 1},
+            {"frame": 2, "time_ps": 4.0, "value": 1},
+        ]
+    )
+    scaffold = pd.DataFrame(
+        [
+            {"frame": 0, "time_ps": 0.0},
+            {"frame": 1, "time_ps": 2.0},
+            {"frame": 2, "time_ps": 4.0},
+        ]
+    )
+
+    result = report_analysis._count_by_frame(
+        dataframe,
+        count_col_name="n_hbonds",
+        frame_time_scaffold=scaffold,
+    )
+
+    assert result.to_dict(orient="records") == [
+        {"frame": 0, "time_ps": 0.0, "n_hbonds": 1},
+        {"frame": 1, "time_ps": 2.0, "n_hbonds": 0},
+        {"frame": 2, "time_ps": 4.0, "n_hbonds": 1},
+    ]
+
+
+def test_proteinligandcontacts_writes_csv(tmp_path: Path, monkeypatch) -> None:
+    require_prolif()
+    top_path = tmp_path / "binder_demo.parm7"
+    traj_path = tmp_path / "binder_demo.nc"
+    top_path.write_text("parm\n", encoding="utf-8")
+    traj_path.write_text("traj\n", encoding="utf-8")
+
+    monkeypatch.setattr(prolif_contacts_analysis, "prolif", SimpleNamespace())
+    node = _make_contacts_node(
+        tmp_path,
+        ligand_selection="resname LIG",
+        protein_selection="protein",
+        interactions=["Hydrophobic", "HBDonor"],
+        start=1,
+        stop=10,
+        step=2,
+        n_jobs=4,
+        parallel_strategy="queue",
+    )
+    node.input_artifacts = ArtifactContainer(
+        "sys",
+        [BinderLigandTopology(top_path), BinderLigandTrajectoryNC(traj_path)],
+    )
+
+    monkeypatch.setattr(prolif_contacts_analysis.mda, "Universe", _FakeUniverse)
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeDataFrame:
+        def to_csv(self, path: Path) -> None:
+            Path(path).write_text("frame,contact\n0,True\n", encoding="utf-8")
+
+    class _FakeFingerprint:
+        def __init__(self, interactions):
+            calls.append({"interactions": interactions})
+
+        def run(self, trajectory_slice, ligand_atoms, protein_atoms, *, progress, n_jobs, parallel_strategy):
+            calls[-1]["trajectory_slice"] = trajectory_slice
+            calls[-1]["ligand_atoms"] = ligand_atoms
+            calls[-1]["protein_atoms"] = protein_atoms
+            calls[-1]["progress"] = progress
+            calls[-1]["n_jobs"] = n_jobs
+            calls[-1]["parallel_strategy"] = parallel_strategy
+
+        def to_dataframe(self) -> _FakeDataFrame:
+            return _FakeDataFrame()
+
+    class _FakeLigPlot:
+        @staticmethod
+        def save(path: Path, **kwargs) -> None:
+            calls[-1]["width"] = kwargs["width"]
+            calls[-1]["height"] = kwargs["height"]
+            calls[-1]["fontsize"] = kwargs["fontsize"]
+            calls[-1]["show_interaction_data"] = kwargs["show_interaction_data"]
+            Path(path).write_text("<html>network</html>\n", encoding="utf-8")
+
+    class _FakeLigNetwork:
+        @staticmethod
+        def from_fingerprint(
+            *,
+            fp,
+            ligand_mol,
+            kind,
+            frame,
+            display_all,
+            threshold,
+        ):
+            calls[-1]["fp"] = fp
+            calls[-1]["ligand_mol"] = ligand_mol
+            calls[-1]["kind"] = kind
+            calls[-1]["frame"] = frame
+            calls[-1]["display_all"] = display_all
+            calls[-1]["threshold"] = threshold
+            return _FakeLigPlot()
+
+    monkeypatch.setattr(
+        prolif_contacts_analysis,
+        "prolif",
+        SimpleNamespace(Fingerprint=_FakeFingerprint, Molecule=SimpleNamespace(from_mda=lambda ag: "ligand_mol")),
+    )
+    import sys
+    import types
+
+    fake_network_module = types.ModuleType("prolif.plotting.network")
+    fake_network_module.LigNetwork = _FakeLigNetwork  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "prolif.plotting.network", fake_network_module)
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+
+    assert len(calls) == 1
+    assert calls[0]["interactions"] == ["Hydrophobic", "HBDonor"]
+    assert calls[0]["progress"] is False
+    assert calls[0]["n_jobs"] == 4
+    assert calls[0]["parallel_strategy"] == "queue"
+    assert calls[0]["fp"].__class__ is _FakeFingerprint
+    assert calls[0]["ligand_mol"] == "ligand_mol"
+    assert calls[0]["kind"] == "aggregate"
+    assert calls[0]["frame"] == 0
+    assert calls[0]["display_all"] is False
+    assert calls[0]["threshold"] == 0.3
+    out_csv = node.work_dir / "prolif-contacts.csv"
+    out_html = node.work_dir / "prolif-lignetwork.html"
+    assert out_csv.exists()
+    assert out_html.exists()
+    assert out_csv.read_text(encoding="utf-8") == "frame,contact\n0,True\n"
+    assert out_html.read_text(encoding="utf-8") == "<html>network</html>\n"
+
+    out_csvs = result.get_as_list("ProLIFContactsCSVFile")
+    assert len(out_csvs) == 1
+    assert out_csvs[0].filepath == out_csv
+    out_htmls = result.get_as_list("ProLIFLigNetworkHTML")
+    assert len(out_htmls) == 1
+    assert out_htmls[0].filepath == out_html
+
+
+def test_proteinligandcontacts_rejects_empty_protein_selection(tmp_path: Path, monkeypatch) -> None:
+    require_prolif()
+    top_path = tmp_path / "binder_demo.parm7"
+    traj_path = tmp_path / "binder_demo.nc"
+    top_path.write_text("parm\n", encoding="utf-8")
+    traj_path.write_text("traj\n", encoding="utf-8")
+
+    monkeypatch.setattr(prolif_contacts_analysis, "prolif", SimpleNamespace(Fingerprint=object))
+    node = _make_contacts_node(tmp_path, protein_selection="name BAD")
+    node.input_artifacts = ArtifactContainer(
+        "sys",
+        [BinderLigandTopology(top_path), BinderLigandTrajectoryNC(traj_path)],
+    )
+
+    monkeypatch.setattr(prolif_contacts_analysis.mda, "Universe", _FakeUniverse)
+
+    with pytest.raises(ValueError, match="Protein selection matched 0 atoms"):
+        node._run(cwd=tmp_path, sysname="sys")
+
+
+def test_proteinligandcontacts_syncs_n_jobs_and_min_cores() -> None:
+    require_prolif()
+    node = ProteinLigandContacts(
+        "protein_ligand_contacts",
+        logger=False,
+        min_cores=4,
+    )
+    assert node.min_cores == 4
+    assert node.n_jobs == 4
+
+    node2 = ProteinLigandContacts(
+        "protein_ligand_contacts_2",
+        logger=False,
+        n_jobs=3,
+    )
+    assert node2.min_cores == 3
+    assert node2.n_jobs == 3
+
+    with pytest.raises(ValueError, match="conflicting CPU settings"):
+        ProteinLigandContacts(
+            "protein_ligand_contacts_3",
+            logger=False,
+            min_cores=2,
+            n_jobs=4,
+        )
+
+
+def test_ligand_rotatable_bond_dihedrals_writes_csv(tmp_path: Path, monkeypatch) -> None:
+    top_path = tmp_path / "binder_demo.parm7"
+    traj_path = tmp_path / "binder_demo.nc"
+    top_path.write_text("parm\n", encoding="utf-8")
+    traj_path.write_text("traj\n", encoding="utf-8")
+
+    node = _make_rotatable_bond_node(tmp_path)
+    node.input_artifacts = ArtifactContainer(
+        "sys",
+        [BinderLigandTopology(top_path), BinderLigandTrajectoryNC(traj_path)],
+    )
+
+    monkeypatch.setattr(dihedrals_analysis.mda, "Universe", _FakeRotatableUniverse)
+    monkeypatch.setattr(
+        dihedrals_analysis,
+        "_find_ligand_rotatable_dihedrals",
+        lambda ligand_atoms: [
+            {
+                "bond_index": 0,
+                "atom_indices": (0, 1, 2, 3),
+                "atom_names": ("C1", "C2", "C3", "C4"),
+                "bond_label": "C2-C3",
+                "torsion_label": "C1-C2-C3-C4",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        dihedrals_analysis,
+        "_build_rotatable_bond_diagram_rows",
+        lambda ligand_atoms, dihedral_specs: [[0, "C2-C3", "C1-C2-C3-C4", "<svg>torsion</svg>"]],
+    )
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+
+    out_csvs = result.get_as_list("LigandRotatableBondDihedralsCSVFile")
+    assert len(out_csvs) == 1
+    dataframe = pd.read_csv(out_csvs[0].filepath)
+    assert list(dataframe["bond_label"].unique()) == ["C2-C3"]
+    assert len(dataframe) == 2
+    assert np.allclose(np.abs(dataframe["angle_deg"]), [45.0, 45.0])
+
+    out_diagram_csvs = result.get_as_list("LigandRotatableBondDihedralDiagramsCSVFile")
+    assert len(out_diagram_csvs) == 1
+    diagram_df = pd.read_csv(out_diagram_csvs[0].filepath)
+    assert list(diagram_df["torsion_label"].unique()) == ["C1-C2-C3-C4"]
+
+
+def test_find_ligand_rotatable_dihedrals_includes_non_ring_bonds() -> None:
+    ligand_atoms = _FakeLigandAtomsForBondDetection()
+
+    dihedral_specs = dihedrals_analysis._find_ligand_rotatable_dihedrals(ligand_atoms)
+
+    assert len(dihedral_specs) == 1
+    assert dihedral_specs[0]["bond_atom_indices"] == (1, 2)
+    assert dihedral_specs[0]["bond_label"] == "C2-C3"
+    assert dihedral_specs[0]["torsion_label"] == "C1-C2-C3-C4"
+
+
+def test_proteinligandsaltbridgeanalysis_writes_csv(tmp_path: Path, monkeypatch) -> None:
+    top_path = tmp_path / "binder_demo.parm7"
+    traj_path = tmp_path / "binder_demo.nc"
+    top_path.write_text("parm\n", encoding="utf-8")
+    traj_path.write_text("traj\n", encoding="utf-8")
+
+    node = _make_salt_bridge_node(tmp_path)
+    node.input_artifacts = ArtifactContainer(
+        "sys", [BinderLigandTopology(top_path), BinderLigandTrajectoryNC(traj_path)]
+    )
+
+    monkeypatch.setattr(bridges_analysis.mda, "Universe", _FakeBridgeUniverse)
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+    out_csvs = result.get_as_list("ProteinLigandSaltBridgeCSVFile")
+    assert len(out_csvs) == 1
+    dataframe = pd.read_csv(out_csvs[0].filepath)
+    assert len(dataframe) == 3
+    assert set(dataframe["protein_role"]) == {"protein_positive", "protein_negative"}
+
+
+def test_proteinligandwaterbridgeanalysis_writes_csv(tmp_path: Path, monkeypatch) -> None:
+    top_path = tmp_path / "binder_demo.parm7"
+    traj_path = tmp_path / "binder_demo.nc"
+    top_path.write_text("parm\n", encoding="utf-8")
+    traj_path.write_text("traj\n", encoding="utf-8")
+
+    node = _make_water_bridge_node(tmp_path)
+    node.input_artifacts = ArtifactContainer(
+        "sys", [BinderLigandTopology(top_path), BinderLigandTrajectoryNC(traj_path)]
+    )
+
+    monkeypatch.setattr(bridges_analysis.mda, "Universe", _FakeBridgeUniverse)
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+    out_csvs = result.get_as_list("ProteinLigandWaterBridgeCSVFile")
+    assert len(out_csvs) == 1
+    dataframe = pd.read_csv(out_csvs[0].filepath)
+    assert len(dataframe) == 1
+    assert list(dataframe["water_resid"]) == [101]
+
+
+def test_contact_frequency_summary_writes_ranked_csv(tmp_path: Path) -> None:
+    in_csv = tmp_path / "prolif-contacts.csv"
+    _write_prolif_contacts_csv(in_csv)
+
+    node = _make_contact_summary_node(tmp_path, min_occupancy=0.5)
+    node.input_artifacts = ArtifactContainer("sys", [ProLIFContactsCSVFile(in_csv)])
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+
+    out_csv = node.work_dir / "contact-frequency-summary.csv"
+    assert out_csv.exists()
+    lines = out_csv.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "ligand,protein,interaction,atoms,n_frames,occupancy_fraction,occupancy_percent,contact_label"
+    assert 'LIG,A:ARG54,Hydrophobic,"(3,)",2,0.6666666666666666,66.66666666666666,A:ARG54|Hydrophobic' in lines[1:]
+    assert 'LIG,A:TYR32,HBDonor,"(1,)",2,0.6666666666666666,66.66666666666666,A:TYR32|HBDonor' in lines[1:]
+
+    out_csvs = result.get_as_list("ContactFrequencySummaryCSVFile")
+    assert len(out_csvs) == 1
+    assert out_csvs[0].filepath == out_csv
+
+
+def test_contact_frequency_summary_writes_block_summary_csv(tmp_path: Path) -> None:
+    in_csv = tmp_path / "prolif-contacts.csv"
+    _write_prolif_contacts_csv(in_csv)
+
+    node = _make_contact_summary_node(
+        tmp_path,
+        min_occupancy=0.0,
+        block_average=True,
+        n_blocks=3,
+    )
+    node.input_artifacts = ArtifactContainer("sys", [ProLIFContactsCSVFile(in_csv)])
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+
+    out_csv = node.work_dir / "contact-frequency-block-summary.csv"
+    assert out_csv.exists()
+    block_df = pd.read_csv(out_csv)
+    assert {"ligand", "protein", "interaction", "block_index", "block_mean", "mean", "ci_low", "ci_high"} <= set(
+        block_df.columns
+    )
+    assert len(result.get_as_list("ContactFrequencyBlockSummaryCSVFile")) == 1
+
+
+def test_analysis_html_report_writes_self_contained_html(tmp_path: Path) -> None:
+    require_plotly()
+    ligand_rmsd = tmp_path / "ligand-rmsd.dat"
+    ligand_rmsd.write_text("# frame time_ps ligand_rmsd_angstrom\n0 0.0 1.0\n1 2.0 1.5\n", encoding="utf-8")
+
+    protein_rmsd = tmp_path / "protein-rmsd.dat"
+    protein_rmsd.write_text("# frame time_ps protein_rmsd_angstrom\n0 0.0 0.8\n1 2.0 1.1\n", encoding="utf-8")
+
+    binding_site_rmsd = tmp_path / "binding-site-rmsd.dat"
+    binding_site_rmsd.write_text(
+        "# frame time_ps binding_site_rmsd_angstrom\n0 0.0 0.6\n1 2.0 0.9\n",
+        encoding="utf-8",
+    )
+
+    prolif_csv = tmp_path / "prolif-contacts.csv"
+    _write_prolif_contacts_csv(prolif_csv)
+
+    prolif_html = tmp_path / "prolif-lignetwork.html"
+    prolif_html.write_text("<html><body>LigNetwork</body></html>", encoding="utf-8")
+
+    contact_summary = tmp_path / "contact-frequency-summary.csv"
+    pd.DataFrame(
+        [
+            {
+                "ligand": "LIG",
+                "protein": "A:TYR32",
+                "interaction": "HBDonor",
+                "atoms": "(1,)",
+                "n_frames": 2,
+                "occupancy_fraction": 2 / 3,
+                "occupancy_percent": 66.7,
+                "contact_label": "A:TYR32|HBDonor",
+            }
+        ]
+    ).to_csv(contact_summary, index=False)
+
+    barcode_png = tmp_path / "contact-barcode.png"
+    barcode_png.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDAT\x08\xd7c\xf8\x0f"
+        b"\x00\x01\x01\x01\x00\x18\xdd\x8d\xb1\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    binding_site_rmsf = tmp_path / "binding-site-rmsf.csv"
+    pd.DataFrame(
+        [
+            {"segid": "A", "resid": 41, "resname": "HIS", "n_atoms": 2, "rmsf_angstrom": 1.0},
+            {"segid": "A", "resid": 54, "resname": "ARG", "n_atoms": 1, "rmsf_angstrom": 1.2},
+        ]
+    ).to_csv(binding_site_rmsf, index=False)
+
+    binding_site_rmsd_block = tmp_path / "binding-site-rmsd-block-summary.csv"
+    pd.DataFrame(
+        [
+            {
+                "metric": "binding_site_rmsd_angstrom",
+                "block_index": 0,
+                "block_start_frame": 0,
+                "block_end_frame": 1,
+                "block_n_samples": 2,
+                "n_blocks": 1,
+                "n_samples_used": 2,
+                "confidence_level": 0.95,
+                "block_mean": 0.75,
+                "mean": 0.75,
+                "sd_block_means": 0.0,
+                "sem_block_means": 0.0,
+                "t_critical": 0.0,
+                "ci_low": 0.75,
+                "ci_high": 0.75,
+            }
+        ]
+    ).to_csv(binding_site_rmsd_block, index=False)
+
+    protein_ligand_hbonds = tmp_path / "protein-ligand-hbonds.csv"
+    pd.DataFrame(
+        [
+            {
+                "frame": 0,
+                "time_ps": 0.0,
+                "donor_index": 0,
+                "donor_segid": "A",
+                "donor_resid": 41,
+                "donor_resname": "HIS",
+                "donor_name": "ND1",
+                "hydrogen_index": 1,
+                "hydrogen_segid": "A",
+                "hydrogen_resid": 41,
+                "hydrogen_resname": "HIS",
+                "hydrogen_name": "HD1",
+                "acceptor_index": 2,
+                "acceptor_segid": "L",
+                "acceptor_resid": 1,
+                "acceptor_resname": "LIG",
+                "acceptor_name": "O1",
+                "distance_angstrom": 2.8,
+                "angle_deg": 162.0,
+            },
+            {
+                "frame": 1,
+                "time_ps": 2.0,
+                "donor_index": 3,
+                "donor_segid": "A",
+                "donor_resid": 54,
+                "donor_resname": "ARG",
+                "donor_name": "NH1",
+                "hydrogen_index": 4,
+                "hydrogen_segid": "A",
+                "hydrogen_resid": 54,
+                "hydrogen_resname": "ARG",
+                "hydrogen_name": "HH11",
+                "acceptor_index": 2,
+                "acceptor_segid": "L",
+                "acceptor_resid": 1,
+                "acceptor_resname": "LIG",
+                "acceptor_name": "O1",
+                "distance_angstrom": 2.9,
+                "angle_deg": 155.0,
+            },
+        ]
+    ).to_csv(protein_ligand_hbonds, index=False)
+
+    watpocket_csv = tmp_path / "watpocket.csv"
+    pd.DataFrame(
+        [
+            {"frame": 0, "resnums": "101 205", "total_count": 2},
+            {"frame": 1, "resnums": "205", "total_count": 1},
+        ]
+    ).to_csv(watpocket_csv, index=False)
+
+    protein_ligand_salt_bridges = tmp_path / "protein-ligand-salt-bridges.csv"
+    pd.DataFrame(
+        [
+            {
+                "frame": 0,
+                "time_ps": 0.0,
+                "protein_role": "protein_positive",
+                "protein_index": 0,
+                "protein_segid": "A",
+                "protein_resid": 127,
+                "protein_resname": "ARG",
+                "protein_name": "NH1",
+                "ligand_role": "ligand_negative",
+                "ligand_index": 3,
+                "ligand_segid": "L",
+                "ligand_resid": 1,
+                "ligand_resname": "LIG",
+                "ligand_name": "O1",
+                "distance_angstrom": 3.1,
+            }
+        ]
+    ).to_csv(protein_ligand_salt_bridges, index=False)
+
+    protein_ligand_water_bridges = tmp_path / "protein-ligand-water-bridges.csv"
+    pd.DataFrame(
+        [
+            {
+                "frame": 0,
+                "time_ps": 0.0,
+                "water_index": 4,
+                "water_segid": "W",
+                "water_resid": 101,
+                "water_resname": "WAT",
+                "water_name": "O",
+                "ligand_min_distance_angstrom": 2.8,
+                "protein_min_distance_angstrom": 2.2,
+            }
+        ]
+    ).to_csv(protein_ligand_water_bridges, index=False)
+
+    ligand_rotatable_bond_dihedrals = tmp_path / "ligand-rotatable-bond-dihedrals.csv"
+    pd.DataFrame(
+        [
+            {
+                "frame": 0,
+                "time_ps": 0.0,
+                "bond_index": 0,
+                "bond_label": "C2-C3",
+                "torsion_label": "C1-C2-C3-C4",
+                "atom1_idx": 0,
+                "atom2_idx": 1,
+                "atom3_idx": 2,
+                "atom4_idx": 3,
+                "atom1_name": "C1",
+                "atom2_name": "C2",
+                "atom3_name": "C3",
+                "atom4_name": "C4",
+                "angle_deg": -60.0,
+            },
+            {
+                "frame": 1,
+                "time_ps": 2.0,
+                "bond_index": 0,
+                "bond_label": "C2-C3",
+                "torsion_label": "C1-C2-C3-C4",
+                "atom1_idx": 0,
+                "atom2_idx": 1,
+                "atom3_idx": 2,
+                "atom4_idx": 3,
+                "atom1_name": "C1",
+                "atom2_name": "C2",
+                "atom3_name": "C3",
+                "atom4_name": "C4",
+                "angle_deg": 60.0,
+            },
+        ]
+    ).to_csv(ligand_rotatable_bond_dihedrals, index=False)
+
+    ligand_rotatable_bond_dihedral_diagrams = tmp_path / "ligand-rotatable-bond-dihedral-diagrams.csv"
+    pd.DataFrame(
+        [
+            {
+                "bond_index": 0,
+                "bond_label": "C2-C3",
+                "torsion_label": "C1-C2-C3-C4",
+                "svg": "<svg><text>C1 C2 C3 C4</text></svg>",
+            }
+        ]
+    ).to_csv(ligand_rotatable_bond_dihedral_diagrams, index=False)
+
+    node = _make_analysis_report_node(tmp_path)
+    node.input_artifacts = ArtifactContainer(
+        "sys",
+        [
+            LigandRMSDDataFile(ligand_rmsd),
+            ProteinRMSDDataFile(protein_rmsd),
+            BindingSiteRMSDDataFile(binding_site_rmsd),
+            BindingSiteRMSDBlockSummaryCSVFile(binding_site_rmsd_block),
+            ProLIFContactsCSVFile(prolif_csv),
+            ProLIFLigNetworkHTML(prolif_html),
+            ContactFrequencySummaryCSVFile(contact_summary),
+            ContactBarcodePlotPNG(barcode_png),
+            ProteinLigandHBondCSVFile(protein_ligand_hbonds),
+            ProteinLigandSaltBridgeCSVFile(protein_ligand_salt_bridges),
+            ProteinLigandWaterBridgeCSVFile(protein_ligand_water_bridges),
+            BindingSiteRMSFCSVFile(binding_site_rmsf),
+            WatpocketCSVFile(watpocket_csv),
+            LigandRotatableBondDihedralsCSVFile(ligand_rotatable_bond_dihedrals),
+            LigandRotatableBondDihedralDiagramsCSVFile(ligand_rotatable_bond_dihedral_diagrams),
+        ],
+    )
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+
+    out_html = node.work_dir / "analysis-report_sys.html"
+    assert out_html.exists()
+    report = out_html.read_text(encoding="utf-8")
+    assert "Amberstudio Analysis Report" in report
+    assert "Binding-Site RMSD" in report
+    assert "Binding-Site RMSD Block Summary" in report
+    assert "Protein-Ligand Interaction Diagram" in report
+    assert "Top Contact Occupancies" in report
+    assert "Protein-Ligand Hydrogen Bonds" in report
+    assert "Protein-Ligand Salt Bridges" in report
+    assert "Protein-Ligand Water Bridges" in report
+    assert "Protein-Ligand Hydrogen-Bond Table" in report
+    assert "Protein-Ligand Salt-Bridge Table" in report
+    assert "Protein-Ligand Water-Bridge Table" in report
+    assert "Ligand Rotatable-Bond Dihedral Histograms" in report
+    assert "C1-C2-C3-C4" in report
+    assert "Normalized density" in report
+    assert "data:image/png;base64" in report
+    assert "LigNetwork" in report
+    assert "WatPocket Water Count" in report
+    assert "WatPocket Table" in report
+
+    out_htmls = result.get_as_list("AnalysisReportHTML")
+    assert len(out_htmls) == 1
+    assert out_htmls[0].filepath == out_html
+
+
+def test_analysis_html_report_forwards_torsion_bin_width(tmp_path: Path, monkeypatch) -> None:
+    require_plotly()
+    ligand_rotatable_bond_dihedrals = tmp_path / "ligand-rotatable-bond-dihedrals.csv"
+    pd.DataFrame(
+        [
+            {
+                "frame": 0,
+                "time_ps": 0.0,
+                "bond_index": 0,
+                "bond_label": "C2-C3",
+                "torsion_label": "C1-C2-C3-C4",
+                "atom1_idx": 0,
+                "atom2_idx": 1,
+                "atom3_idx": 2,
+                "atom4_idx": 3,
+                "atom1_name": "C1",
+                "atom2_name": "C2",
+                "atom3_name": "C3",
+                "atom4_name": "C4",
+                "angle_deg": -60.0,
+            }
+        ]
+    ).to_csv(ligand_rotatable_bond_dihedrals, index=False)
+
+    ligand_rotatable_bond_dihedral_diagrams = tmp_path / "ligand-rotatable-bond-dihedral-diagrams.csv"
+    pd.DataFrame(
+        [
+            {
+                "bond_index": 0,
+                "bond_label": "C2-C3",
+                "torsion_label": "C1-C2-C3-C4",
+                "svg": "<svg><text>C1 C2 C3 C4</text></svg>",
+            }
+        ]
+    ).to_csv(ligand_rotatable_bond_dihedral_diagrams, index=False)
+
+    captured: dict[str, float] = {}
+
+    def _fake_torsion_plot(dataframe, *, title: str, bin_width_deg: float = 5.0, include_plotlyjs=False):
+        del dataframe, title, include_plotlyjs
+        captured["bin_width_deg"] = bin_width_deg
+        return "<div>plot</div>"
+
+    monkeypatch.setattr(report_analysis, "_torsion_density_plot_html", _fake_torsion_plot)
+
+    node = _make_analysis_report_node(
+        tmp_path,
+        torsion_bin_width_deg=20.0,
+    )
+    node.input_artifacts = ArtifactContainer(
+        "sys",
+        [
+            LigandRotatableBondDihedralsCSVFile(ligand_rotatable_bond_dihedrals),
+            LigandRotatableBondDihedralDiagramsCSVFile(ligand_rotatable_bond_dihedral_diagrams),
+        ],
+    )
+
+    node._run(cwd=tmp_path, sysname="sys")
+
+    assert captured["bin_width_deg"] == 20.0
+
+
+def test_analysis_html_report_is_never_skippable(tmp_path: Path) -> None:
+    require_plotly()
+    node = _make_analysis_report_node(
+        tmp_path,
+        skippable=True,
+    )
+
+    assert node.skippable is False

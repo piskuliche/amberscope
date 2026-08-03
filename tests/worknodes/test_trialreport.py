@@ -1,0 +1,97 @@
+"""Unit tests for ``ScopeTrialReport``."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import pytest
+
+from amberstudio.artifacts import ArtifactContainer, BatchArtifacts
+
+from tests._workspace_harness import require_plotly
+
+from amberscope.artifacts.analysis import ScopeTrialReportHTML, ScopeTrialSummaryCSV
+from amberscope.worknodes import ScopeTrialReport
+from amberscope.worknodes.trialcollect import SUMMARY_HEADER
+from amberscope.worknodes.trialreport import _trace_label
+
+
+def _write_summary(directory: Path, sysname: str) -> Path:
+    path = directory / f"{ScopeTrialSummaryCSV.prefix}_{sysname}{ScopeTrialSummaryCSV.suffix}"
+    rows = []
+    for trial in (1, 2):
+        for frame in range(3):
+            rows.append(
+                [
+                    "complex",
+                    str(trial),
+                    "vdw",
+                    "0.20000",
+                    "ligand-rmsd",
+                    str(frame),
+                    f"{frame * 10.0:.1f}",
+                    f"{trial + frame:.6f}",
+                ]
+            )
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(list(SUMMARY_HEADER))
+        writer.writerows(rows)
+    return path
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        (("complex", "1", "vdw", "0.20000"), "complex / t1 / vdw / λ=0.20000"),
+        (("binder", "2", "", ""), "binder / t2"),
+        (("", "", "", ""), "unlabeled"),
+    ],
+)
+def test_trace_label(args: tuple, expected: str) -> None:
+    assert _trace_label(*args) == expected
+
+
+def test_report_rejects_a_bad_label() -> None:
+    require_plotly()
+    with pytest.raises(ValueError, match="label"):
+        ScopeTrialReport(wnid="scope_trial_report", label="bad label!")
+
+
+def test_report_rejects_a_tiny_downsample_budget() -> None:
+    require_plotly()
+    with pytest.raises(ValueError, match="max_points_per_trace"):
+        ScopeTrialReport(wnid="scope_trial_report", max_points_per_trace=1)
+
+
+def test_report_filename_honours_the_label() -> None:
+    require_plotly()
+    assert ScopeTrialReport._html_filename(None) == "scope-trial-report.html"
+    assert ScopeTrialReport._html_filename("rmsd") == "scope-trial-report_rmsd.html"
+
+
+def test_report_renders_one_html_with_per_trial_traces(tmp_path: Path) -> None:
+    require_plotly()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    summary = _write_summary(data_dir, "sys1")
+
+    batch = BatchArtifacts(
+        _id="batch",
+        data={"sys1": ArtifactContainer("sys1", [ScopeTrialSummaryCSV(summary)])},
+    )
+    node = ScopeTrialReport(wnid="scope_trial_report", skippable=False)
+    result = node.run(batch, cwd=tmp_path, systems={"sys1": tmp_path})
+
+    artifact = result["sys1"][ScopeTrialReportHTML.__name__]
+    html_path = Path(artifact.filepath)
+    assert html_path.exists()
+
+    text = html_path.read_text(encoding="utf-8")
+    assert "Trial Analysis Report" in text
+    assert "sys1" in text
+    assert "t1" in text and "t2" in text
+    # Self-contained: the plotly bundle is inlined, not pulled from a CDN.
+    assert '<script src="https://cdn.plot.ly' not in text
+    assert len(text) > 500_000, "expected the inlined plotly bundle"
