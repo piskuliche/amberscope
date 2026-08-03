@@ -1,0 +1,277 @@
+# Worknodes reference
+
+This page documents every worknode available in `amberscope`, grouped by category.
+
+## Adapter: state slicing
+
+### ScopeStateSlice
+
+```python
+from amberscope.worknodes import ScopeStateSlice
+
+node = ScopeStateSlice(
+    wnid="slice_node_id",
+    state="first",  # or "last" or a numeric lambda value
+)
+```
+
+Extracts one lambda window from an alchemical trajectory, making it consumable by standard trajectory-analysis worknodes.
+
+**Input artifacts:**
+- `BaseTopologyFile` -- system topology
+- `BaseTrajectoryStatesFile` -- lambda-keyed trajectory collection
+- `BaseMdoutStates` (optional) -- energy data with provenance (stage, trial, reverse)
+- `BaseRestartStatesFile` (optional) -- restart frames per lambda
+- `BaseStructureReferenceFile` (optional) -- reference coordinates
+
+**Output artifacts:**
+- `BaseTrajectoryFile` -- the sliced trajectory
+- `BaseTopologyFile` -- forwarded
+- `BaseStructureReferenceFile` -- forwarded (if provided)
+
+All outputs carry provenance stamps: `stage`, `trial`, `reverse`, `lambda_value`.
+
+**Parameters:**
+- `state` : `"first"` | `"last"` | numeric lambda value
+  - Resolved at run time; `"first"` and `"last"` match against the emitted `LambdaSchedule`.
+
+**See also:** {doc}`injection` for detailed explanation.
+
+## Aggregation: trial collection
+
+### ScopeTrialCollector
+
+```python
+from amberscope.worknodes import ScopeTrialCollector
+
+collector = ScopeTrialCollector(
+    wnid="trial_collector",
+    provenance={
+        "analysis_node_id": {"env": "complex", "trial": 0, "stage": "production", ...},
+        ...
+    },
+)
+```
+
+A funnel node that rolls all per-trial analysis outputs into two output CSVs: one long-format summary and one statistics table.
+
+**Inputs:** Multiple artifacts from any number of predecessor nodes, including:
+- Time-series `.dat` files (e.g., `LigandRMSDDataFile`)
+- `.csv` files with `frame` and `time_ps` columns
+- Event tables (contacts, H-bonds, bridges)
+
+**Outputs:**
+- `ScopeTrialSummaryCSV` -- long-format rows: `env,trial,stage,lambda,metric,frame,time_ps,value`
+- `ScopeTrialStatsCSV` -- per-metric statistics: `env,trial,stage,lambda,metric,n,mean,std,sem,ci_low,ci_high,trial_spread_std,trial_spread_range`
+
+**Parameters:**
+- `provenance` : `dict[str, dict]` (optional)
+  - Maps node id to trial identity (`env`, `trial`, `stage`, `reverse`, `lambda`). When supplied, trial identity is never re-derived from node ids; the mapping from `inject_analysis()` is authoritative.
+
+**Parsing rules:**
+- `.dat` files are treated as `frame time_ps value` series; the artifact `prefix` becomes the metric name.
+- `.csv` files are consumed only if they have both `frame` and `time_ps` columns; each numeric column becomes `"<prefix>:<column>"`.
+- Event tables (categorical, no numeric columns) contribute a per-frame row count as `"<prefix>:count"`.
+- Summary CSVs without `frame`/`time_ps` are skipped and logged.
+
+**See also:** {doc}`artifacts` for the input and output artifact types.
+
+### ScopeTrialReport
+
+```python
+from amberscope.worknodes import ScopeTrialReport
+
+reporter = ScopeTrialReport(
+    wnid="trial_report",
+)
+```
+
+A batch node that renders trial data into an interactive plotly HTML dashboard, one trace per metric with trial overlays.
+
+**Inputs:**
+- `ScopeTrialSummaryCSV` -- produced by `ScopeTrialCollector`
+
+**Outputs:**
+- `ScopeTrialReportHTML` -- self-contained plotly HTML
+
+**Features:**
+- Downsamples large trajectories for performance (configurable).
+- Groups traces by metric and renders per-system dashboards.
+- Sorts systems, metrics, and trace labels for deterministic output.
+- One fresh `ScopeTrialReportHTML` instance per system so in-place rebasing never aliases across systems.
+
+## Trajectory analysis: migrated from amberstudio
+
+These five worknodes were moved from amberstudio to reduce its dependency footprint. They are re-exported from `amberscope.worknodes.analysis`.
+
+### ProteinLigandContacts
+
+```python
+from amberscope.worknodes import ProteinLigandContacts
+
+node = ProteinLigandContacts(
+    wnid="contacts_node",
+    ligand_selection="@CA",
+    protein_selection=":1-290",
+)
+```
+
+Computes protein-ligand contact fingerprints using ProLIF.
+
+**Input artifacts:**
+- `BaseTopologyFile`
+- `BaseTrajectoryFile`
+
+**Output artifacts:**
+- `ProLIFContactsCSVFile` -- one row per frame, one column per contact type
+
+**Optional dependency:** `prolif` (activate with `amberscope[analysis]`)
+
+### ProteinLigandSaltBridgeAnalysis and ProteinLigandWaterBridgeAnalysis
+
+```python
+from amberscope.worknodes import (
+    ProteinLigandSaltBridgeAnalysis,
+    ProteinLigandWaterBridgeAnalysis,
+)
+
+salt_node = ProteinLigandSaltBridgeAnalysis(wnid="salt_bridges")
+water_node = ProteinLigandWaterBridgeAnalysis(wnid="water_bridges")
+```
+
+Analyze salt and water bridge interactions between protein and ligand.
+
+**Input artifacts:** `BaseTopologyFile`, `BaseTrajectoryFile`
+
+**Output artifacts:**
+- `ProteinLigandSaltBridgeCSVFile` (salt only)
+- `ProteinLigandWaterBridgeCSVFile` (water only)
+
+### LigandRotatableBondDihedrals
+
+```python
+from amberscope.worknodes import LigandRotatableBondDihedrals
+
+node = LigandRotatableBondDihedrals(wnid="dihedrals")
+```
+
+Extract and analyze rotatable-bond torsion angles from the ligand.
+
+**Input artifacts:** `BaseTopologyFile`, `BaseTrajectoryFile`
+
+**Output artifacts:**
+- `LigandRotatableBondDihedralsCSVFile` -- one column per rotatable bond
+
+### ContactFrequencySummary and ContactBarcodePlot
+
+```python
+from amberscope.worknodes import (
+    ContactFrequencySummary,
+    ContactBarcodePlot,
+)
+
+summary_node = ContactFrequencySummary(wnid="contact_freq")
+barcode_node = ContactBarcodePlot(wnid="contact_barcode")
+```
+
+Aggregate contact data over frames and create a heatmap visualization.
+
+**Input artifacts (ContactFrequencySummary):** `ProLIFContactsCSVFile`
+
+**Output artifacts (ContactFrequencySummary):**
+- `ContactFrequencySummaryCSVFile`
+- `ContactFrequencyBlockSummaryCSVFile`
+
+**Input artifacts (ContactBarcodePlot):** `ProLIFContactsCSVFile`
+
+**Output artifacts (ContactBarcodePlot):** `ContactBarcodePlotPNG`
+
+**Optional dependency:** `matplotlib` (for barcode plots)
+
+### AnalysisHTMLReport
+
+```python
+from amberscope.worknodes import AnalysisHTMLReport
+
+node = AnalysisHTMLReport(wnid="analysis_report")
+```
+
+Renders an interactive HTML dashboard combining all available analysis outputs.
+
+**Input artifacts (all required):**
+- `ProteinLigandHBondCSVFile`
+- `ProLIFContactsCSVFile`
+- `ContactFrequencySummaryCSVFile`
+- `ContactFrequencyBlockSummaryCSVFile`
+- `ProteinLigandSaltBridgeCSVFile`
+- `ProteinLigandWaterBridgeCSVFile`
+- `LigandRotatableBondDihedralsCSVFile`
+- `LigandRotatableBondDihedralDiagramsCSVFile`
+- Optional: `WatpocketCSVFile` (if watpocket is available)
+
+**Output artifacts:** `AnalysisReportHTML`
+
+**Optional dependency:** `plotly` (activate with `amberscope[analysis]`)
+
+**Note:** Because this node requires every analysis artifact as input, it is a *terminal* factory and is only usable with a spec that produces all of them. It is excluded from `AnalysisSpec.default()`.
+
+## Pocket hydration: migrated from amberstudio
+
+### Watpocket
+
+```python
+from amberscope.worknodes import Watpocket
+
+node = Watpocket(
+    wnid="pocket_hydration",
+    resnums=["50", "100", "101"],  # Residue numbers to analyze
+)
+```
+
+Analyzes water penetration into protein pockets using the `watpocket` library.
+
+**Input artifacts (one of):**
+- Structure mode: `BaseStructureFile` (e.g., PDB)
+- Trajectory mode: `BaseTopologyFile` + `BaseTrajectoryFile`
+
+**Output artifacts:**
+- `WatpocketCSVFile` -- water penetration statistics
+- `WatpocketDrawPDB` -- PDB frames with water positions highlighted
+- `PythonScript` -- the analysis script
+
+**Optional dependency:** `watpocket>0.1.6` (activate with `amberscope[watpocket]`)
+
+**Parameters:**
+- `resnums` : `list[str]`
+  - Residue numbers to analyze (converted to CPPTraj selector format internally).
+
+## Trajectory analysis flows: migrated from ideayacustom
+
+The following flows were moved from `ideayacustom` to `amberscope`. See {doc}`flows` for details.
+
+- `TrajectoryAnalysisFlow` -- legacy single-trajectory flow with S3/tar runners
+- `ApoProteinRMSDFlow` -- RMSD analysis of apoprotein trajectories
+- `S3TarZekeAnalysisRunner`, `TarApoProteinRMSDRunner`, `S3TarApoProteinRMSDRunner` -- S3/tar staging and extraction runners
+
+These are re-exported from `amberscope.flows`.
+
+## Worknode implementation guide
+
+### New worknodes
+
+To add a new worknode to amberscope:
+
+1. Subclass `BaseSingleWorkNode`, `BaseFunnelWorkNode`, or `BaseBatchWorkNode`
+2. Decorate with `@worknodehelper`
+3. Name it `Scope*` (e.g., `ScopeMyAnalysis`)
+4. Implement all four template methods: `__init__`, `_run`, `_try_and_skip`, `fill_output_artifacts`
+   - `WorkNodeRegistryMeta` validates signatures at import time and rejects incomplete implementations
+5. Define input/output artifact types
+6. Export from `worknodes/__init__.py`
+7. Add tests
+
+### Registry collision
+
+The class-name namespace is global and flat across `amberstudio` + `amberscope` + `ideayacustom`. A duplicate class name or artifact `(prefix, suffix, tags)` triple causes an import-time crash, not a warning. Use `Scope*` prefixes for new classes to avoid collisions.
+
+See also: {doc}`development`.

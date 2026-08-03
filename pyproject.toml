@@ -31,9 +31,20 @@ dependencies = [
 [project.optional-dependencies]
 analysis = ["prolif", "plotly", "matplotlib"]
 watpocket = ["watpocket>0.1.6"]
+docs = [
+    "sphinx",
+    "sphinx_rtd_theme",
+    "readthedocs-sphinx-search",
+    "furo",
+    "myst_parser",
+    "sphinxcontrib-mermaid",
+    "sphinx-automodapi",
+    "sphinx-copybutton",
+    "sphinx-inline-tabs",
+]
 dev = ["scipy-stubs", "ruff>=0.12.8", "pytest", "pytest-xdist", "mypy>=1.0.0"]
 
-all = ["amberscope[analysis,watpocket,dev]"]
+all = ["amberscope[analysis,watpocket,docs,dev]"]
 
 [project.urls]
 Documentation = "https://github.com/ATTMOS/amberscope#readme"

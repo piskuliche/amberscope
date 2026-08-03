@@ -2,169 +2,136 @@
 amberscope
 ==========
 
-Trajectory-analysis worknodes, artifacts, and flows built on top of `amberstudio`_.
-
-.. _amberstudio: https://gitlab.com/RutgersLBSR/amberstudio
+Trajectory-analysis worknodes, artifacts, and flows built on top of `amberstudio <https://github.com/ATTMOS/amberstudio>`__.
 
 * Free software: MIT license
+* Documentation: See ``docs/build/html/`` after building, or `online <https://github.com/ATTMOS/amberscope#readme>`__
 
-What lives here
----------------
+Overview
+--------
 
-``amberscope`` owns the contact / bridge / dihedral / report family of trajectory
-analysis:
+``amberscope`` provides structural analysis of Amber MD and alchemical free-energy trajectories:
 
-* ``ProteinLigandContacts`` (ProLIF fingerprints)
-* ``ProteinLigandSaltBridgeAnalysis`` / ``ProteinLigandWaterBridgeAnalysis``
-* ``LigandRotatableBondDihedrals``
-* ``ContactFrequencySummary`` / ``ContactBarcodePlot``
-* ``AnalysisHTMLReport``
+**Trajectory analysis (migrated from amberstudio):**
 
-RMSD, RMSF, hydrogen bonds, water pockets, energy-term extraction, and the
-alchemical (edgembar) analysis chain stay in ``amberstudio``.
+* ``ProteinLigandContacts`` -- protein-ligand contact fingerprints (ProLIF)
+* ``ProteinLigandSaltBridgeAnalysis``, ``ProteinLigandWaterBridgeAnalysis`` -- structural interactions
+* ``LigandRotatableBondDihedrals`` -- ligand torsion analysis
+* ``ContactFrequencySummary``, ``ContactBarcodePlot`` -- aggregate contact analysis
+* ``AnalysisHTMLReport`` -- interactive HTML dashboard
 
-It also adds three things ``amberstudio`` does not have:
+**New capabilities:**
 
-* ``ScopeStateSlice`` -- the adapter that makes analysis behind ``LambdaMDRun``
-  possible at all.
-* ``inject_analysis()`` -- a DAG injector that bolts analysis subgraphs onto an
-  existing flow or pipeline.
-* ``ScopeTrialCollector`` / ``ScopeTrialReport`` -- per-trial aggregation into a
-  trial-indexed CSV pair plus one self-contained HTML report.
+* ``ScopeStateSlice`` -- adapter enabling analysis of alchemical (``LambdaMDRun``) trajectories
+* ``inject_analysis()`` -- DAG injector to bolt analysis subgraphs onto any flow
+* ``ScopeTrialCollector``, ``ScopeTrialReport`` -- per-trial aggregation into CSVs and HTML report
+* ``Watpocket`` -- water penetration pocket analysis (migrated from amberstudio)
+* ``TrajectoryAnalysisFlow``, runners -- S3/tar-backed trajectory analysis (migrated from ideayacustom)
 
-The dependency direction is strictly one way: ``amberscope`` imports
-``amberstudio``, never the other way around. Registration happens purely as an
-import-time metaclass side effect; there are no entry points.
+The dependency direction is **strictly one way:** ``amberscope`` imports ``amberstudio``, never the other way around. Registration happens as an import-time metaclass side effect with no entry points or plugin system.
 
-Analysing an alchemical run
----------------------------
+Quick example
+-------------
 
-``LambdaMDRun`` emits ``BaseTrajectoryStatesFile`` / ``BaseMdoutStates`` --
-lambda-keyed *collections* that live in a different hierarchy from
-``BaseTrajectoryFile``. Every trajectory-analysis worknode declares
-``input_artifact_types=(BaseTopologyFile, BaseTrajectoryFile)``, so none of them
-can consume alchemical output directly. ``ScopeStateSlice`` bridges the gap: it
-resolves a window at **run time** (``"first"``, ``"last"``, or an explicit
-lambda, because the schedule is produced upstream during execution), forwards
-topology and structure reference so the analysis node has the slice as its only
-predecessor, and stamps ``stage`` / ``trial`` / ``reverse`` / ``lambda_value``
-onto everything it emits.
-
-``inject_analysis`` wires that up for you::
+Inject analysis into a flow::
 
     import amberscope
     from amberstudio.flows import FlowABFEProduction
     from amberscope.injection import AnalysisSpec, inject_analysis, production_trials
 
-    flow = FlowABFEProduction(name="abfe", heating_restraint_mask=":1-10",
-                              end_trial_complex=4, end_trial_binder=2)
+    flow = FlowABFEProduction(
+        name="abfe",
+        heating_restraint_mask=":1-10",
+        end_trial_complex=4,
+        end_trial_binder=2
+    )
+
     result = inject_analysis(
         flow,
-        AnalysisSpec.rmsd(),
+        AnalysisSpec.rmsd() | AnalysisSpec.contacts() | AnalysisSpec.hbonds(),
         select=production_trials,
         states=("first", "last"),
     )
-    print(len(result.created_nodes), result.provenance)
 
-``AnalysisSpec`` presets compose with ``|``::
+    print(f"Injected {len(result.created_nodes)} nodes")
 
-    spec = AnalysisSpec.rmsd() | AnalysisSpec.contacts() | AnalysisSpec.hbonds()
+Compose specs with ``|`` to build larger analysis pipelines::
 
-.. warning::
+    spec = (
+        AnalysisSpec.rmsd()
+        | AnalysisSpec.contacts()
+        | AnalysisSpec.hbonds()
+        | AnalysisSpec.bridges()
+    )
 
-   **Mind the node count.** One analysis chain is created per
-   ``(target, window)`` pair -- sharing a chain between two windows would make
-   two ``ScopeStateSlice`` nodes emit the same trajectory artifact into one
-   consumer and trip the scheduler's ancestor-collision guard.
-
-   A default ``FlowABFEProduction`` has 4 complex + 2 binder production trials.
-   With ``states=("first", "last")`` and ``AnalysisSpec.default()`` (5
-   factories) that is ``6 x 2 x (1 slice + 5 analysis) = 72`` new work nodes,
-   plus a collector and a report. Keep ``AnalysisSpec.default()`` lean, and
-   narrow ``select=`` / ``states=`` when the graph gets uncomfortable.
-
-Listing the flows
+Key design points
 -----------------
 
-``amberscope`` flows are visible to ``amberstudio``'s CLI::
+**Alchemical analysis:** ``LambdaMDRun`` emits lambda-keyed trajectory collections that are incompatible with standard trajectory-analysis nodes. ``ScopeStateSlice`` resolves one window (``"first"``, ``"last"``, or a lambda value) at run time and forwards topology so the analysis node has only one predecessor, avoiding the scheduler's ancestor-collision guard.
 
-    printflow --module amberscope.flows
-    printflow --module amberscope.flows ScopeMDAnalysisFlow
+**One analysis chain per (target, window):** Sharing an analysis node between two windows violates the ancestor-collision guard. The injector creates one complete chain per ``(target, window)`` pair.
 
-.. warning::
+**Cost arithmetic:** A default ``FlowABFEProduction`` (6 production trials) with ``states=("first", "last")`` (2 windows) and ``AnalysisSpec.default()`` (5 factories) = ``6 × 2 × (1 slice + 5 analysis) = 72`` new nodes plus collector and reporter. Keep specs lean and narrow selectors when needed.
 
-   Class names and artifact ``(prefix, suffix, tags)`` triples are a single
-   global namespace shared by ``amberstudio``, ``amberscope``, and
-   ``ideayacustom``. An ``amberstudio`` old enough to still define the classes
-   listed above will raise at import time when ``amberscope`` is also installed.
-   Install a matched pair.
+**Matched amberstudio version required:** Old amberstudio that still defines the migrated classes crashes at import time. Always use a matched pair.
 
 Installation
 ------------
 
-From source (development)::
+Clone and install in editable mode::
 
     git clone git@github.com:ATTMOS/amberscope.git
     cd amberscope
-    pip install -e ".[dev,analysis]"
+    pip install -e ".[all]"
 
-The ``analysis`` extra pulls ``prolif``, ``plotly``, and ``matplotlib``. Without
-it, ``ProteinLigandContacts``, ``ContactBarcodePlot``, and ``AnalysisHTMLReport``
-raise ``ImportError`` at construction time.
+Extras: ``analysis`` (prolif, plotly, matplotlib), ``watpocket``, ``dev``, ``docs``.
+
+Build documentation::
+
+    pip install -e ".[docs]"
+    sphinx-build -b html docs/source/ docs/build/html/
+
+See ``docs/build/html/index.html`` or read ``docs/source/`` for full documentation.
 
 Requirements
 ------------
 
-``amberscope`` depends on ``amberstudio``, which shells out to external Amber
-binaries (``antechamber``, ``tleap``, ``ambpdb``, ``cpptraj``, ``pmemd``,
-``pmemd.cuda``, ``pmemd.cuda_MPI``). These must be available on ``PATH`` via an
-Amber installation.
+``amberscope`` depends on ``amberstudio``, which requires Amber/AmberTools binaries on ``PATH`` (``tleap``, ``antechamber``, ``pdb4amber``, ``pmemd``, ``pmemd.cuda``, etc.).
 
-Development
------------
+Development and testing
+-----------------------
 
-Validation, from the repository root::
+Run validation from the repository root::
 
     ruff check src tests
     mypy src tests
     pytest
-    ruff format src tests
 
-Unlike ``amberstudio`` and ``ideayacustom``, ``mypy.ini`` here does **not** set
-``ignore_errors = True``; ``mypy src tests`` is expected to come back clean.
+Unlike ``amberstudio`` and ``ideayacustom``, ``mypy.ini`` does **not** set ``ignore_errors = True``. Code must type-check clean.
 
-Integration tests are skipped unless ``TEST_AMBERSCOPE_INTEGRATION=1`` is set.
-``amberscope`` ships no benchmark data of its own: those tests read
-``amberstudio``'s ``tests/data/integration/`` fixtures from the sibling checkout
-(override with ``TEST_AMBERSCOPE_AMBERSTUDIO_DATA``) and skip when it is absent.
+Integration tests (skipped by default)::
 
-Naming convention
------------------
+    TEST_AMBERSCOPE_INTEGRATION=1 pytest
 
-Newly authored ``amberscope`` classes are prefixed ``Scope`` (``ScopeStateSlice``,
-``ScopeTrialSummaryCSV``, ...) so they cannot collide with ``amberstudio`` names.
-Classes migrated out of ``amberstudio`` deliberately keep their original names,
-prefixes, suffixes, and tags: renaming them would change the identity that
-``ArtifactRegistry.create_instance_by_filename`` and ``artifactmap.yaml`` resolve
-against.
+Tests read amberstudio's ``tests/data/integration/`` fixtures from the sibling worktree. Skip when absent.
 
-Mirrors
--------
+Naming conventions
+------------------
 
-``origin`` is canonical and lives on GitHub. GitHub Actions mirrors ``main`` and
-``dev`` to GitLab and ``gh`` automatically. Tags are mirrored only when they
-point to commits on ``main``.
+**New classes:** Prefix with ``Scope*`` and use ``scope-*`` artifact prefixes (e.g., ``ScopeStateSlice``, ``ScopeTrialSummaryCSV``).
 
-To release a new version:
+**Moved classes:** Keep original names and ``(prefix, suffix, tags)`` triples. Renaming breaks ``ArtifactRegistry`` filename-driven resolution and existing ``artifactmap.yaml`` files.
 
-1. Commit and push the release changes to ``main``.
-2. Tag and push::
+The class-name and artifact-identity namespaces are global and flat across ``amberstudio`` + ``amberscope`` + ``ideayacustom``. Collisions are detected at import time.
 
-       git tag x.y.z
-       git push origin x.y.z
+Mirrors and releases
+--------------------
 
-   The package version is derived from the pushed tag.
+``origin`` is canonical on GitHub. GitHub Actions mirrors ``main`` and ``dev`` to GitLab and ``gh``. Tags are mirrored only when they point to commits on ``main``.
 
-Pushing a tag to ``origin`` triggers GitHub Actions, which mirrors the tag to
-GitLab and ``gh``. The GitLab CI pipeline then builds the wheel and sdist and
-publishes them to the GitLab Package Registry.
+To release::
+
+    git tag x.y.z
+    git push origin x.y.z
+
+The package version is derived from the tag. Pushing to ``origin`` triggers GitHub Actions, which mirrors to GitLab and ``gh``. GitLab CI then publishes the wheel and sdist to the GitLab Package Registry.

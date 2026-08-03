@@ -1,0 +1,319 @@
+# Injection: attaching analysis to workflows
+
+The `inject_analysis()` function solves the core problem: how to attach post-hoc trajectory analysis to **any** amberstudio flow, including alchemical (`LambdaMDRun`) output, without hand-wiring each analysis chain. This page explains the problem, the solution, and how to use it.
+
+## The problem: alchemical trajectories are different
+
+`LambdaMDRun` and every other `BaseLambdaMDWorkNode` emit *collection* artifacts:
+
+- `BaseTrajectoryStatesFile` -- one trajectory file per lambda value
+- `BaseMdoutStates` -- energy/data per lambda
+- `BaseRestartStatesFile` -- restart frames per lambda
+
+These live in a different artifact hierarchy from regular MD output:
+
+- `MDRun` emits `BaseTrajectoryFile`, `BaseTopologyFile`, `BaseStructureReferenceFile`
+
+**Every trajectory-analysis worknode declares:**
+
+```python
+input_artifact_types = (BaseTopologyFile, BaseTrajectoryFile)
+```
+
+So none of them can consume alchemical output directly. Before `amberscope`, if you wanted to analyze a `LambdaMDRun` trajectory, you had to hand-wire it yourself using `amberstudio.worknodes.analysis.filterstates.FilterStates` and carefully manage the wiring to avoid triggering the ancestor-collision guard.
+
+## The solution: ScopeStateSlice
+
+`ScopeStateSlice` is an adapter that bridges the gap. It takes a lambda-keyed collection and extracts one window:
+
+```python
+from amberscope.worknodes import ScopeStateSlice
+
+# Resolve "first" (or "last", or a specific lambda value) at run time
+slice_node = ScopeStateSlice(
+    wnid="slice_t1_c_abfe",
+    state="first",
+)
+```
+
+### How it works
+
+1. **Resolves the window at run time**, never at DAG-build time. The `LambdaSchedule` is produced upstream *during execution*, so a DAG injector cannot know the concrete lambda values when it wires the graph. `state` accepts:
+   - `"first"` -- first lambda value emitted
+   - `"last"` -- last lambda value emitted
+   - A numeric lambda value (e.g., `0.5`) -- exact match
+
+2. **Forwards topology and structure reference**. The downstream analysis node therefore has the slice as its *only* predecessor, which avoids the ancestor-collision guard in `amberstudio.schedulers.schedulers.BaseScheduler.get_output_from_ancestors`.
+
+3. **Stamps provenance**. Reads `stage`, `trial`, `reverse` off the input `BaseMdoutStates` (preserved there by `BaseLambdaMDWorkNode.fill_output_artifacts()`) and adds the resolved lambda value to every emitted artifact. Trial identity is never re-derived from node ids.
+
+### Input and output artifacts
+
+| Input | Type |
+|-------|------|
+| Topology | `BaseTopologyFile` |
+| States | `BaseTrajectoryStatesFile` |
+| Mdout | `BaseMdoutStates` (optional) |
+| Restart states | `BaseRestartStatesFile` (optional) |
+| Reference | `BaseStructureReferenceFile` (optional) |
+
+| Output | Type | Provenance |
+|--------|------|-----------|
+| Trajectory | `BaseTrajectoryFile` | stage, trial, reverse, lambda_value |
+| Topology | `BaseTopologyFile` | stage, trial, reverse, lambda_value |
+| Reference | `BaseStructureReferenceFile` | stage, trial, reverse, lambda_value |
+
+## The injector: inject_analysis()
+
+```python
+from amberscope.injection import inject_analysis, AnalysisSpec
+
+result = inject_analysis(
+    flow,
+    spec=AnalysisSpec.rmsd(),
+    select=production_trials,
+    states=("first", "last"),
+    collect=True,
+    report=True,
+    wnid_prefix="scope",
+    skippable=True,
+)
+```
+
+### Parameters
+
+**target** : `BaseFlow` or `Pipeline`
+- Graph to mutate **in place**. The function adds nodes and edges to the DAG and returns an `InjectionResult`.
+
+**spec** : `AnalysisSpec`, default `AnalysisSpec.default()`
+- Which analysis nodes to create per `(target, window)`. Built from factory functions; compose multiple specs with `|`.
+
+**select** : Selector callable, default `production_trials`
+- Function that takes the DAG and returns a list of `TargetNode` objects. Selectors filter by:
+  - Node id (glob patterns on `include=` and `exclude=`)
+  - Node type (`kind="md"` or `kind="lambda"`)
+  - Trial identity (regex on `t{n}_{env}_{flow}`, or live `node.trial` / `node.stage` / `node.reverse`)
+  - Environment (`env="complex"` or `env="binder"`)
+  
+  Built-in selectors: `select_md_nodes`, `select_lambda_nodes`, `production_trials`.
+
+**states** : Sequence of str or float, default `("first", "last")`
+- Lambda windows to slice. Only used for `kind == "lambda"` targets. Each entry is resolved at run time by `ScopeStateSlice`.
+
+**collect** : bool, default `True`
+- Append a `ScopeTrialCollector` funnel over every created analysis node, rolling outputs into trial-indexed CSVs.
+
+**report** : bool, default `True`
+- Append a `ScopeTrialReport` after the collector, rendering an interactive plotly HTML dashboard. Ignored when `collect=False`.
+
+**wnid_prefix** : str, default `"scope"`
+- Prefix for every created work node id (e.g., `"scope_ligand_rmsd_t0_c_flow"`).
+
+**skippable** : bool, default `True`
+- `skippable` flag forwarded to the collector and reporter. Analysis nodes keep their factory defaults.
+
+### Return value: InjectionResult
+
+```python
+@dataclass
+class InjectionResult:
+    targets: list[TargetNode]
+    slices: list[ScopeStateSlice]
+    analysis_nodes: list[BaseWorkNode]
+    collector: Optional[ScopeTrialCollector]
+    reporter: Optional[ScopeTrialReport]
+    provenance: dict[str, dict[str, Any]]
+    
+    @property
+    def created_nodes(self) -> list[BaseWorkNode]:
+        """Every node this injection added, in creation order."""
+```
+
+The **provenance** dict maps each created node id to:
+
+```text
+{
+    "env": "complex" or "binder",
+    "trial": <int>,
+    "stage": <str>,
+    "reverse": <bool>,
+    "lambda": "first" or "last" or <float>,
+    "source": <id of the source MD/lambda node>
+}
+```
+
+This mapping is passed to `ScopeTrialCollector` so trial identity is never re-derived from node ids downstream.
+
+## AnalysisSpec: declarative analysis factories
+
+An `AnalysisSpec` bundles:
+- **Factories** -- callables that build analysis worknodes
+- **Shared parameters** -- selection strings and block-averaging knobs
+
+```python
+from amberscope.injection import AnalysisSpec
+
+# Single preset
+spec = AnalysisSpec.rmsd()
+
+# Compose with |
+spec = AnalysisSpec.rmsd() | AnalysisSpec.contacts() | AnalysisSpec.hbonds()
+
+# Customize parameters
+spec = AnalysisSpec.rmsd(
+    ligand_selection="@CA",
+    protein_rmsd_mask=":1-290",
+    binding_site_selection=":1-50",
+)
+```
+
+### Presets
+
+| Preset | Factories | Count | Notes |
+|--------|-----------|-------|-------|
+| `.rmsd()` | Ligand RMSD, Protein RMSD, Binding-site RMSD | 3 | From amberstudio |
+| `.rmsf()` | Binding-site RMSF | 1 | From amberstudio |
+| `.hbonds()` | Protein-ligand hydrogen bonds | 1 | From amberstudio |
+| `.contacts()` | Protein-ligand contacts (ProLIF) | 1 | From amberscope |
+| `.bridges()` | Salt bridges, water bridges | 2 | From amberscope |
+| `.dihedrals()` | Ligand rotatable-bond dihedrals | 1 | From amberscope |
+| `.report()` | Analysis HTML report | 1 | Terminal; requires all inputs |
+| `.default()` | RMSD, RMSF, HBonds, Contacts, Bridges | 5 | Excludes `.report()` |
+
+**Note:** `.report()` is excluded from `.default()` because `AnalysisHTMLReport` declares every analysis artifact as a *required* input; it is only usable with a spec that produces all of them. `.contacts()` builds only `ProteinLigandContacts`; `ContactFrequencySummary` and `ContactBarcodePlot` consume its output and would need a second wiring level, which the injector does not support.
+
+### Shared parameters
+
+Available across all specs (customize by composing):
+
+```python
+spec = AnalysisSpec.rmsd(
+    ligand_selection="@CA",
+    protein_rmsd_mask=":1-290",
+    binding_site_selection=":1-50",
+    # Block averaging (for RMSD, RMSF, HBonds)
+    block_average=True,
+    block_n_blocks=5,
+    block_size=None,
+    block_confidence_level=0.95,
+)
+```
+
+When specs compose with `|`, the left-hand side's parameters win on conflict.
+
+## Wiring rules and invariants
+
+### MD targets vs. lambda targets
+
+- **MD** (`kind="md"`): Analysis nodes attach directly to `MDRun`. No adapter needed.
+- **Lambda** (`kind="lambda"`): One `ScopeStateSlice` is inserted per requested window, and analysis nodes hang off *the slice*.
+
+### One analysis chain per (target, window)
+
+This is a hard constraint. Two `ScopeStateSlice` nodes feeding one analysis node would both emit (e.g.) `ComplexProteinLigandTrajectoryNC` and trip the ancestor-collision guard:
+
+```python
+# This wiring is forbidden:
+flow.dag.add_edge(slice_1, rmsd_node)
+flow.dag.add_edge(slice_2, rmsd_node)  # Collision! Both emit BaseTrajectoryFile
+```
+
+The injector enforces this by creating one complete analysis chain per `(target, window)` pair. If you need to analyze multiple windows, each gets its own chain.
+
+### Cost arithmetic
+
+`FlowABFEProduction` with the shipped defaults has 4 complex + 2 binder production trials.
+
+- With `states=("first", "last")` (2 windows): 6 targets × 2 windows = 12 slices
+- With `AnalysisSpec.default()` (5 factories): 12 slices × 5 = 60 analysis nodes
+- Plus 1 collector + 1 reporter = 62 total new nodes
+
+Keep `AnalysisSpec.default()` lean, and narrow `select=` / `states=` when the graph gets uncomfortable.
+
+### Acyclicity
+
+`inject_analysis()` asserts that the flow remains acyclic after injection. If this assertion fails, your selector or state configuration is invalid.
+
+## Selectors
+
+A `Selector` is any callable that takes a `nx.DiGraph` and returns a `list[TargetNode]`.
+
+### Built-in selectors
+
+**`production_trials`**
+- Selects all `LambdaMDRun` nodes matching the `t{n}_{env}_{flow}` pattern (the standard production trial wnid schema).
+- Distinguishes production runs from heat/equilibration stages by testing the live `node.trial`, `node.stage`, `node.reverse` attributes.
+
+**`select_md_nodes(include=None, exclude=None)`**
+- Selects all `MDRun` nodes.
+- `include` and `exclude` are glob patterns on `node.id`.
+
+**`select_lambda_nodes(base=LambdaMDRun, include=None, exclude=None)`**
+- Selects all `BaseLambdaMDWorkNode` subclasses (default `LambdaMDRun`).
+- `include` and `exclude` are glob patterns on `node.id`.
+
+### Example: custom selector
+
+```python
+from amberscope.injection.selectors import TargetNode
+
+def select_binder_trials_only(dag):
+    """Select only binder production trials."""
+    nodes = []
+    for node in dag.nodes:
+        if hasattr(node, "trial") and node.trial is not None:
+            if node.id.endswith("_binder_flow"):  # or check node attributes
+                nodes.append(TargetNode(node, kind="lambda", env="binder", trial=node.trial))
+    return nodes
+
+result = inject_analysis(
+    flow,
+    AnalysisSpec.rmsd(),
+    select=select_binder_trials_only,
+)
+```
+
+## Example: end-to-end injection
+
+```python
+from amberstudio.flows import FlowABFEProduction
+from amberstudio.schedulers import DefaultScheduler
+from amberstudio.pipeline import Pipeline
+from amberscope.injection import inject_analysis, AnalysisSpec, production_trials
+
+# Create a pipeline and flow
+pipeline = Pipeline(
+    "abfe",
+    cwd="./systems",
+    scheduler=DefaultScheduler(max_cores=20),
+)
+
+flow = FlowABFEProduction(
+    heating_restraint_mask=":1-290&!@H=",
+    complex_restraint_mask=":1-290&!@H=",
+)
+
+pipeline.append_flow(flow)
+
+# Inject analysis: RMSD at first and last lambda
+result = inject_analysis(
+    flow,
+    AnalysisSpec.rmsd(),
+    select=production_trials,
+    states=("first", "last"),
+)
+
+print(f"Injected {len(result.created_nodes)} nodes")
+print(f"Analysis nodes: {[n.id for n in result.analysis_nodes[:5]]}")
+print(f"Collector: {result.collector.id if result.collector else None}")
+print(f"Reporter: {result.reporter.id if result.reporter else None}")
+
+# Run the pipeline
+pipeline.launch()
+```
+
+## See also
+
+- {doc}`worknodes` -- reference for all injected worknodes
+- {doc}`artifacts` -- reference for artifact classes
+- {doc}`flows` -- the preset `ScopeMDAnalysisFlow` and `with_analysis()` helper
