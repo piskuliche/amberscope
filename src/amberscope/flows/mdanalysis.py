@@ -22,6 +22,8 @@ from amberscope.injection.inject import inject_analysis
 from amberscope.injection.selectors import TargetNode
 from amberscope.injection.spec import AnalysisSpec
 
+from amberscope.worknodes.s3analysis import build_s3_analysis_node
+
 __all__ = ("ScopeMDAnalysisFlow", "with_analysis")
 
 
@@ -39,6 +41,14 @@ class ScopeMDAnalysisFlow(BaseFlow):
         to the factories.
     trial : int, optional
         Trial index recorded on the synthetic :class:`TargetNode`.
+    s3_analysis_url : str, optional
+        When given, a single
+        :class:`~amberscope.worknodes.s3analysis.ScopeS3AnalysisBackup` funnel is
+        appended as a **side branch** (not on the ``leaf`` path) and every analysis
+        and terminal node fans into it.  Trajectories are never uploaded.
+    s3_mover : Any, optional
+        Pre-built S3 mover injected into the backup node, for tests.  Ignored when
+        ``s3_analysis_url`` is ``None``.
 
     Attributes
     ----------
@@ -46,6 +56,13 @@ class ScopeMDAnalysisFlow(BaseFlow):
         Nodes hanging directly off ``root``.
     terminal_nodes : list[BaseWorkNode]
         Fan-in nodes wired between ``analysis_nodes`` and ``leaf``.
+    s3_analysis_node : ScopeS3AnalysisBackup or None
+        The side-branch uploader, when ``s3_analysis_url`` was given.
+
+    Raises
+    ------
+    ImportError
+        If ``s3_analysis_url`` is given but boto3 / ``S3Backup`` is unavailable.
 
     Examples
     --------
@@ -61,6 +78,8 @@ class ScopeMDAnalysisFlow(BaseFlow):
         spec: Optional[AnalysisSpec] = None,
         env: Optional[str] = None,
         trial: Optional[int] = None,
+        s3_analysis_url: Optional[str] = None,
+        s3_mover: Optional[Any] = None,
     ) -> None:
         super().__init__(name)
         self.spec = AnalysisSpec.default() if spec is None else spec
@@ -86,6 +105,18 @@ class ScopeMDAnalysisFlow(BaseFlow):
         if not self.terminal_nodes:
             for node in self.analysis_nodes:
                 self.dag.add_edge(node, self.leaf)
+
+        # Side branch: the uploader is never on the ``leaf`` path, so it cannot
+        # gate the analysis outputs a downstream flow consumes.
+        self.s3_analysis_node = build_s3_analysis_node(
+            s3_analysis_url,
+            wnid=f"s3analysis_{self.name}",
+            flow_name=self.name,
+            s3_mover=s3_mover,
+        )
+        if self.s3_analysis_node is not None:
+            for node in [*self.analysis_nodes, *self.terminal_nodes]:
+                self.dag.add_edge(node, self.s3_analysis_node)
 
 
 def _factory_name(factory: Any) -> str:
