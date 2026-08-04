@@ -35,7 +35,16 @@ Create and activate a virtual environment:
 uv venv .venv && source .venv/bin/activate
 ```
 
-Install in editable mode. Extras: `analysis`, `watpocket`, `dev`, or `all`:
+Install in editable mode. A plain install is fully usable: `prolif`, `plotly`, `matplotlib` and
+`pandas` are required dependencies, so every flow and worknode works out of the box.
+
+```bash
+pip install -e .
+```
+
+Extras are only needed for optional features and tooling: `watpocket`, `docs`, `dev`, or `all`.
+The `analysis` extra still resolves but is **deprecated and empty** -- its packages are now
+required dependencies.
 
 ```bash
 pip install -e ".[all]"

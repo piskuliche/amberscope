@@ -26,10 +26,24 @@ classifiers = [
 # because WorkNodeRegistryMeta/ArtifactRegistry reject duplicate class names.
 dependencies = [
     "amberstudio",
+    # The analysis worknodes *are* the package: AnalysisSpec.default() builds
+    # contact/report nodes, so these cannot be optional without making the
+    # default install unusable. See ATTMOS/amberscope#3.
+    "prolif",
+    "plotly",
+    "matplotlib",
+    # Imported at module scope by worknodes/analysis/{prolifcontacts,
+    # contactsummary,report}.py; previously survived only transitively via
+    # MDAnalysis.
+    "pandas",
 ]
 
 [project.optional-dependencies]
-analysis = ["prolif", "plotly", "matplotlib"]
+# DEPRECATED: `prolif`, `plotly` and `matplotlib` are now required runtime
+# dependencies. The `analysis` extra is retained as an empty alias for one
+# release so existing `amberscope[analysis]` installs keep resolving; it will be
+# removed afterwards.
+analysis = []
 watpocket = ["watpocket>0.1.6"]
 docs = [
     "sphinx",

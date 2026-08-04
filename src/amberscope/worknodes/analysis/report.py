@@ -238,7 +238,10 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
         super().__init__(wnid=wnid, *args, **kwargs)
         node_logger = self.node_logger or logging.getLogger(__name__)
         if find_spec("plotly") is None:
-            err_msg = "plotly is not installed. Cannot use this worknode."
+            err_msg = (
+                "plotly is required by amberscope but is not importable. "
+                "Cannot use this worknode. Reinstall with: pip install amberscope"
+            )
             node_logger.error(err_msg)
             raise ImportError(err_msg)
         if max_table_rows < 1:

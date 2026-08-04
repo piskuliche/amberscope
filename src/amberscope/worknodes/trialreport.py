@@ -2,9 +2,10 @@
 
 Structural model: ``amberstudio.worknodes.analysis.energyterms.PlotAll`` (batch
 node, one self-contained HTML for the whole run, one artifact instance per
-system).  Optional-dependency handling follows the amberscope/amberstudio
+system).  ``plotly`` is a required amberscope dependency; the guard follows the amberscope/amberstudio
 convention used by ``AnalysisHTMLReport``: probe with ``find_spec`` and raise a
-clear ``ImportError`` in ``__init__`` rather than deferring to ``_run``.
+clear ``ImportError`` in ``__init__`` rather than deferring to ``_run``, so a
+force-install without dependencies still fails at construction time.
 """
 
 from __future__ import annotations
@@ -78,7 +79,10 @@ class ScopeTrialReport(BaseBatchWorkNode):
         super().__init__(wnid=wnid, *args, **kwargs)
         node_logger = self.node_logger or logging.getLogger(__name__)
         if find_spec("plotly") is None:
-            err_msg = "plotly is not installed. Cannot use this worknode."
+            err_msg = (
+                "plotly is required by amberscope but is not importable. "
+                "Cannot use this worknode. Reinstall with: pip install amberscope"
+            )
             node_logger.error(err_msg)
             raise ImportError(err_msg)
         if label is not None and (not label or not label.replace("_", "").replace("-", "").isalnum()):

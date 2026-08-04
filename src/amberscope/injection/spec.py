@@ -126,9 +126,10 @@ def _hbonds(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode
 
 
 # --------------------------------------------------------------------- amberscope
-# Imported lazily inside the factories: `prolif` / `plotly` are optional extras,
-# and importing them at module scope would make `AnalysisSpec` unusable without
-# them even for specs that never build those nodes.
+# Imported lazily inside the factories: `prolif` / `plotly` are required
+# dependencies, but keeping the import at factory scope means a force-install
+# missing them still leaves `AnalysisSpec` usable for specs that never build
+# those nodes.
 
 
 def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:

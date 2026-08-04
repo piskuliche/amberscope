@@ -74,6 +74,15 @@ def require_plotly() -> None:
         _pytest.skip("plotly is not installed")
 
 
+def require_matplotlib() -> None:
+    try:
+        import matplotlib  # noqa: F401
+    except ImportError:
+        import pytest as _pytest
+
+        _pytest.skip("matplotlib is not installed")
+
+
 @dataclass(frozen=True)
 class MaterializedWorkspace:
     root: Path

@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tests._workspace_harness import require_plotly, require_prolif
+from tests._workspace_harness import require_matplotlib, require_plotly, require_prolif
 
 from amberstudio.artifacts import (
     ArtifactContainer,
@@ -372,6 +372,7 @@ def _make_contact_summary_node(tmp_path: Path, **kwargs) -> ContactFrequencySumm
 
 
 def _make_contact_barcode_node(tmp_path: Path, **kwargs) -> ContactBarcodePlot:
+    require_matplotlib()
     node = ContactBarcodePlot("contact_barcode", logger=False, **kwargs)
     node.work_dir = tmp_path / "work"
     node.work_dir.mkdir()

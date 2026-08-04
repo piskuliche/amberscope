@@ -147,7 +147,7 @@ Computes protein-ligand contact fingerprints using ProLIF.
 **Output artifacts:**
 - `ProLIFContactsCSVFile` -- one row per frame, one column per contact type
 
-**Optional dependency:** `prolif` (activate with `amberscope[analysis]`)
+**Required dependency:** `prolif` (installed by default with `amberscope`)
 
 ### ProteinLigandSaltBridgeAnalysis and ProteinLigandWaterBridgeAnalysis
 
@@ -208,7 +208,7 @@ Aggregate contact data over frames and create a heatmap visualization.
 
 **Output artifacts (ContactBarcodePlot):** `ContactBarcodePlotPNG`
 
-**Optional dependency:** `matplotlib` (for barcode plots)
+**Required dependency:** `matplotlib` (installed by default with `amberscope`; used for barcode plots)
 
 ### AnalysisHTMLReport
 
@@ -233,7 +233,7 @@ Renders an interactive HTML dashboard combining all available analysis outputs.
 
 **Output artifacts:** `AnalysisReportHTML`
 
-**Optional dependency:** `plotly` (activate with `amberscope[analysis]`)
+**Required dependency:** `plotly` (installed by default with `amberscope`)
 
 **Note:** Because this node requires every analysis artifact as input, it is a *terminal* factory and is only usable with a spec that produces all of them. It is excluded from `AnalysisSpec.default()`.
 
