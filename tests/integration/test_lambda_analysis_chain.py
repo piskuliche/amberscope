@@ -9,6 +9,7 @@ consuming ``LambdaMDRun`` output, end to end through a real ``Pipeline`` and
 from __future__ import annotations
 
 import csv
+import os
 import shutil
 from pathlib import Path
 
@@ -90,8 +91,15 @@ def test_lambda_analysis_chain_end_to_end(pipeline_cwd: Path) -> None:
 
     # The slice bridged the states hierarchy into a plain trajectory.
     slice_out = pipeline.artifacts[state_slice.id][SYSNAME]
-    assert Path(slice_out["BaseTrajectoryFile"].filepath).name == f"complex_{SYSNAME}_0.20000.nc"
+    sliced_trajectory = Path(slice_out["BaseTrajectoryFile"].filepath)
+    assert sliced_trajectory.name == f"complex_{SYSNAME}_0.20000.nc"
     assert "BaseTopologyFile" in slice_out
+
+    # Default `link_trajectory="auto"` on a local run: a relative, resolving symlink.
+    assert sliced_trajectory.is_symlink()
+    assert not Path(os.readlink(sliced_trajectory)).is_absolute()
+    assert sliced_trajectory.exists()
+    assert not Path(slice_out["BaseTopologyFile"].filepath).is_symlink()
 
     # LigandRMSD -- an amberstudio node that cannot read *States artifacts --
     # consumed it without any change on the amberstudio side.
@@ -118,3 +126,40 @@ def test_lambda_analysis_chain_end_to_end(pipeline_cwd: Path) -> None:
     _stats_header, stats_rows = _read_csv(stats_path)
     assert len(stats_rows) == 1
     assert int(stats_rows[0][5]) == len(rows)
+
+
+def _rmsd_through_slice(cwd: Path, name: str, link_trajectory: str) -> tuple[Path, str]:
+    """Run ``ScopeStateSlice -> LigandRMSD`` once and return the RMSD data path and its text."""
+    state_slice = ScopeStateSlice(wnid="scope_slice_last", state="last", link_trajectory=link_trajectory)  # type: ignore[arg-type]
+    ligand_rmsd = LigandRMSD(
+        "scope_ligand_rmsd_last",
+        ligand_selection="resname LIG",
+        fit_selection=None,
+        reference_frame=0,
+    )
+    flow = _make_linear_flow(name, state_slice, ligand_rmsd)
+    pipeline = _run(cwd, flow, name)
+
+    trajectory = Path(pipeline.artifacts[state_slice.id][SYSNAME]["BaseTrajectoryFile"].filepath)
+    rmsd_dat = Path(pipeline.artifacts[ligand_rmsd.id][SYSNAME][LigandRMSDDataFile.__name__].filepath)
+    assert trajectory.is_symlink() is (link_trajectory != "never")
+    return trajectory, rmsd_dat.read_text(encoding="utf-8")
+
+
+def test_ligand_rmsd_is_identical_through_a_link_and_a_copy(pipeline_cwd: Path, tmp_path: Path) -> None:
+    """MDAnalysis reads through the symlink transparently: identical RMSD either way.
+
+    Creates no benchmark data -- the two runs are compared against each other, in ``tmp_path``.
+    """
+    copy_cwd = tmp_path / "pipeline_cwd_copy"
+    shutil.copytree(pipeline_cwd, copy_cwd)
+
+    linked_traj, linked_rmsd = _rmsd_through_slice(pipeline_cwd, "scope_chain_linked", "always")
+    copied_traj, copied_rmsd = _rmsd_through_slice(copy_cwd, "scope_chain_copied", "never")
+
+    assert linked_rmsd == copied_rmsd
+    assert linked_rmsd.strip(), "expected a non-empty RMSD series"
+
+    # And the saving is real: the link costs bytes, the copy costs the whole trajectory.
+    assert linked_traj.lstat().st_size < copied_traj.lstat().st_size
+    assert linked_traj.stat().st_size == copied_traj.stat().st_size

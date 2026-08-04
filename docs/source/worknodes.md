@@ -34,6 +34,28 @@ All outputs carry provenance stamps: `stage`, `trial`, `reverse`, `lambda_value`
 **Parameters:**
 - `state` : `"first"` | `"last"` | numeric lambda value
   - Resolved at run time; `"first"` and `"last"` match against the emitted `LambdaSchedule`.
+- `link_trajectory` : `"auto"` (default) | `"always"` | `"never"`
+  - How the sliced trajectory is materialized into `work_dir`:
+    - `"auto"` -- symlink when the node has no `remote_server`, copy otherwise. Correct by default.
+    - `"always"` -- symlink unconditionally, including for remote execution. Only use this when the
+      transfer layer dereferences links; amberstudio's rsync helper passes `-L` only for directories
+      named `Root`, so a plain remote run would ship a dangling link.
+    - `"never"` -- always copy. The pre-existing behaviour and the escape hatch.
+  - Topology and structure reference are **always** copied, in every mode.
+  - Link targets are written *relative* to the link's own directory, so moving or archiving the
+    pipeline tree keeps them valid.
+
+```python
+node = ScopeStateSlice(wnid="slice_node_id", state="last", link_trajectory="never")
+```
+
+**Hazards of symlinked trajectories (documented, not fixed):**
+1. *Checkpoint restore becomes coupled to the source file's lifetime.* amberstudio's checkpoint
+   validation uses `Path.exists()`, which follows links, so deleting or archiving the upstream
+   lambda-window trajectory invalidates restore for the **whole pipeline**, not only the slice node.
+2. *Write-through aliasing.* The link points at the real upstream trajectory. Consumers of
+   `ScopeStateSlice` output must treat the trajectory as **read-only**; every current analysis node
+   only reads it via `mda.Universe`.
 
 **See also:** {doc}`injection` for detailed explanation.
 

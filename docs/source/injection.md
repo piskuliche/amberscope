@@ -47,6 +47,8 @@ slice_node = ScopeStateSlice(
 
 3. **Stamps provenance**. Reads `stage`, `trial`, `reverse` off the input `BaseMdoutStates` (preserved there by `BaseLambdaMDWorkNode.fill_output_artifacts()`) and adds the resolved lambda value to every emitted artifact. Trial identity is never re-derived from node ids.
 
+4. **Symlinks the trajectory instead of copying it** (`link_trajectory="auto"`, the default, on local runs). A default `FlowABFEProduction` injection creates 12 slices; at GB-scale production `.nc` files, copying would duplicate tens of GB for nothing, since every analysis worknode reads the trajectory in place through `mda.Universe`. Topology and reference are still copied, and links are stored relative so the tree can be moved. See {doc}`worknodes` for the three modes and the two hazards symlinks introduce (checkpoint-restore coupling and write-through aliasing).
+
 ### Input and output artifacts
 
 | Input | Type |
@@ -111,6 +113,9 @@ result = inject_analysis(
 
 **skippable** : bool, default `True`
 - `skippable` flag forwarded to the collector and reporter. Analysis nodes keep their factory defaults.
+
+**link_trajectory** : `"auto"` | `"always"` | `"never"`, default `"auto"`
+- Forwarded to every created `ScopeStateSlice`. `"auto"` symlinks the sliced trajectory on local runs and copies it whenever the node has a `remote_server`; `"always"` always symlinks; `"never"` always copies. See {doc}`worknodes` for the hazards.
 
 ### Return value: InjectionResult
 

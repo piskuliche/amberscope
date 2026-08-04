@@ -173,6 +173,7 @@ def inject_analysis(
     report: bool = True,
     wnid_prefix: str = "scope",
     skippable: bool = True,
+    link_trajectory: str = "auto",
 ) -> InjectionResult:
     """Attach per-target analysis subgraphs to an existing flow or pipeline.
 
@@ -198,6 +199,12 @@ def inject_analysis(
     skippable : bool, default True
         ``skippable`` forwarded to the collector and reporter.  Analysis nodes
         keep whatever their factory sets.
+    link_trajectory : {"auto", "always", "never"}, default ``"auto"``
+        Forwarded to every created
+        :class:`~amberscope.worknodes.stateslice.ScopeStateSlice`.  ``"auto"``
+        symlinks the sliced trajectory for local execution and copies it when the
+        node has a ``remote_server``; ``"always"`` always symlinks; ``"never"``
+        always copies.  See ``ScopeStateSlice`` for the hazards symlinks introduce.
 
     Returns
     -------
@@ -247,6 +254,7 @@ def inject_analysis(
                 source: BaseWorkNode = ScopeStateSlice(
                     wnid=f"{wnid_prefix}_slice_{target_node.node.id}_{tag}",
                     state=window,  # type: ignore[arg-type]
+                    link_trajectory=link_trajectory,  # type: ignore[arg-type]
                     skippable=False,
                 )
                 writer.connect(target_node.node, source)
