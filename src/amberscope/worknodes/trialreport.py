@@ -6,6 +6,12 @@ system).  ``plotly`` is a required amberscope dependency; the guard follows the 
 convention used by ``AnalysisHTMLReport``: probe with ``find_spec`` and raise a
 clear ``ImportError`` in ``__init__`` rather than deferring to ``_run``, so a
 force-install without dependencies still fails at construction time.
+
+Degradation contract: a starved batch -- no system contributed a
+``ScopeTrialSummaryCSV`` -- logs an error and writes a valid, explicitly empty
+report.  It never raises.  This node is the last one in a long free-energy run and
+``BaseScheduler._run_batch_node`` wraps it in no try/except, so raising here would
+tear down ``pipeline.launch()`` after all the science had already been computed.
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from amberstudio.artifacts import ArtifactContainer, BatchArtifacts
-from amberstudio.primitives import WorkNodeRunningError, dirpath_t
+from amberstudio.primitives import dirpath_t
 from amberstudio.worknodes import BaseBatchWorkNode, worknodehelper
 
 from amberscope.artifacts.analysis import ScopeTrialReportHTML, ScopeTrialSummaryCSV
@@ -177,6 +183,13 @@ class ScopeTrialReport(BaseBatchWorkNode):
             "</style>",
             f"<h1>{html.escape(title)}</h1>",
         ]
+        if not system_csvs:
+            parts.append(
+                "<p><strong>No analysis data.</strong> No system contributed a "
+                f"{html.escape(ScopeTrialSummaryCSV.__name__)}: every upstream analysis node "
+                "either failed, was gated out of the graph by its environment, or produced no "
+                "usable observations. See the run log for the individual node errors.</p>"
+            )
         first_plot = True
         for sysname in sorted(system_csvs):
             parts.append(f"<h2>{html.escape(sysname)}</h2>")
@@ -210,10 +223,12 @@ class ScopeTrialReport(BaseBatchWorkNode):
     ) -> BatchArtifacts:
         """Render the batch report.
 
-        Raises
-        ------
-        WorkNodeRunningError
-            If no system contributed a :class:`ScopeTrialSummaryCSV`.
+        A batch with no :class:`ScopeTrialSummaryCSV` input does **not** raise.  This
+        node sits at the finish line of a long free-energy run, and analysis is a
+        diagnostic side branch: raising here would propagate out of
+        ``BaseScheduler._run_batch_node`` -- which has no try/except -- and kill
+        ``pipeline.launch()`` after the science has already been computed.  Instead it
+        logs an error and writes a valid, explicitly empty report.
         """
         del args, cwd, kwargs
 
@@ -228,9 +243,12 @@ class ScopeTrialReport(BaseBatchWorkNode):
                 system_csvs[sysname] = Path(summaries[0].filepath)
 
         if not system_csvs:
-            err_msg = f"{self.id} received no {ScopeTrialSummaryCSV.__name__} inputs."
-            self.node_logger.error(err_msg)
-            raise WorkNodeRunningError(err_msg)
+            self.node_logger.error(
+                f"{self.id} received no {ScopeTrialSummaryCSV.__name__} inputs "
+                f"(systems seen: {sorted(self.input_artifacts.keys())}). Every upstream "
+                "analysis node failed, was gated out, or produced no observations. "
+                "Writing an empty report rather than aborting the run."
+            )
 
         self.render_html(out_html, system_csvs)
         self.output_artifacts = self.fill_output_artifacts(out_html=out_html)

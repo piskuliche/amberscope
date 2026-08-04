@@ -18,7 +18,8 @@ from __future__ import annotations
 import fnmatch
 import re
 from dataclasses import dataclass
-from typing import Iterable, Literal, Optional, Sequence
+from types import MappingProxyType
+from typing import Iterable, Literal, Mapping, Optional, Sequence
 
 import networkx as nx
 
@@ -30,6 +31,7 @@ __all__ = (
     "TargetNode",
     "TRIAL_WNID_RE",
     "KNOWN_ENVIRONMENTS",
+    "ENV_CAPABILITIES",
     "parse_trial_wnid",
     "select_md_nodes",
     "select_lambda_nodes",
@@ -38,6 +40,23 @@ __all__ = (
 
 #: Environments emitted by ``FlowABFEProduction`` / ``FlowRBFEOptProduction``.
 KNOWN_ENVIRONMENTS: tuple[str, ...] = ("complex", "binder", "target")
+
+#: What each production environment physically contains.
+#:
+#: An environment absent from this mapping -- and a ``TargetNode`` whose ``env``
+#: could not be determined -- means *no gating*: every factory is considered
+#: compatible.  This keeps ``select_md_nodes`` targets, hand-wired graphs, and
+#: future environments working exactly as they do today.
+#:
+#: Read-only, like the ``KNOWN_ENVIRONMENTS`` tuple beside it: this is public API, and a
+#: monkeypatch here would silently change gating for the whole process.
+ENV_CAPABILITIES: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "complex": frozenset({"protein", "ligand", "water"}),
+        "binder": frozenset({"ligand", "water"}),
+        "target": frozenset({"protein", "water"}),
+    }
+)
 
 #: The production-trial work-node-id convention, ``t{trial}_{env}_{flow}``.
 TRIAL_WNID_RE = re.compile(rf"^t(?P<trial>\d+)_(?P<env>{'|'.join(KNOWN_ENVIRONMENTS)})_(?P<flow>.+)$")

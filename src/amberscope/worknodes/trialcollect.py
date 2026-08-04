@@ -491,7 +491,11 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
         if not observations:
             err_msg = (
                 f"{self.id} produced no observations for system '{sysname}'. "
-                f"Predecessors: {sorted(self.input_artifacts.keys())}."
+                f"Predecessors: {sorted(self.input_artifacts.keys())}. "
+                "The usual causes are that every predecessor analysis node failed, or that "
+                "environment gating in `inject_analysis` left this leg with nothing to collect. "
+                "Injected analysis nodes carry `fails_system=False` by default, so this failure "
+                "is contained: `ScopeTrialReport` will still emit an empty report."
             )
             self.node_logger.error(err_msg)
             raise WorkNodeRunningError(err_msg)

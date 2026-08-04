@@ -20,15 +20,28 @@ Wiring rules
 Cost arithmetic
 ---------------
 ``FlowABFEProduction`` with the shipped defaults has 4 complex + 2 binder
-production trials.  With ``states=("first", "last")`` and
-``AnalysisSpec.default()`` (5 factories) that is
-``6 x 2 x (1 slice + 5 analysis) = 72`` new work nodes, plus a collector and a
+production trials.  With ``states=("first", "last")``, ``AnalysisSpec.default()``
+(5 factories) and the default ``enforce_env=True``, the complex leg keeps all 5
+factories while the ligand-only binder leg keeps just ``ligand_rmsd``, so that is
+``4 x 2 x (1 + 5) + 2 x 2 x (1 + 1) = 56`` new work nodes, plus a collector and a
 report.  Keep ``AnalysisSpec.default()`` lean, and narrow ``select``/``states``
 when the graph gets uncomfortable.
+
+Environment gating
+------------------
+Every factory declares which capabilities it needs (``protein``/``ligand``/``water``)
+via ``amberscope.injection.spec.requires``, and every environment declares what it
+physically contains via ``amberscope.injection.selectors.ENV_CAPABILITIES``.  Nodes
+that the target's environment cannot satisfy are never created -- a protein RMSD on a
+ligand-in-water ``binder`` leg would only fail with ``Protein selection matched 0
+atoms``.  Analysis is a diagnostic side branch, so created nodes also default to
+``fails_system=False``: a failing analysis node must never abort the free-energy run
+it is observing.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence, Union
 
@@ -48,6 +61,8 @@ from amberscope.worknodes.trialreport import ScopeTrialReport
 __all__ = ("InjectionResult", "inject_analysis")
 
 Selector = Callable[[nx.DiGraph], list[TargetNode]]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -72,6 +87,11 @@ class InjectionResult:
     provenance : dict[str, dict[str, Any]]
         ``{node_id: {"env", "trial", "stage", "reverse", "lambda"}}`` for every
         created node, so trial identity is never re-derived from ids downstream.
+    skipped : list[tuple[str, str, frozenset[str]]]
+        ``(target_id, factory_name, missing_capabilities)`` for every factory
+        environment gating dropped.  One entry per ``(target, factory)`` pair --
+        gating is resolved per target, not per window.  Always empty when
+        ``enforce_env=False``.
     """
 
     targets: list[TargetNode] = field(default_factory=list)
@@ -81,6 +101,7 @@ class InjectionResult:
     reporter: Optional[ScopeTrialReport] = None
     s3_analysis_node: Optional[Any] = None
     provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
+    skipped: list[tuple[str, str, frozenset[str]]] = field(default_factory=list)
 
     @property
     def created_nodes(self) -> list[BaseWorkNode]:
@@ -180,6 +201,8 @@ def inject_analysis(
     wnid_prefix: str = "scope",
     skippable: bool = True,
     link_trajectory: str = "auto",
+    enforce_env: bool = True,
+    fails_system: bool = False,
     s3_analysis_url: Optional[str] = None,
     s3_mover: Optional[Any] = None,
 ) -> InjectionResult:
@@ -213,6 +236,24 @@ def inject_analysis(
         symlinks the sliced trajectory for local execution and copies it when the
         node has a ``remote_server``; ``"always"`` always symlinks; ``"never"``
         always copies.  See ``ScopeStateSlice`` for the hazards symlinks introduce.
+    enforce_env : bool, default True
+        Drop factories the target's environment cannot satisfy, using
+        :meth:`AnalysisSpec.factories_for` against
+        :data:`~amberscope.injection.selectors.ENV_CAPABILITIES`.  A ligand-only
+        ``binder`` leg therefore never gets protein analyses, which would fail with
+        ``Protein selection matched 0 atoms``.  A target whose factories gate down
+        to nothing gets **no nodes at all**, not even a
+        :class:`~amberscope.worknodes.stateslice.ScopeStateSlice` -- an orphan slice
+        would become a graph leaf and copy trajectories for nodes that do not exist.
+        Targets with an unknown or undeterminable ``env`` are never gated.
+        Set to ``False`` to build every factory regardless of environment.
+    fails_system : bool, default False
+        Value assigned to ``node.fails_system`` on **every** created node -- slices,
+        analysis nodes, terminals, collector, reporter, and the S3 uploader.
+        Analysis is a diagnostic side branch: the default ``False`` keeps a failed
+        analysis node out of the scheduler's ``failed_systems`` set, so it cannot
+        abort the free-energy run it is only observing.  Pass ``True`` to restore
+        the amberstudio default of a failing node poisoning its system.
     s3_analysis_url : str, optional
         When given, one
         :class:`~amberscope.worknodes.s3analysis.ScopeS3AnalysisBackup` funnel is
@@ -245,7 +286,7 @@ def inject_analysis(
     >>> flow = FlowABFEProduction(name="abfe", end_trial_complex=2, end_trial_binder=1)  # doctest: +SKIP
     >>> result = inject_analysis(flow, AnalysisSpec.rmsd(), states=("first", "last"))  # doctest: +SKIP
     >>> len(result.created_nodes)  # doctest: +SKIP
-    26
+    22
     """
     if not wnid_prefix:
         raise ValueError("`wnid_prefix` must be a non-empty string.")
@@ -259,10 +300,21 @@ def inject_analysis(
         raise ValueError("`states` must not be empty when lambda targets are selected.")
 
     collector_parents: list[BaseWorkNode] = []
-    factories = spec.factories
-    terminal_factories = spec.terminal_factories
 
     for target_node in result.targets:
+        # Resolve gating once per target: it depends only on the environment, never
+        # on the window, and `skipped` is keyed by target id.
+        env = target_node.env if enforce_env else None
+        factories, gated = spec.factories_for(env)
+        terminal_factories, gated_terminals = spec.terminal_factories_for(env)
+        for factory, missing in (*gated, *gated_terminals):
+            result.skipped.append((target_node.id, _factory_name(factory), missing))
+
+        # A fully gated target gets nothing at all -- not even a slice, which would
+        # otherwise sit in the graph as a leaf and copy a trajectory for no consumer.
+        if not factories:
+            continue
+
         windows: list[Optional[Union[str, float]]]
         windows = list(states) if target_node.kind == "lambda" else [None]
 
@@ -301,6 +353,18 @@ def inject_analysis(
                 result.analysis_nodes.append(terminal)
                 result.provenance[terminal.id] = dict(provenance)
                 writer.link_to_leaf(terminal)
+
+    if result.skipped:
+        # `result.skipped` is the structured channel; this line is for humans
+        # watching a run wonder why one leg has fewer analysis nodes than the other.
+        per_target: dict[str, list[str]] = {}
+        for target_id, factory_name, _missing in result.skipped:
+            per_target.setdefault(target_id, []).append(factory_name)
+        summary = "; ".join(f"{target_id}: {', '.join(names)}" for target_id, names in sorted(per_target.items()))
+        logger.info(
+            f"inject_analysis gated {len(result.skipped)} factories out of "
+            f"{len(per_target)} targets by environment capability -- {summary}"
+        )
 
     if collect and collector_parents:
         collector = ScopeTrialCollector(
@@ -341,6 +405,12 @@ def inject_analysis(
         for parent in s3_parents:
             writer.connect(parent, s3_analysis_node)
         result.s3_analysis_node = s3_analysis_node
+
+    # `fails_system` is a class attribute on `BaseWorkNode` with no constructor kwarg,
+    # and is absent from `protected_attrs`, so setting it per instance survives a
+    # checkpoint restart. Applied last so it covers every node, the uploader included.
+    for created in result.created_nodes:
+        created.fails_system = fails_system
 
     if not nx.is_directed_acyclic_graph(writer.dag):
         raise ValueError("Injection produced a cyclic graph; refusing to return a broken DAG.")

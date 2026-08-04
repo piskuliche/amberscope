@@ -38,14 +38,114 @@ from amberstudio.worknodes.analysis.rmsd import (
     ProteinRMSD,
 )
 
-from amberscope.injection.selectors import TargetNode
+from amberscope.injection.selectors import ENV_CAPABILITIES, TargetNode
 
-__all__ = ("AnalysisSpec", "SpecFactory", "BoundFactory")
+__all__ = (
+    "AnalysisSpec",
+    "SpecFactory",
+    "BoundFactory",
+    "requires",
+    "factory_requirements",
+    "missing_capabilities",
+)
 
 #: Factory as stored on a spec.
 SpecFactory = Callable[["AnalysisSpec", str, TargetNode], BaseWorkNode]
 #: Factory with its spec already bound -- the shape described in the plan.
 BoundFactory = Callable[[str, TargetNode], BaseWorkNode]
+
+
+def requires(*capabilities: str) -> Callable[[SpecFactory], SpecFactory]:
+    """Mark a factory as needing the given environment capabilities.
+
+    The marker is set as a ``requires`` attribute **on the factory itself**; no
+    wrapper function is created.  That matters twice over: :meth:`AnalysisSpec.__or__`
+    de-duplicates factories by identity, and module-level factories pickle by
+    reference, so a wrapper would break both spec composition and pipeline
+    checkpointing.
+
+    Parameters
+    ----------
+    *capabilities : str
+        Capability names, matched against
+        :data:`~amberscope.injection.selectors.ENV_CAPABILITIES` -- currently
+        ``"protein"``, ``"ligand"`` and ``"water"``.
+
+    Returns
+    -------
+    Callable[[SpecFactory], SpecFactory]
+        Decorator returning the *same* factory object, now marked.
+
+    Examples
+    --------
+    >>> @requires("protein", "ligand")
+    ... def _example(spec, wnid, target): ...
+    >>> sorted(factory_requirements(_example))
+    ['ligand', 'protein']
+    """
+    marker = frozenset(capabilities)
+
+    def decorate(factory: SpecFactory) -> SpecFactory:
+        factory.requires = marker  # type: ignore[attr-defined]
+        return factory
+
+    return decorate
+
+
+def factory_requirements(factory: Callable[..., object]) -> frozenset[str]:
+    """Return the capabilities ``factory`` needs, empty when it is unmarked.
+
+    Parameters
+    ----------
+    factory : Callable
+        A spec factory, marked with :func:`requires` or not.
+
+    Returns
+    -------
+    frozenset[str]
+        An unmarked factory reports ``frozenset()`` and is therefore compatible
+        with every environment.
+    """
+    return frozenset(getattr(factory, "requires", ()))
+
+
+def missing_capabilities(factory: Callable[..., object], env: Optional[str]) -> frozenset[str]:
+    """Return what ``env`` lacks for ``factory``, empty when it is compatible.
+
+    Parameters
+    ----------
+    factory : Callable
+        A spec factory.
+    env : str or None
+        Environment label, typically ``TargetNode.env``.  ``None`` -- or any
+        environment absent from
+        :data:`~amberscope.injection.selectors.ENV_CAPABILITIES` -- disables
+        gating entirely and always reports ``frozenset()``.
+
+    Returns
+    -------
+    frozenset[str]
+        Capabilities the factory needs that the environment does not provide.
+    """
+    if env is None or env not in ENV_CAPABILITIES:
+        return frozenset()
+    return factory_requirements(factory) - ENV_CAPABILITIES[env]
+
+
+def _split_by_env(
+    factories: tuple[SpecFactory, ...],
+    env: Optional[str],
+) -> tuple[tuple[SpecFactory, ...], tuple[tuple[SpecFactory, frozenset[str]], ...]]:
+    """Partition ``factories`` into ``(kept, [(skipped, missing), ...])`` for ``env``."""
+    kept: list[SpecFactory] = []
+    skipped: list[tuple[SpecFactory, frozenset[str]]] = []
+    for factory in factories:
+        missing = missing_capabilities(factory, env)
+        if missing:
+            skipped.append((factory, missing))
+        else:
+            kept.append(factory)
+    return tuple(kept), tuple(skipped)
 
 
 def _block_kwargs(spec: "AnalysisSpec") -> dict[str, object]:
@@ -61,6 +161,7 @@ def _block_kwargs(spec: "AnalysisSpec") -> dict[str, object]:
 # --------------------------------------------------------------------- amberstudio
 
 
+@requires("ligand")
 def _ligand_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return LigandRMSD(
@@ -73,6 +174,7 @@ def _ligand_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWor
     )
 
 
+@requires("protein")
 def _protein_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return ProteinRMSD(
@@ -85,6 +187,7 @@ def _protein_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWo
     )
 
 
+@requires("protein", "ligand")
 def _binding_site_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return BindingSiteRMSD(
@@ -97,6 +200,7 @@ def _binding_site_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> B
     )
 
 
+@requires("protein", "ligand")
 def _binding_site_rmsf(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return BindingSiteRMSF(
@@ -109,6 +213,7 @@ def _binding_site_rmsf(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> B
     )
 
 
+@requires("protein", "ligand")
 def _hbonds(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return ProteinLigandHBondAnalysis(
@@ -132,6 +237,7 @@ def _hbonds(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode
 # those nodes.
 
 
+@requires("protein", "ligand")
 def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     from amberscope.worknodes.analysis.prolifcontacts import ProteinLigandContacts
@@ -153,6 +259,7 @@ def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNo
     )
 
 
+@requires("protein", "ligand")
 def _salt_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     from amberscope.worknodes.analysis.bridges import ProteinLigandSaltBridgeAnalysis
@@ -168,6 +275,7 @@ def _salt_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWo
     )
 
 
+@requires("protein", "ligand", "water")
 def _water_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     from amberscope.worknodes.analysis.bridges import ProteinLigandWaterBridgeAnalysis
@@ -186,6 +294,7 @@ def _water_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseW
     )
 
 
+@requires("ligand")
 def _dihedrals(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     from amberscope.worknodes.analysis.dihedrals import LigandRotatableBondDihedrals
@@ -200,6 +309,7 @@ def _dihedrals(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkN
     )
 
 
+@requires("protein", "ligand")
 def _report(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     from amberscope.worknodes.analysis.report import AnalysisHTMLReport
@@ -300,12 +410,75 @@ class AnalysisSpec:
         """Return ``terminal_factories`` as ``Callable[[str, TargetNode], BaseWorkNode]``."""
         return tuple(partial(factory, self) for factory in self.terminal_factories)
 
+    # ------------------------------------------------------------ env gating
+
+    def factories_for(
+        self, env: Optional[str]
+    ) -> tuple[tuple[SpecFactory, ...], tuple[tuple[SpecFactory, frozenset[str]], ...]]:
+        """Split :attr:`factories` into the ones ``env`` can run and the ones it cannot.
+
+        Parameters
+        ----------
+        env : str or None
+            Environment label, typically ``TargetNode.env``.  ``None`` -- or an
+            environment absent from
+            :data:`~amberscope.injection.selectors.ENV_CAPABILITIES` -- keeps
+            every factory.
+
+        Returns
+        -------
+        tuple[tuple[SpecFactory, ...], tuple[tuple[SpecFactory, frozenset[str]], ...]]
+            ``(kept, skipped)``, where each ``skipped`` entry pairs the factory
+            with the capabilities the environment does not provide.
+
+        Examples
+        --------
+        >>> kept, skipped = AnalysisSpec.default().factories_for("binder")
+        >>> len(kept), len(skipped)
+        (1, 4)
+        >>> len(AnalysisSpec.default().factories_for("complex")[0])
+        5
+        """
+        return _split_by_env(self.factories, env)
+
+    def terminal_factories_for(
+        self, env: Optional[str]
+    ) -> tuple[tuple[SpecFactory, ...], tuple[tuple[SpecFactory, frozenset[str]], ...]]:
+        """Split :attr:`terminal_factories` the way :meth:`factories_for` splits ``factories``.
+
+        Parameters
+        ----------
+        env : str or None
+            Environment label, typically ``TargetNode.env``.
+
+        Returns
+        -------
+        tuple[tuple[SpecFactory, ...], tuple[tuple[SpecFactory, frozenset[str]], ...]]
+            ``(kept, skipped)``.
+        """
+        return _split_by_env(self.terminal_factories, env)
+
     # ----------------------------------------------------------------- presets
 
     @classmethod
     def rmsd(cls, **kwargs) -> "AnalysisSpec":
         """Ligand, protein, and binding-site RMSD (3 nodes)."""
         return cls(factories=(_ligand_rmsd, _protein_rmsd, _binding_site_rmsd), **kwargs)
+
+    @classmethod
+    def ligand_rmsd(cls, **kwargs) -> "AnalysisSpec":
+        """Ligand RMSD only (1 node). Runs in every environment holding a ligand."""
+        return cls(factories=(_ligand_rmsd,), **kwargs)
+
+    @classmethod
+    def protein_rmsd(cls, **kwargs) -> "AnalysisSpec":
+        """Protein backbone RMSD only (1 node). Needs a protein."""
+        return cls(factories=(_protein_rmsd,), **kwargs)
+
+    @classmethod
+    def binding_site_rmsd(cls, **kwargs) -> "AnalysisSpec":
+        """Binding-site RMSD only (1 node). Needs both a protein and a ligand."""
+        return cls(factories=(_binding_site_rmsd,), **kwargs)
 
     @classmethod
     def rmsf(cls, **kwargs) -> "AnalysisSpec":
@@ -347,9 +520,12 @@ class AnalysisSpec:
         """The lean default: RMSD (3) + contacts (1) + hydrogen bonds (1).
 
         Kept small on purpose.  ``FlowABFEProduction`` with the shipped defaults
-        has 4 complex + 2 binder production trials, so
-        ``states=("first", "last")`` already means
-        ``6 targets x 2 windows x (1 slice + 5 analysis nodes) = 72`` new nodes.
+        has 4 complex + 2 binder production trials.  With
+        ``states=("first", "last")`` and ``inject_analysis``'s default
+        ``enforce_env=True``, the complex leg keeps all 5 factories and the
+        ligand-only binder leg keeps only ``_ligand_rmsd``, so this is
+        ``4 x 2 x (1 slice + 5 analysis) + 2 x 2 x (1 slice + 1 analysis) = 56``
+        new nodes.
         """
         return cls(
             factories=(_ligand_rmsd, _protein_rmsd, _binding_site_rmsd, _contacts, _hbonds),

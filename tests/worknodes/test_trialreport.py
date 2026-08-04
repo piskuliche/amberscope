@@ -95,3 +95,53 @@ def test_report_renders_one_html_with_per_trial_traces(tmp_path: Path) -> None:
     # Self-contained: the plotly bundle is inlined, not pulled from a CDN.
     assert '<script src="https://cdn.plot.ly' not in text
     assert len(text) > 500_000, "expected the inlined plotly bundle"
+
+
+def test_starved_report_logs_an_error_and_writes_a_valid_empty_html(tmp_path: Path, caplog) -> None:
+    """A batch with no `ScopeTrialSummaryCSV` input must degrade, not raise.
+
+    This is the finish-line node of a long free-energy run and
+    `BaseScheduler._run_batch_node` wraps it in no try/except, so raising here would
+    tear down `pipeline.launch()` after the science had already been computed. It
+    must instead log an error and still write a valid, explicitly empty report.
+    """
+    require_plotly()
+    import logging
+
+    empty_batch = BatchArtifacts(_id="batch", data={})
+    node = ScopeTrialReport(wnid="scope_trial_report", skippable=False)
+
+    with caplog.at_level(logging.ERROR):
+        result = node.run(empty_batch, cwd=tmp_path, systems={})
+
+    assert any("no" in record.message.lower() for record in caplog.records), (
+        "expected an ERROR log about the starved batch"
+    )
+    # No system means `fill_output_artifacts` (one artifact per input system)
+    # legitimately produces an empty `BatchArtifacts` -- but the run itself did not raise.
+    assert isinstance(result, BatchArtifacts)
+    assert result.id == "scope_trial_report"
+    assert dict(result) == {}
+
+    # The HTML *file* is still written -- self-explanatory, not merely absent.
+    html_path = Path(node.work_dir, node._html_filename(None))
+    assert html_path.exists()
+    text = html_path.read_text(encoding="utf-8")
+    assert "No analysis data" in text
+    assert "<!DOCTYPE html>" in text
+
+
+def test_starved_report_with_one_gated_out_system_still_renders(tmp_path: Path) -> None:
+    """A system present in the batch but contributing no `ScopeTrialSummaryCSV`
+    (e.g. every predecessor analysis node was gated out or failed) must still
+    produce a report entry for that system, with the "no analysis data" notice."""
+    require_plotly()
+    batch = BatchArtifacts(_id="batch", data={"sys1": ArtifactContainer("sys1", [])})
+    node = ScopeTrialReport(wnid="scope_trial_report", skippable=False)
+
+    result = node.run(batch, cwd=tmp_path, systems={"sys1": tmp_path})
+
+    assert list(result.keys()) == ["sys1"]
+    artifact = result["sys1"][ScopeTrialReportHTML.__name__]
+    text = Path(artifact.filepath).read_text(encoding="utf-8")
+    assert "No analysis data" in text

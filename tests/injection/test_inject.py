@@ -61,11 +61,22 @@ def test_inject_creates_one_slice_per_target_and_window() -> None:
     assert isinstance(result, InjectionResult)
     assert len(result.targets) == 6
     assert len(result.slices) == 6 * 2
-    assert len(result.analysis_nodes) == 6 * 2 * len(spec.factories)
+
+    # Under the default `enforce_env=True`, the complex leg (4 targets) keeps all 3
+    # `rmsd()` factories, but the ligand-only binder leg (2 targets) keeps only
+    # `_ligand_rmsd`: 4 * 2 * 3 + 2 * 2 * 1 = 28.
+    n_complex_targets, n_binder_targets = 4, 2
+    n_windows = 2
+    n_complex_factories, n_binder_factories = len(spec.factories), 1
+    expected_analysis = (
+        n_complex_targets * n_windows * n_complex_factories + n_binder_targets * n_windows * n_binder_factories
+    )
+    assert expected_analysis == 28
+    assert len(result.analysis_nodes) == expected_analysis
     assert isinstance(result.collector, ScopeTrialCollector)
     assert isinstance(result.reporter, ScopeTrialReport)
-    # 12 slices + 36 analysis + collector + reporter
-    assert len(result.created_nodes) == 50
+    # 12 slices + 28 analysis + collector + reporter
+    assert len(result.created_nodes) == 12 + expected_analysis + 2
 
 
 def test_inject_node_and_edge_counts_match_the_wiring_rules() -> None:
@@ -77,7 +88,10 @@ def test_inject_node_and_edge_counts_match_the_wiring_rules() -> None:
     result = inject_analysis(flow, spec, states=("first", "last"))
 
     n_slices = 12
-    n_analysis = 12 * len(spec.factories)
+    # 4 complex targets x 2 windows x 3 factories + 2 binder targets x 2 windows x 1
+    # factory (`_ligand_rmsd` only, under the default `enforce_env=True`).
+    n_analysis = 4 * 2 * len(spec.factories) + 2 * 2 * 1
+    assert n_analysis == 28
     assert flow.dag.number_of_nodes() == nodes_before + n_slices + n_analysis + 2
 
     expected_new_edges = (
@@ -200,6 +214,156 @@ def test_injecting_into_a_plain_baseflow_with_no_targets_is_a_no_op() -> None:
     assert result.targets == []
 
 
+# --------------------------------------------------------------- environment gating
+
+
+def test_enforce_env_true_drops_protein_factories_on_the_binder_leg() -> None:
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.default(), states=("last",), enforce_env=True)
+
+    binder_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "binder"]
+    complex_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "complex"]
+
+    # 2 binder targets x 1 window x 1 kept factory (`_ligand_rmsd`).
+    assert len(binder_nodes) == 2
+    # 4 complex targets x 1 window x 5 factories (all of `.default()`).
+    assert len(complex_nodes) == 4 * 5
+
+
+def test_enforce_env_false_builds_every_factory_regardless_of_environment() -> None:
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.default(), states=("last",), enforce_env=False)
+
+    binder_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "binder"]
+    complex_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "complex"]
+
+    assert len(binder_nodes) == 2 * 5
+    assert len(complex_nodes) == 4 * 5
+    assert result.skipped == []
+
+
+def test_injection_result_skipped_names_the_gated_factories_and_missing_capabilities() -> None:
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.default(), states=("last",))
+
+    binder_ids = {t.id for t in result.targets if t.env == "binder"}
+    assert binder_ids
+
+    skipped_by_target: dict[str, set[str]] = {}
+    for target_id, factory_name, missing in result.skipped:
+        assert "protein" in missing
+        skipped_by_target.setdefault(target_id, set()).add(factory_name)
+
+    # Every binder target gates out the same 4 protein-requiring `.default()` factories.
+    assert set(skipped_by_target) == binder_ids
+    for names in skipped_by_target.values():
+        assert names == {"protein_rmsd", "binding_site_rmsd", "contacts", "hbonds"}
+
+
+def test_enforce_env_false_records_no_skips() -> None:
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.default(), states=("last",), enforce_env=False)
+    assert result.skipped == []
+
+
+def test_a_target_gated_to_nothing_gets_no_slice_at_all() -> None:
+    """A `binding_site_rmsd`-only spec needs both protein and ligand: the binder leg
+    (ligand-only) gates to zero factories and must get no `ScopeStateSlice` either --
+    an orphan slice would become a graph leaf copying a trajectory for no consumer."""
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.binding_site_rmsd(), states=("last",))
+
+    binder_targets = [t for t in result.targets if t.env == "binder"]
+    assert binder_targets
+
+    slice_ids_by_target_prefix = {s.id for s in result.slices}
+    for target in binder_targets:
+        assert not any(sid.startswith(f"scope_slice_{target.id}") for sid in slice_ids_by_target_prefix)
+    # The complex leg is unaffected: it still gets one slice per target/window.
+    assert len(result.slices) == 4  # 4 complex targets x 1 window
+    assert len(result.analysis_nodes) == 4
+    skipped_target_ids = {target_id for target_id, _factory_name, _missing in result.skipped}
+    assert skipped_target_ids == {t.id for t in binder_targets}
+
+
+def test_fully_gated_target_produces_no_orphan_leaf_in_the_dag() -> None:
+    flow = _abfe_flow()
+    nodes_before = flow.dag.number_of_nodes()
+    inject_analysis(flow, AnalysisSpec.binding_site_rmsd(), states=("last",), collect=False, report=False)
+
+    # Only the 4 complex-leg slice+analysis pairs were added; nothing for the binder leg.
+    assert flow.dag.number_of_nodes() == nodes_before + 4 + 4
+    assert nx.is_directed_acyclic_graph(flow.dag)
+
+
+def test_regression_default_spec_creates_zero_protein_nodes_on_binder_targets() -> None:
+    """Named regression test for the RP-2119 production failure.
+
+    `inject_analysis(abfe_flow, AnalysisSpec.default(), select=production_trials, ...)`
+    used to build protein-requiring analysis nodes on the ligand-in-water binder leg,
+    which then failed with `ValueError: Protein selection matched 0 atoms: protein`.
+    """
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.default(), states=("first", "last"))
+
+    protein_requiring = {"protein_rmsd", "binding_site_rmsd", "contacts", "hbonds"}
+    for node in result.analysis_nodes:
+        entry = result.provenance[node.id]
+        if entry["env"] == "binder":
+            factory_name = node.id.split("scope_", 1)[-1].rsplit("_t", 1)[0]
+            assert factory_name not in protein_requiring, (
+                f"binder-leg node {node.id!r} was built from a protein-requiring factory"
+            )
+
+    # Positive control: the same run still builds protein nodes on the complex leg.
+    complex_envs = [result.provenance[n.id]["env"] for n in result.analysis_nodes]
+    assert "complex" in complex_envs
+    n_complex_nodes = sum(1 for env in complex_envs if env == "complex")
+    n_binder_nodes = sum(1 for env in complex_envs if env == "binder")
+    assert n_complex_nodes == 4 * 2 * 5
+    assert n_binder_nodes == 2 * 2 * 1
+
+
+# --------------------------------------------------------------------- fails_system
+
+
+def test_created_nodes_default_to_fails_system_false() -> None:
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.rmsd(), states=("last",))
+
+    assert result.created_nodes
+    for node in result.created_nodes:
+        assert node.fails_system is False, f"{node.id} has fails_system={node.fails_system!r}"
+
+
+def test_fails_system_true_is_applied_to_every_created_node() -> None:
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.rmsd(), states=("last",), fails_system=True)
+
+    assert result.created_nodes
+    for node in result.created_nodes:
+        assert node.fails_system is True, f"{node.id} has fails_system={node.fails_system!r}"
+
+
+def test_fails_system_false_covers_the_s3_uploader() -> None:
+    from amberscope.worknodes.s3analysis import HAS_S3_SUPPORT
+
+    if not HAS_S3_SUPPORT:
+        pytest.skip("amberstudio S3Backup is unavailable (boto3/zstandard not installed)")
+
+    flow = _abfe_flow()
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.rmsd(),
+        states=("last",),
+        s3_analysis_url="s3://test-bucket/analysis",
+    )
+
+    assert result.s3_analysis_node is not None
+    assert result.s3_analysis_node.fails_system is False
+    assert result.s3_analysis_node in result.created_nodes
+
+
 # ---------------------------------------------------------------------- Pipeline
 
 
@@ -220,8 +384,11 @@ def test_inject_into_a_pipeline_adds_the_nodes(abfe_pipeline: Pipeline) -> None:
     nodes_before = abfe_pipeline.flow.number_of_nodes()
     result = inject_analysis(abfe_pipeline, AnalysisSpec.rmsd(), states=("first", "last"))
 
-    assert len(result.created_nodes) == 50
-    assert abfe_pipeline.flow.number_of_nodes() == nodes_before + 50
+    # 12 slices + 28 analysis (gated, see test_inject_creates_one_slice_per_target_and_window)
+    # + collector + reporter.
+    expected = 42
+    assert len(result.created_nodes) == expected
+    assert abfe_pipeline.flow.number_of_nodes() == nodes_before + expected
     for node in result.created_nodes:
         assert node.id in abfe_pipeline.node_map
     assert nx.is_directed_acyclic_graph(abfe_pipeline.flow)
@@ -246,6 +413,24 @@ def test_injected_pipeline_round_trips_through_pickle(abfe_pipeline: Pipeline) -
     assert result.collector is not None
     restored_collector = next(node for node in restored.flow.nodes if node.id == result.collector.id)
     assert restored_collector.provenance == result.collector.provenance
+
+
+def test_injected_pipeline_with_gating_and_fails_system_round_trips(abfe_pipeline: Pipeline) -> None:
+    """`fails_system` is an instance attribute absent from `protected_attrs`, so it
+    must survive a checkpoint-style pickle round trip along with the gated graph shape."""
+    result = inject_analysis(
+        abfe_pipeline,
+        AnalysisSpec.default(),
+        states=("last",),
+        fails_system=True,
+    )
+    assert result.created_nodes
+    assert result.skipped  # binder leg gated some factories out
+
+    restored = pickle.loads(pickle.dumps(abfe_pipeline))
+    restored_by_id = {node.id: node for node in restored.flow.nodes}
+    for node in result.created_nodes:
+        assert restored_by_id[node.id].fails_system is True
 
 
 def test_pipeline_leaves_contain_only_true_leaves_after_injection(abfe_pipeline: Pipeline) -> None:

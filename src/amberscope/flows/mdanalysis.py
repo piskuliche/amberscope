@@ -13,6 +13,7 @@ artifacts) and as documentation of the subgraph shape
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
 from amberstudio.flows import BaseFlow
@@ -26,6 +27,8 @@ from amberscope.worknodes.s3analysis import build_s3_analysis_node
 
 __all__ = ("ScopeMDAnalysisFlow", "with_analysis")
 
+logger = logging.getLogger(__name__)
+
 
 class ScopeMDAnalysisFlow(BaseFlow):
     """Single-trajectory analysis subgraph built from an :class:`AnalysisSpec`.
@@ -38,7 +41,10 @@ class ScopeMDAnalysisFlow(BaseFlow):
         Which analysis nodes to create.  Defaults to ``AnalysisSpec.default()``.
     env : str, optional
         Environment label recorded on the synthetic :class:`TargetNode` handed
-        to the factories.
+        to the factories.  When it names a known environment it **also gates**
+        the spec: factories the environment cannot satisfy are never built, so
+        this flow and :func:`~amberscope.injection.inject.inject_analysis` agree.
+        ``None`` -- the default -- builds every factory.
     trial : int, optional
         Trial index recorded on the synthetic :class:`TargetNode`.
     s3_analysis_url : str, optional
@@ -88,14 +94,31 @@ class ScopeMDAnalysisFlow(BaseFlow):
         # Standalone, the flow's own root stands in for the MD producer.
         target = TargetNode(node=self.root, kind="md", env=env, trial=trial)
 
+        # Same gating rule as `inject_analysis`: a known `env` drops the factories it
+        # cannot satisfy, an unknown or absent one keeps everything.
+        factories, gated = self.spec.factories_for(env)
+        terminal_factories, gated_terminals = self.spec.terminal_factories_for(env)
+        # Gating is never silent: `inject_analysis` records it on `InjectionResult.skipped`,
+        # and a standalone flow has nowhere to record it, so it says so in the log instead.
+        for factory, missing in (*gated, *gated_terminals):
+            logger.info(
+                "%s: skipping %s in env '%s'; it needs %s, which this environment lacks.",
+                self.name,
+                _factory_name(factory),
+                env,
+                ", ".join(sorted(missing)),
+            )
+
         self.analysis_nodes: list[BaseWorkNode] = []
-        for factory in self.spec.factories:
+        for factory in factories:
             node = factory(self.spec, f"{_factory_name(factory)}_{self.name}", target)
             self.dag.add_edge(self.root, node)
             self.analysis_nodes.append(node)
 
+        # A terminal is a fan-in node: with nothing to fan in it would enter the graph
+        # parentless, so a fully gated spec builds no terminals either.
         self.terminal_nodes: list[BaseWorkNode] = []
-        for factory in self.spec.terminal_factories:
+        for factory in terminal_factories if self.analysis_nodes else ():
             terminal = factory(self.spec, f"{_factory_name(factory)}_{self.name}", target)
             for node in self.analysis_nodes:
                 self.dag.add_edge(node, terminal)

@@ -138,6 +138,9 @@ def test_inject_wires_a_single_side_branch_funnel() -> None:
     assert funnel.id == "scope_s3_analysis"
     assert funnel._s3_mover is mover
     assert funnel in result.created_nodes
+    # `fails_system` defaults to False on every created node, the S3 uploader included:
+    # a transient upload failure must never poison the free-energy system it observes.
+    assert funnel.fails_system is False
 
     expected_parents = set(result.analysis_nodes)
     if result.collector is not None:
