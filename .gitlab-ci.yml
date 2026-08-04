@@ -1,6 +1,7 @@
 stages:
   - test
   - publish
+  - deploy
 
 variables:
   UV_VERSION: "0.5"
@@ -41,3 +42,30 @@ publish:
     - twine upload --repository-url ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/pypi dist/*
   rules:
     - if: $CI_COMMIT_TAG
+
+# GitLab Pages docs site, served from the mirror at RutgersLBSR/amberscope.
+#
+# The docs are hand-written prose: conf.py loads autodoc/automodapi but no page
+# uses an autodoc directive, so Sphinx never imports amberscope. That means this
+# job needs neither amberstudio nor the private package registry -- only the
+# Sphinx toolchain. Keep it that way; adding an autodoc directive would force
+# this job to install amberstudio and its full scientific dependency stack.
+#
+# NOTE: a Pages site is not private just because the project is. Enable
+# Settings -> General -> Visibility -> Pages access control to restrict the
+# published site to project members.
+pages:
+  stage: deploy
+  image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-$BASE_LAYER
+  script:
+    - uv venv
+    - source .venv/bin/activate
+    - uv pip install -r docs/source/requirements.txt
+    - sphinx-build -b html -W --keep-going docs/source public
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH == "main"
