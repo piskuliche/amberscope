@@ -273,7 +273,9 @@ class ScopeStateSlice(BaseSingleWorkNode):
         """
         should_link, reason = self._resolve_link_decision()
         action = "symlinking" if should_link else "copying"
-        self.node_logger.info(f"{self.id} {action} sliced trajectory: link_trajectory={self.link_trajectory!r}, {reason}.")
+        self.node_logger.info(
+            f"{self.id} {action} sliced trajectory: link_trajectory={self.link_trajectory!r}, {reason}."
+        )
         if not should_link:
             self._clear_stale_links(artifact)
             return artifact.copy_to(self.work_dir, may_be_samefile=True)

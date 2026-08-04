@@ -255,7 +255,9 @@ def test_inject_analysis_forwards_link_trajectory() -> None:
 
 
 def test_inject_analysis_defaults_to_auto() -> None:
-    flow = FlowABFEProduction(heating_restraint_mask=":1-10", name="abfe_link_default", end_trial_complex=1, end_trial_binder=1)
+    flow = FlowABFEProduction(
+        heating_restraint_mask=":1-10", name="abfe_link_default", end_trial_complex=1, end_trial_binder=1
+    )
     result = inject_analysis(flow, AnalysisSpec.rmsd(), states=("last",))
 
     assert result.slices
