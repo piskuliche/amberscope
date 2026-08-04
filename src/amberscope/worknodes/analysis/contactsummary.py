@@ -205,7 +205,10 @@ class ContactBarcodePlot(BaseSingleWorkNode):
         super().__init__(wnid=wnid, *args, **kwargs)
         node_logger = self.node_logger or logging.getLogger(__name__)
         if find_spec("matplotlib") is None:
-            err_msg = "matplotlib is not installed. Cannot use this worknode."
+            err_msg = (
+                "matplotlib is required by amberscope but is not importable. "
+                "Cannot use this worknode. Reinstall with: pip install amberscope"
+            )
             node_logger.error(err_msg)
             raise ImportError(err_msg)
         if top_n < 1:

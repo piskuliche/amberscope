@@ -280,9 +280,18 @@ class MyWorkNode(BaseSingleWorkNode):
 
 All four must be present; the meta class rejects incomplete implementations at import time.
 
-## Optional dependencies
+## Dependency guards
 
-When a worknode requires an optional dependency (e.g., `prolif`, `plotly`, `watpocket`):
+`prolif`, `plotly`, `matplotlib` and `pandas` are **required** runtime dependencies -- the analysis
+worknodes are the package, so a default `pip install amberscope` must be fully usable. `watpocket`
+is the only genuinely optional extra. The `analysis` extra is retained as an empty, deprecated alias
+so existing `amberscope[analysis]` installs keep resolving.
+
+The import guards below are still required for both cases: they keep the failure mode clear and
+early for anyone force-installing without dependencies (`--no-deps`), and they are the mechanism for
+truly optional extras like `watpocket`.
+
+When a worknode depends on a package that may be absent (e.g., `prolif`, `plotly`, `watpocket`):
 
 1. **Guard the module-scope import** with a sentinel:
 
@@ -301,12 +310,16 @@ def __init__(self, wnid: str, ...) -> None:
     super().__init__(wnid, ...)
     if not _HAS_PROLIF:
         raise ImportError(
-            "ProteinLigandContacts requires the 'prolif' package. "
-            "Install with: pip install 'amberscope[analysis]'"
+            "prolif is required by amberscope but is not importable. "
+            "Cannot use this worknode. Reinstall with: pip install amberscope"
         )
 ```
 
-3. **Never silence the error.** Fail fast with a clear message at construction time, before the pipeline runs.
+3. **Name the remedy.** The message must say how to fix it. For a required dependency that is
+   `pip install amberscope`; for a genuinely optional one it is the extra, e.g.
+   `pip install 'amberscope[watpocket]'`.
+
+4. **Never silence the error.** Fail fast with a clear message at construction time, before the pipeline runs.
 
 ## Architecture: dependency direction
 
