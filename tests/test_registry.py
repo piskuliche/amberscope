@@ -157,7 +157,12 @@ def test_moved_flow_is_no_longer_exported_by_ideayacustom(moved_name: str) -> No
 
 def test_amberscope_defines_the_expected_new_worknodes() -> None:
     new_names = sorted(name for name in _amberscope_classes(WorkNodeRegistryMeta._name) if name.startswith("Scope"))
-    assert new_names == ["ScopeStateSlice", "ScopeTrialCollector", "ScopeTrialReport"]
+    assert new_names == [
+        "ScopeS3AnalysisBackup",
+        "ScopeStateSlice",
+        "ScopeTrialCollector",
+        "ScopeTrialReport",
+    ]
 
 
 def test_amberscope_defines_the_expected_new_artifacts() -> None:

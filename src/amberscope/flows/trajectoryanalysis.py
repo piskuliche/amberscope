@@ -56,6 +56,7 @@ from amberscope.worknodes import (
     ProteinLigandWaterBridgeAnalysis,
     Watpocket,
 )
+from amberscope.worknodes.s3analysis import build_s3_analysis_node
 
 try:
     from amberstudio.execution import S3Mover, S3URL
@@ -75,7 +76,18 @@ _HAS_WATPOCKET = find_spec("watpocket") is not None
 
 
 class TrajectoryAnalysisFlow(BaseFlow):
-    """Trajectory-analysis flow with RMSD, contacts, hydration, and HTML reporting."""
+    """Trajectory-analysis flow with RMSD, contacts, hydration, and HTML reporting.
+
+    Pass ``s3_analysis_url`` to append a single
+    :class:`~amberscope.worknodes.s3analysis.ScopeS3AnalysisBackup` funnel as a
+    **side branch** (never on the ``leaf`` path) that uploads every analysis output
+    and no trajectory.  ``None`` -- the default -- creates no node at all.
+
+    Raises
+    ------
+    ImportError
+        If ``s3_analysis_url`` is given but boto3 / ``S3Backup`` is unavailable.
+    """
 
     def __init__(
         self,
@@ -103,6 +115,8 @@ class TrajectoryAnalysisFlow(BaseFlow):
         pocket_protein_neighbor_cutoff: float = 4.5,
         pocket_minimum_protein_neighbors: int = 6,
         torsion_bin_width_deg: float = 20.0,
+        s3_analysis_url: Optional[str] = None,
+        s3_mover: Optional[Any] = None,
         logger: str | bool = "file",
     ) -> None:
         super().__init__(name)
@@ -285,6 +299,33 @@ class TrajectoryAnalysisFlow(BaseFlow):
             self.dag.add_edge(watpocket_analysis, analysis_report)
 
         self.dag.add_edge(analysis_report, self.leaf)
+
+        # Side branch: the uploader hangs off the analysis nodes, never off ``leaf``.
+        self.s3_analysis_node = build_s3_analysis_node(
+            s3_analysis_url,
+            wnid=f"s3analysis_{self.name}",
+            flow_name=self.name,
+            s3_mover=s3_mover,
+        )
+        if self.s3_analysis_node is not None:
+            s3_sources = [
+                ligand_rmsd,
+                ligand_rotatable_bond_dihedrals,
+                protein_rmsd,
+                binding_site_rmsd,
+                protein_ligand_contacts,
+                protein_ligand_hbonds,
+                protein_ligand_salt_bridges,
+                protein_ligand_water_bridges,
+                contact_frequency_summary,
+                contact_barcode_plot,
+                binding_site_rmsf,
+                analysis_report,
+            ]
+            if watpocket_analysis is not None:
+                s3_sources.append(watpocket_analysis)
+            for source_node in s3_sources:
+                self.dag.add_edge(source_node, self.s3_analysis_node)
 
 
 class ApoProteinRMSDFlow(BaseFlow):

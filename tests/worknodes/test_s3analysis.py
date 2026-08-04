@@ -1,0 +1,285 @@
+"""Unit tests for :class:`amberscope.worknodes.s3analysis.ScopeS3AnalysisBackup`.
+
+``S3Mover`` is replaced by a recording fake, so these tests need no boto3
+credentials and touch no network -- they run in the default (non-integration)
+pytest sequence, following the pattern in
+``amberstudio/tests/worknodes/test_s3backup.py``.
+
+The load-bearing assertions are the two trajectory guards:
+
+* no uploaded key, and no staged file, ever ends in ``.nc``;
+* a ``.nc`` nested inside an allow-listed artifact's ``states`` dict is excluded
+  too -- the case the ``artifact_types`` allow-list alone would miss, because
+  ``S3Backup._extract_paths`` walks ``states`` recursively.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from amberstudio.artifacts import ArtifactContainer, ComplexProteinLigandTrajectoryNC
+from amberstudio.artifacts.analysis import LigandRMSDDataFile, ProteinLigandHBondCSVFile
+
+from amberscope.artifacts.analysis import __all__ as _SCOPE_ANALYSIS_ALL
+from amberscope.worknodes.s3analysis import (
+    AMBERSTUDIO_ANALYSIS_ARTIFACT_TYPES,
+    DEFAULT_ANALYSIS_ARTIFACT_TYPES,
+    DEFAULT_EXCLUDE_SUFFIXES,
+    HAS_S3_SUPPORT,
+    SCOPE_ANALYSIS_ARTIFACT_TYPES,
+    ScopeS3AnalysisBackup,
+)
+
+pytestmark = pytest.mark.skipif(
+    not HAS_S3_SUPPORT,
+    reason="amberstudio S3Backup is unavailable (boto3/zstandard not installed)",
+)
+
+_S3_URL = "s3://test-bucket/analysis/run1"
+_BUCKET = "test-bucket"
+_PREFIX = "analysis/run1"
+_UNIQUE_HASH = 7
+_SYSNAME = "sys"
+_NODE_ID = "upstream"
+_S3_NODE_ID = "s3a"
+_DATE = "2026-08-04"
+
+
+class _FakeMover:
+    """Records ``upload`` calls instead of touching S3."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, str]] = []
+
+    def upload(self, local_path: Any, remote_path: str, logger: Any = None, **kwargs: Any) -> None:
+        self.calls.append((local_path, remote_path))
+
+
+def _build_node(work_dir: Path, **kwargs: Any) -> Any:
+    """Construct a node wired to a fake mover and a deterministic date/hash."""
+    node = ScopeS3AnalysisBackup(
+        _S3_NODE_ID,
+        s3_url=_S3_URL,
+        unique_hash=_UNIQUE_HASH,
+        logger=False,
+        **kwargs,
+    )
+    node.work_dir = work_dir
+    node._current_date_str = lambda: _DATE  # type: ignore[method-assign]
+    node._s3_mover = _FakeMover()
+    node.set_creation_script(script_path=None, script_name="pipeline.py", script_text="print('hi')\n")
+    return node
+
+
+def _write(path: Path, text: str = "data\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _write_nc(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x00\x01CDF-BINARY\xff")
+    return path
+
+
+def _staged_files(node: Any) -> list[Path]:
+    """Every file that was actually staged for upload under ``work_dir``."""
+    return sorted(p for p in Path(node.work_dir).rglob("*") if p.is_file())
+
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+
+
+def test_default_allow_list_covers_every_amberscope_analysis_artifact() -> None:
+    """The allow-list is sourced from ``amberscope.artifacts.analysis.__all__``."""
+    assert {cls.__name__ for cls in SCOPE_ANALYSIS_ARTIFACT_TYPES} == set(_SCOPE_ANALYSIS_ALL)
+
+
+def test_default_allow_list_includes_amberstudio_rmsd_rmsf_hbond_outputs() -> None:
+    """amberstudio's RMSD / RMSF / HBond CSV + dat outputs are uploaded too."""
+    assert {cls.__name__ for cls in AMBERSTUDIO_ANALYSIS_ARTIFACT_TYPES} == {
+        "LigandRMSDDataFile",
+        "LigandRMSDBlockSummaryCSVFile",
+        "ProteinRMSDDataFile",
+        "ProteinRMSDBlockSummaryCSVFile",
+        "BindingSiteRMSDDataFile",
+        "BindingSiteRMSDBlockSummaryCSVFile",
+        "BindingSiteRMSFCSVFile",
+        "BindingSiteRMSFBlockSummaryCSVFile",
+        "ProteinLigandHBondCSVFile",
+        "ProteinLigandHBondBlockSummaryCSVFile",
+    }
+    assert DEFAULT_ANALYSIS_ARTIFACT_TYPES == SCOPE_ANALYSIS_ARTIFACT_TYPES + AMBERSTUDIO_ANALYSIS_ARTIFACT_TYPES
+
+
+def test_default_exclude_suffixes(tmp_path: Path) -> None:
+    """Trajectory / restart / topology suffixes are never uploaded."""
+    assert DEFAULT_EXCLUDE_SUFFIXES == (".nc", ".dcd", ".rst7", ".parm7")
+    node = _build_node(tmp_path / "work")
+    assert node.exclude_suffixes == (".nc", ".dcd", ".rst7", ".parm7")
+
+
+def test_class_name_is_new_so_the_registry_does_not_collide() -> None:
+    """A duplicate ``S3Backup`` name would crash ``WorkNodeRegistryMeta`` at import."""
+    assert ScopeS3AnalysisBackup.__name__ == "ScopeS3AnalysisBackup"
+    assert ScopeS3AnalysisBackup.__mro__[1].__name__ == "S3Backup"
+
+
+# ---------------------------------------------------------------------------
+# Uploading
+# ---------------------------------------------------------------------------
+
+
+def _run_mixed(tmp_path: Path, **kwargs: Any) -> tuple[Any, _FakeMover, Path, Path]:
+    """Feed one analysis CSV, one analysis ``.dat`` and one raw trajectory."""
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    csv_path = _write(tmp_path / f"{ProteinLigandHBondCSVFile.prefix}_sys.csv", "frame,value\n0,1\n")
+    dat_path = _write(tmp_path / f"{LigandRMSDDataFile.prefix}_sys.dat", "# frame value\n0 0.1\n")
+    nc_path = _write_nc(tmp_path / f"{ComplexProteinLigandTrajectoryNC.prefix}_traj.nc")
+
+    node = _build_node(work_dir, **kwargs)
+    node.input_artifacts = {
+        _NODE_ID: ArtifactContainer(
+            _NODE_ID,
+            [
+                ProteinLigandHBondCSVFile(csv_path),
+                LigandRMSDDataFile(dat_path),
+                ComplexProteinLigandTrajectoryNC(nc_path),
+            ],
+        ),
+    }
+    node._run(cwd=tmp_path, sysname=_SYSNAME)
+    return node, node._s3_mover, work_dir, nc_path
+
+
+def test_analysis_artifacts_are_uploaded(tmp_path: Path) -> None:
+    """The CSV and dat outputs are staged (as ``.tar.zst``) and uploaded."""
+    node, fake, work_dir, _nc = _run_mixed(tmp_path)
+
+    assert fake.calls, "no upload was recorded"
+    staged_names = {p.name for p in _staged_files(node)}
+    assert f"{ProteinLigandHBondCSVFile.prefix}_sys.csv.tar.zst" in staged_names
+    assert f"{LigandRMSDDataFile.prefix}_sys.dat.tar.zst" in staged_names
+
+
+def test_no_uploaded_key_ends_in_nc(tmp_path: Path) -> None:
+    """Hard requirement: nothing ending in ``.nc`` is ever uploaded or staged."""
+    node, fake, work_dir, _nc = _run_mixed(tmp_path)
+
+    remote_keys = [remote for _local, remote in fake.calls]
+    assert remote_keys
+    for remote in remote_keys:
+        assert not remote.endswith(".nc"), remote
+    for local, _remote in fake.calls:
+        assert not str(local).endswith(".nc"), local
+    # Nothing under the staged tree carries an excluded suffix either.
+    for staged in _staged_files(node):
+        assert staged.suffix.lower() not in DEFAULT_EXCLUDE_SUFFIXES, staged
+
+
+def test_trajectory_artifact_is_dropped_by_the_allow_list(tmp_path: Path) -> None:
+    """``ComplexProteinLigandTrajectoryNC`` is not in ``artifact_types``."""
+    node, _fake, _work_dir, nc_path = _run_mixed(tmp_path)
+
+    collected = {path for _node_id, path in node._collect_artifact_filepaths()}
+    assert nc_path.resolve() not in collected
+
+
+def test_nc_reaching_the_node_via_artifact_types_is_still_excluded(tmp_path: Path) -> None:
+    """Widening ``artifact_types`` does not defeat the suffix guard."""
+    node, fake, _work_dir, nc_path = _run_mixed(
+        tmp_path,
+        artifact_types=DEFAULT_ANALYSIS_ARTIFACT_TYPES + (ComplexProteinLigandTrajectoryNC,),
+    )
+
+    collected = {path for _node_id, path in node._collect_artifact_filepaths()}
+    assert nc_path.resolve() not in collected
+    for staged in _staged_files(node):
+        assert staged.suffix.lower() != ".nc", staged
+    for local, remote in fake.calls:
+        assert not str(local).endswith(".nc")
+        assert not remote.endswith(".nc")
+
+
+def test_nc_nested_in_a_states_dict_on_an_analysis_artifact_is_excluded(tmp_path: Path) -> None:
+    """The case the allow-list alone would miss.
+
+    ``S3Backup._extract_paths`` walks ``states`` recursively, so a trajectory hung
+    off an otherwise allow-listed analysis artifact reaches ``_stage_files``. The
+    suffix guard is what keeps it out.
+    """
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    csv_path = _write(tmp_path / f"{ProteinLigandHBondCSVFile.prefix}_sys.csv", "frame,value\n0,1\n")
+    nested_nc = _write_nc(tmp_path / "states" / "lambda_0.0000.nc")
+
+    artifact = ProteinLigandHBondCSVFile(csv_path)
+    # An allow-listed artifact that nonetheless carries a trajectory path.
+    artifact.states = {"0.0000": nested_nc, "1.0000": [nested_nc]}
+
+    node = _build_node(work_dir)
+    node.input_artifacts = {_NODE_ID: ArtifactContainer(_NODE_ID, [artifact])}
+
+    # Proof that the allow-list alone is insufficient: the base-class collector,
+    # which applies ``artifact_types`` but no suffix guard, does pick the .nc up.
+    base_collected = {path for _node_id, path in super(type(node), node)._collect_artifact_filepaths()}
+    assert nested_nc.resolve() in base_collected
+
+    node._run(cwd=tmp_path, sysname=_SYSNAME)
+
+    collected = {path for _node_id, path in node._collect_artifact_filepaths()}
+    assert nested_nc.resolve() not in collected
+    for staged in _staged_files(node):
+        assert staged.suffix.lower() != ".nc", staged
+    for local, remote in node._s3_mover.calls:
+        assert not str(local).endswith(".nc")
+        assert not remote.endswith(".nc")
+    # The allow-listed CSV still made it through.
+    assert any(p.name.endswith(".csv.tar.zst") for p in _staged_files(node))
+
+
+def test_s3_key_layout(tmp_path: Path) -> None:
+    """Keys are ``s3://bucket/prefix/<sys>-<hash>-<date>/<entry>``."""
+    node, fake, _work_dir, _nc = _run_mixed(tmp_path)
+
+    system_backup_name = f"{_SYSNAME}-{_UNIQUE_HASH}-{_DATE}"
+    for name, remote in zip(node.last_backup_names, node.last_remote_paths):
+        assert remote == f"s3://{_BUCKET}/{_PREFIX}/{system_backup_name}/{name}"
+    assert f"{_NODE_ID}-{system_backup_name}" in node.last_backup_names
+    assert any(name.startswith(f"pipeline-{_S3_NODE_ID}-{_SYSNAME}-") for name in node.last_backup_names)
+    assert {remote for _local, remote in fake.calls} == set(node.last_remote_paths)
+
+
+def test_artifacts_pass_through_unchanged(tmp_path: Path) -> None:
+    """It is a side-effect node: outputs are the merged inputs, trajectory included."""
+    node, _fake, _work_dir, _nc = _run_mixed(tmp_path)
+
+    output = node.output_artifacts
+    assert output is not None
+    assert sorted(art.filepath.name for art in output) == sorted(
+        art.filepath.name for art in node.input_artifacts[_NODE_ID]
+    )
+    assert any(art.filepath.suffix == ".nc" for art in output)
+
+
+def test_exclude_suffixes_is_overridable_and_case_insensitive(tmp_path: Path) -> None:
+    """A caller may widen the guard; matching ignores letter case."""
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    csv_path = _write(tmp_path / f"{ProteinLigandHBondCSVFile.prefix}_sys.csv", "frame,value\n0,1\n")
+
+    node = _build_node(work_dir, exclude_suffixes=(".CSV",))
+    assert node.exclude_suffixes == (".csv",)
+    node.input_artifacts = {_NODE_ID: ArtifactContainer(_NODE_ID, [ProteinLigandHBondCSVFile(csv_path)])}
+    node._run(cwd=tmp_path, sysname=_SYSNAME)
+
+    assert all(not p.name.startswith(ProteinLigandHBondCSVFile.prefix) for p in _staged_files(node))

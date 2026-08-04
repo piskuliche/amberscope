@@ -40,6 +40,7 @@ from amberstudio.worknodes import BaseWorkNode
 
 from amberscope.injection.selectors import TargetNode, production_trials
 from amberscope.injection.spec import AnalysisSpec
+from amberscope.worknodes.s3analysis import build_s3_analysis_node
 from amberscope.worknodes.stateslice import ScopeStateSlice, lambda_tag
 from amberscope.worknodes.trialcollect import ScopeTrialCollector
 from amberscope.worknodes.trialreport import ScopeTrialReport
@@ -66,6 +67,8 @@ class InjectionResult:
         The funnel node, when ``collect=True``.
     reporter : ScopeTrialReport or None
         The batch report node, when ``report=True``.
+    s3_analysis_node : ScopeS3AnalysisBackup or None
+        The side-branch analysis uploader, when ``s3_analysis_url`` was given.
     provenance : dict[str, dict[str, Any]]
         ``{node_id: {"env", "trial", "stage", "reverse", "lambda"}}`` for every
         created node, so trial identity is never re-derived from ids downstream.
@@ -76,6 +79,7 @@ class InjectionResult:
     analysis_nodes: list[BaseWorkNode] = field(default_factory=list)
     collector: Optional[ScopeTrialCollector] = None
     reporter: Optional[ScopeTrialReport] = None
+    s3_analysis_node: Optional[Any] = None
     provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
@@ -86,6 +90,8 @@ class InjectionResult:
             nodes.append(self.collector)
         if self.reporter is not None:
             nodes.append(self.reporter)
+        if self.s3_analysis_node is not None:
+            nodes.append(self.s3_analysis_node)
         return nodes
 
     def __len__(self) -> int:
@@ -174,6 +180,8 @@ def inject_analysis(
     wnid_prefix: str = "scope",
     skippable: bool = True,
     link_trajectory: str = "auto",
+    s3_analysis_url: Optional[str] = None,
+    s3_mover: Optional[Any] = None,
 ) -> InjectionResult:
     """Attach per-target analysis subgraphs to an existing flow or pipeline.
 
@@ -205,6 +213,16 @@ def inject_analysis(
         symlinks the sliced trajectory for local execution and copies it when the
         node has a ``remote_server``; ``"always"`` always symlinks; ``"never"``
         always copies.  See ``ScopeStateSlice`` for the hazards symlinks introduce.
+    s3_analysis_url : str, optional
+        When given, one
+        :class:`~amberscope.worknodes.s3analysis.ScopeS3AnalysisBackup` funnel is
+        created and every created analysis node (plus the collector/reporter when
+        present) fans into it as a **side branch** -- it is never linked to
+        ``leaf``, so it cannot gate anything downstream.  Trajectories are never
+        uploaded.  ``None`` -- the default -- creates no node.
+    s3_mover : Any, optional
+        Pre-built S3 mover injected into the uploader, for tests.  Ignored when
+        ``s3_analysis_url`` is ``None``.
 
     Returns
     -------
@@ -218,6 +236,8 @@ def inject_analysis(
     ValueError
         If ``states`` is empty while lambda targets were selected, or if
         ``wnid_prefix`` is empty.
+    ImportError
+        If ``s3_analysis_url`` is given but boto3 / ``S3Backup`` is unavailable.
 
     Examples
     --------
@@ -303,6 +323,24 @@ def inject_analysis(
         for node in result.analysis_nodes:
             if writer.dag.out_degree(node) == 0:
                 writer.link_to_leaf(node)
+
+    # Side branch: fan every created analysis node into a single uploader, and never
+    # link it to ``leaf`` -- an upload failure must not block the analysis outputs.
+    s3_analysis_node = build_s3_analysis_node(
+        s3_analysis_url,
+        wnid=f"{wnid_prefix}_s3_analysis",
+        flow_name=wnid_prefix,
+        s3_mover=s3_mover,
+    )
+    if s3_analysis_node is not None:
+        s3_parents: list[BaseWorkNode] = list(result.analysis_nodes)
+        if result.collector is not None:
+            s3_parents.append(result.collector)
+        if result.reporter is not None:
+            s3_parents.append(result.reporter)
+        for parent in s3_parents:
+            writer.connect(parent, s3_analysis_node)
+        result.s3_analysis_node = s3_analysis_node
 
     if not nx.is_directed_acyclic_graph(writer.dag):
         raise ValueError("Injection produced a cyclic graph; refusing to return a broken DAG.")
