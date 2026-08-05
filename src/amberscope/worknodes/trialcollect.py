@@ -14,6 +14,36 @@ Trial identity is **never** re-derived from node ids when a provenance mapping
 is supplied: ``inject_analysis`` passes ``provenance={node_id: TrialKey}`` built
 from the live ``LambdaMDRun``/``MDRun`` instances.  The wnid regex fallback
 exists only for hand-wired graphs.
+
+What counts as an observable is **not** decided here
+----------------------------------------------------
+
+It is declared once in :mod:`amberscope.analysis.schema` and read by both this
+node and the HTML report.  This node used to promote any float-parsable column
+to a metric, which turned ``acceptor_index`` and ``donor_resid`` -- atom
+identifiers -- into plotted, averaged pseudo-observables.
+
+Every observable is emitted as a **dense per-frame series**
+-----------------------------------------------------------
+
+Event tables only carry rows for frames in which an event occurred.  Collecting
+them as-is meant a frame with zero H-bonds was *excluded* from the average
+rather than contributing a ``0``, so the reported mean answered "mean count
+given at least one H-bond" and was systematically over-estimated.  Counts are
+now left-merged onto the trial's real frame axis and zero-filled
+(:func:`amberscope.analysis.frames.densify_counts`).
+
+Consequences of that fix, stated plainly because they change published numbers:
+
+* ``n`` in :class:`ScopeTrialStatsCSV` now counts **frames**, not events.
+* Zero-event frames are included in every mean, standard deviation and CI.
+* Means and confidence intervals for event-derived metrics therefore **drop**
+  relative to the previous output.  That drop is the bug being fixed, not a
+  regression.
+* Magnitudes (``distance_angstrom``, ``angle_deg``) are no longer collected at
+  all.  They are undefined on a frame with no event, so averaging them answers
+  a conditional question; they remain in the raw CSVs and appear as report
+  detail panels.
 """
 
 from __future__ import annotations
@@ -24,28 +54,35 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+import pandas as pd
+
 from amberstudio.artifacts import ArtifactContainer
 from amberstudio.artifacts.analysis import (
-    BindingSiteRMSDBlockSummaryCSVFile,
     BindingSiteRMSDDataFile,
-    BindingSiteRMSFBlockSummaryCSVFile,
-    BindingSiteRMSFCSVFile,
-    LigandRMSDBlockSummaryCSVFile,
     LigandRMSDDataFile,
-    ProteinLigandHBondBlockSummaryCSVFile,
     ProteinLigandHBondCSVFile,
-    ProteinRMSDBlockSummaryCSVFile,
     ProteinRMSDDataFile,
 )
 from amberstudio.artifacts.baseartifact import BaseArtifact
 from amberstudio.primitives import WorkNodeRunningError, dirpath_t
 from amberstudio.worknodes import BaseFunnelWorkNode, worknodehelper
 
+from amberscope.analysis import (
+    FRAME_COLUMNS,
+    PER_FRAME_MEAN,
+    ROW_SCOPE_FRAME,
+    ROW_SCOPE_REDUCTION,
+    Metric,
+    densify_counts,
+    densify_values,
+    frame_index,
+    metric_name,
+    read_frame_source,
+    schema_for,
+    union_frame_index,
+)
 from amberscope.artifacts.analysis import (
-    ContactFrequencyBlockSummaryCSVFile,
-    ContactFrequencySummaryCSVFile,
     LigandRotatableBondDihedralsCSVFile,
-    ProLIFContactsCSVFile,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
     ScopeTrialStatsCSV,
@@ -84,7 +121,6 @@ STATS_HEADER: tuple[str, ...] = (
     "trial_spread_range",
 )
 
-_KEY_COLUMNS = ("frame", "time_ps")
 
 _TIME_SERIES_DAT_TYPES: tuple[type, ...] = (
     LigandRMSDDataFile,
@@ -92,21 +128,22 @@ _TIME_SERIES_DAT_TYPES: tuple[type, ...] = (
     BindingSiteRMSDDataFile,
 )
 
+#: CSV inputs that can actually contribute a trial metric, per
+#: :data:`amberscope.analysis.schema.SCHEMAS`.  The block summaries, the RMSF
+#: table, the contact-frequency tables and the wide ProLIF matrix are *not*
+#: here: they are already reduced over frames, carry no ``frame``/``time_ps``
+#: axis, and never produced a single row.  They stay available as raw artifacts
+#: and are plotted directly by ``AnalysisHTMLReport``.
+#:
+#: ``LigandRotatableBondDihedralsCSVFile`` is declared even though it
+#: contributes no metric, so the collector can log the deliberate omission at
+#: INFO instead of silently ignoring a real input.
 _CSV_TYPES: tuple[type, ...] = (
-    LigandRMSDBlockSummaryCSVFile,
-    ProteinRMSDBlockSummaryCSVFile,
-    BindingSiteRMSDBlockSummaryCSVFile,
-    BindingSiteRMSFCSVFile,
-    BindingSiteRMSFBlockSummaryCSVFile,
     ProteinLigandHBondCSVFile,
-    ProteinLigandHBondBlockSummaryCSVFile,
-    WatpocketCSVFile,
-    ProLIFContactsCSVFile,
-    ContactFrequencySummaryCSVFile,
-    ContactFrequencyBlockSummaryCSVFile,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
     LigandRotatableBondDihedralsCSVFile,
+    WatpocketCSVFile,
 )
 
 
@@ -148,6 +185,22 @@ def _as_float(token: Any) -> Optional[float]:
     except ValueError:
         return None
     return value if math.isfinite(value) else None
+
+
+def _format_frame(token: Any) -> str:
+    """Render a frame number as a bare integer string, or ``""``."""
+    value = _as_float(token)
+    if value is None:
+        return "" if token is None else str(token)
+    return str(int(value))
+
+
+def _format_time(token: Any) -> str:
+    """Render a time in ps, matching the ``.dat`` series' float text."""
+    value = _as_float(token)
+    if value is None:
+        return "" if token is None else str(token)
+    return str(float(value))
 
 
 def _student_t_ppf(confidence_level: float, dof: int) -> float:
@@ -194,13 +247,19 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
     Notes
     -----
     ``.dat`` inputs are read as ``frame time_ps value`` series and contribute
-    the artifact ``prefix`` as the metric name.  ``.csv`` inputs are only
-    consumed when they carry both ``frame`` and ``time_ps`` columns: each
-    additional numeric column becomes the metric ``"<prefix>:<column>"``, and a
-    CSV with no numeric column at all (an event table such as contacts or
-    hydrogen bonds) contributes the per-frame row count as
-    ``"<prefix>:count"``.  Frame-less summary CSVs are skipped and logged;
-    aggregate statistics are computed here from the long rows instead.
+    the artifact ``prefix`` as the metric name.
+
+    ``.csv`` inputs are consumed according to the artifact's declared
+    :class:`~amberscope.analysis.schema.AnalysisSchema`.  Only declared metrics
+    are emitted: a ``count`` metric becomes a **dense** per-frame count, with
+    frames that produced no event contributing ``0``; identifier and magnitude
+    columns are never emitted.  An artifact with no declared schema falls back
+    to the old float-column auto-discovery and logs a warning naming it, so the
+    gap in :data:`amberscope.analysis.schema.SCHEMAS` is visible rather than
+    silent.
+
+    Frame-less CSVs are skipped and logged; aggregate statistics are computed
+    here from the long rows instead.
     """
 
     takes_multiple_artifacts = True
@@ -288,76 +347,132 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
             rows.append((parts[0], parts[1], value))
         return rows
 
-    @staticmethod
-    def _read_csv_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
-        with path.open(newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            header = list(reader.fieldnames or [])
-            return header, [dict(row) for row in reader]
-
-    def _observations_from_csv(
+    def _rows_from_series(
         self,
-        path: Path,
-        prefix: str,
+        series: pd.DataFrame,
+        column: str,
+        metric: str,
         key: Mapping[str, str],
     ) -> list[_Observation]:
-        header, rows = self._read_csv_rows(path)
-        if not rows or not all(column in header for column in _KEY_COLUMNS):
-            self.node_logger.info(
-                f"{self.id} skipping '{path.name}': no per-frame ('frame', 'time_ps') columns to aggregate."
-            )
-            return []
-
-        numeric_columns = [
-            column
-            for column in header
-            if column not in _KEY_COLUMNS and any(_as_float(row.get(column)) is not None for row in rows)
-        ]
-
+        """Turn a dense ``frame``/``time_ps``/``column`` table into observations."""
         observations: list[_Observation] = []
-        if numeric_columns:
-            for row in rows:
-                for column in numeric_columns:
-                    value = _as_float(row.get(column))
-                    if value is None:
-                        continue
-                    observations.append(
-                        _Observation(
-                            env=key["env"],
-                            trial=key["trial"],
-                            stage=key["stage"],
-                            lambda_value=key["lambda"],
-                            metric=f"{prefix}:{column}",
-                            frame=str(row.get("frame", "")),
-                            time_ps=str(row.get("time_ps", "")),
-                            value=value,
-                        )
-                    )
-            return observations
-
-        # Event table (contacts, hbonds, bridges): collapse to a per-frame count.
-        counts: dict[tuple[str, str], int] = {}
-        for row in rows:
-            frame_time = (str(row.get("frame", "")), str(row.get("time_ps", "")))
-            counts[frame_time] = counts.get(frame_time, 0) + 1
-        for (frame, time_ps), count in sorted(counts.items()):
+        for record in series.to_dict(orient="records"):
+            value = _as_float(record.get(column))
+            if value is None:
+                continue
             observations.append(
                 _Observation(
                     env=key["env"],
                     trial=key["trial"],
                     stage=key["stage"],
                     lambda_value=key["lambda"],
-                    metric=f"{prefix}:count",
-                    frame=frame,
-                    time_ps=time_ps,
-                    value=float(count),
+                    metric=metric,
+                    frame=_format_frame(record.get("frame")),
+                    time_ps=_format_time(record.get("time_ps")),
+                    value=value,
                 )
             )
         return observations
 
-    def _observations_from_artifact(self, artifact: BaseArtifact, key: Mapping[str, str]) -> list[_Observation]:
+    def _observations_from_csv(
+        self,
+        path: Path,
+        prefix: str,
+        key: Mapping[str, str],
+        *,
+        metrics: Optional[Sequence[Metric]],
+        index: Optional[pd.DataFrame],
+    ) -> list[_Observation]:
+        """Extract the declared metrics from one analysis CSV.
+
+        Parameters
+        ----------
+        path : Path
+            The CSV to read.
+        prefix : str
+            The artifact's filename prefix, used to build metric names.
+        key : Mapping[str, str]
+            The trial's ``env``/``trial``/``stage``/``lambda`` labels.
+        metrics : Sequence[Metric], optional
+            The artifact's declared metrics.  ``None`` means the artifact has no
+            schema at all and the legacy auto-discovery is used instead.
+        index : pandas.DataFrame, optional
+            The trial's frame axis.  ``count`` metrics are densified against it
+            so zero-event frames contribute ``0``.
+        """
+        table = read_frame_source(path)
+        if table is None or table.empty or not all(column in table.columns for column in FRAME_COLUMNS):
+            self.node_logger.info(
+                f"{self.id} skipping '{path.name}': no per-frame ('frame', 'time_ps') columns to aggregate."
+            )
+            return []
+
+        if metrics is None:
+            return self._observations_by_auto_discovery(table, path, prefix, key)
+
+        observations: list[_Observation] = []
+        for metric in metrics:
+            name = metric_name(prefix, metric)
+            if metric.per_frame == "count":
+                dense = densify_counts(table, name="_count", index=index)
+                if dense is None:
+                    continue
+                observations.extend(self._rows_from_series(dense, "_count", name, key))
+                continue
+            if metric.column is None or metric.column not in table.columns:
+                self.node_logger.info(
+                    f"{self.id} '{path.name}' declares metric '{name}' on column "
+                    f"'{metric.column}', which the file does not carry. Skipping it."
+                )
+                continue
+            if metric.per_frame == PER_FRAME_MEAN:
+                dense = densify_values(table, column=metric.column, index=index, how="mean")
+                if dense is None:
+                    continue
+                observations.extend(self._rows_from_series(dense, metric.column, name, key))
+            else:
+                observations.extend(self._rows_from_series(table, metric.column, name, key))
+        return observations
+
+    def _observations_by_auto_discovery(
+        self,
+        table: pd.DataFrame,
+        path: Path,
+        prefix: str,
+        key: Mapping[str, str],
+    ) -> list[_Observation]:
+        """Legacy every-numeric-column extraction, for artifacts with no schema.
+
+        This is the behaviour that turned ``acceptor_index`` into a metric.  It
+        is kept only so an artifact nobody has declared yet still contributes
+        *something*, and it logs a warning naming the artifact so the gap in
+        :data:`amberscope.analysis.schema.SCHEMAS` is visible.
+        """
+        self.node_logger.warning(
+            f"{self.id} has no declared schema for '{path.name}' (prefix '{prefix}'). "
+            "Falling back to treating every numeric column as a metric, which promotes "
+            "atom and residue indices to pseudo-observables. Declare it in "
+            "amberscope.analysis.schema.SCHEMAS."
+        )
+        observations: list[_Observation] = []
+        for column in table.columns:
+            if column in FRAME_COLUMNS:
+                continue
+            if not any(_as_float(value) is not None for value in table[column]):
+                continue
+            observations.extend(self._rows_from_series(table, column, f"{prefix}:{column}", key))
+        return observations
+
+    def _observations_from_artifact(
+        self,
+        artifact: BaseArtifact,
+        key: Mapping[str, str],
+        index: Optional[pd.DataFrame] = None,
+    ) -> list[_Observation]:
         path = Path(artifact.filepath)
         prefix = getattr(artifact, "prefix", type(artifact).__name__)
+        schema = schema_for(artifact)
+
         if path.suffix == ".dat":
             return [
                 _Observation(
@@ -373,21 +488,125 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
                 for frame, time_ps, value in self._read_dat_series(path)
             ]
         if path.suffix == ".csv":
-            return self._observations_from_csv(path, prefix, key)
+            if schema is not None and schema.row_scope == ROW_SCOPE_REDUCTION:
+                self.node_logger.info(
+                    f"{self.id} '{path.name}' is declared as already reduced over frames; "
+                    "it carries no time axis and contributes no trial metric by design."
+                )
+                return []
+            if schema is not None and not schema.metrics:
+                self.node_logger.info(
+                    f"{self.id} '{path.name}' is declared with no trial metric by design "
+                    "(a mean over every torsion of a ligand is not a meaningful quantity). "
+                    "Its columns remain available to the HTML report as detail panels."
+                )
+                return []
+            return self._observations_from_csv(
+                path,
+                prefix,
+                key,
+                metrics=None if schema is None else schema.metrics,
+                index=index,
+            )
         self.node_logger.info(f"{self.id} ignoring unsupported input '{path.name}'.")
         return []
 
+    # ------------------------------------------------------------ frame axis
+
+    @staticmethod
+    def _trial_signature(key: Mapping[str, str]) -> tuple[str, str, str, str]:
+        return (key["env"], key["trial"], key["stage"], key["lambda"])
+
+    def _build_frame_index(
+        self,
+        signature: tuple[str, str, str, str],
+        node_ids: Sequence[str],
+    ) -> Optional[pd.DataFrame]:
+        """Build one trial's ``frame``/``time_ps`` axis from its predecessors.
+
+        Predecessors are keyed by ``node_id``, but a trial's RMSD node and its
+        H-bond node are *different* nodes sharing one trial key -- so the axis
+        cannot be derived from any single predecessor and has to be assembled
+        here, before any densification can happen.
+
+        Returns
+        -------
+        pandas.DataFrame or None
+            ``None`` when the trial has no source carrying a frame axis at all.
+        """
+        dense: list[Path] = []
+        events: list[Path] = []
+        for node_id in node_ids:
+            for artifact in self.input_artifacts[node_id]:
+                path = Path(artifact.filepath)
+                if path.suffix not in (".dat", ".csv"):
+                    continue
+                schema = schema_for(artifact)
+                if schema is not None and schema.row_scope == ROW_SCOPE_FRAME:
+                    dense.append(path)
+                else:
+                    events.append(path)
+
+        index = frame_index(*dense)
+        if index is not None:
+            return index
+
+        index = union_frame_index(events)
+        if index is not None:
+            self.node_logger.warning(
+                f"{self.id} trial {signature} has no frame-dense source (no RMSD series, no "
+                "watpocket table). Inferring the frame axis from the union of its event "
+                "tables instead. Trailing frames in which nothing happened cannot be "
+                "recovered this way, so per-frame counts for this trial may still be "
+                "biased upward."
+            )
+        return index
+
     def collect_observations(self) -> list[_Observation]:
-        """Flatten every predecessor's outputs into long-format observations."""
+        """Flatten every predecessor's outputs into dense long-format observations.
+
+        Two passes, because densification needs a frame axis that no single
+        predecessor owns: pass one groups predecessors by trial and builds each
+        trial's frame axis, pass two emits the observations against it.
+        """
         source_epochs = getattr(self, "_source_epochs", {}) or {}
-        observations: list[_Observation] = []
-        for node_id in sorted(
+        node_ids = sorted(
             self.input_artifacts.keys(),
             key=lambda nid: (source_epochs.get(nid) if source_epochs.get(nid) is not None else math.inf, nid),
-        ):
-            key = self.trial_key_for(node_id)
+        )
+
+        # Pass 1 -- one frame axis per trial, not per predecessor.
+        keys: dict[str, dict[str, str]] = {node_id: self.trial_key_for(node_id) for node_id in node_ids}
+        nodes_by_trial: dict[tuple[str, str, str, str], list[str]] = {}
+        for node_id in node_ids:
+            nodes_by_trial.setdefault(self._trial_signature(keys[node_id]), []).append(node_id)
+        indices = {
+            signature: self._build_frame_index(signature, trial_nodes)
+            for signature, trial_nodes in nodes_by_trial.items()
+        }
+
+        # Pass 2 -- emit, densifying every count against its trial's axis.
+        observations: list[_Observation] = []
+        contributed: set[str] = set()
+        seen: set[str] = set()
+        for node_id in node_ids:
+            key = keys[node_id]
+            index = indices[self._trial_signature(key)]
             for artifact in self.input_artifacts[node_id]:
-                observations.extend(self._observations_from_artifact(artifact, key))
+                type_name = type(artifact).__name__
+                seen.add(type_name)
+                rows = self._observations_from_artifact(artifact, key, index)
+                if rows:
+                    contributed.add(type_name)
+                observations.extend(rows)
+
+        silent = sorted(seen - contributed)
+        if silent:
+            self.node_logger.info(
+                f"{self.id} received these input types but collected no rows from them: "
+                f"{silent}. This is expected for reductions (block summaries, occupancy "
+                "tables) and for dihedrals, which declare no trial metric."
+            )
         return observations
 
     # ------------------------------------------------------------- statistics

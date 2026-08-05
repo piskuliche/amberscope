@@ -174,6 +174,102 @@ def test_report_requires_collect() -> None:
     assert flow.leaf in flow.dag.successors(result.collector)
 
 
+# ------------------------------------------------------------ derived factories
+
+
+def _by_type(nodes, type_name: str) -> list:
+    return [node for node in nodes if type(node).__name__ == type_name]
+
+
+def test_derived_contact_nodes_hang_off_their_parent_not_the_slice() -> None:
+    """The second level exists, and it is wired after `ProteinLigandContacts`.
+
+    `ContactFrequencySummary` and `ContactBarcodePlot` read `ProLIFContactsCSVFile`,
+    not the trajectory, so wiring them off the slice would starve them.
+    """
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.default(), states=("first", "last"))
+
+    contacts = _by_type(result.analysis_nodes, "ProteinLigandContacts")
+    summaries = _by_type(result.analysis_nodes, "ContactFrequencySummary")
+    barcodes = _by_type(result.analysis_nodes, "ContactBarcodePlot")
+
+    # 4 complex targets x 2 windows; the binder leg gates out.
+    assert len(contacts) == len(summaries) == len(barcodes) == 4 * 2
+
+    contact_ids = {node.id for node in contacts}
+    for node in (*summaries, *barcodes):
+        predecessors = list(flow.dag.predecessors(node))
+        assert len(predecessors) == 1, f"{node.id} has {len(predecessors)} parents"
+        assert predecessors[0].id in contact_ids
+
+
+def test_derived_contact_nodes_feed_the_report_and_s3_but_not_the_collector() -> None:
+    """Why this bug mattered: the report and the uploader read their parents.
+
+    `AnalysisHTMLReport` renders placeholders for whatever it does not receive, and
+    `ScopeS3AnalysisBackup` uploads what its parents produced -- so a missing second
+    level silently costs three report cards and three S3 objects. `ScopeTrialCollector`
+    is the deliberate exception: it excludes frame-reduced tables (`_CSV_TYPES`).
+    """
+    from amberscope.worknodes.s3analysis import HAS_S3_SUPPORT
+
+    if not HAS_S3_SUPPORT:
+        pytest.skip("amberstudio S3Backup is unavailable (boto3/zstandard not installed)")
+
+    flow = _abfe_flow()
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.default() | AnalysisSpec.report(),
+        states=("last",),
+        s3_analysis_url="s3://test-bucket/analysis",
+    )
+
+    derived = _by_type(result.analysis_nodes, "ContactFrequencySummary") + _by_type(
+        result.analysis_nodes, "ContactBarcodePlot"
+    )
+    assert derived
+
+    reports = _by_type(result.analysis_nodes, "AnalysisHTMLReport")
+    assert reports
+    report_parent_ids = {p.id for report in reports for p in flow.dag.predecessors(report)}
+    assert {node.id for node in derived} <= report_parent_ids
+
+    assert result.s3_analysis_node is not None
+    s3_parent_ids = {p.id for p in flow.dag.predecessors(result.s3_analysis_node)}
+    assert {node.id for node in derived} <= s3_parent_ids
+
+    assert result.collector is not None
+    collector_parent_ids = {p.id for p in flow.dag.predecessors(result.collector)}
+    assert not (collector_parent_ids & {node.id for node in derived})
+    assert set(result.collector.provenance).isdisjoint({node.id for node in derived})
+
+
+def test_derived_factories_are_gated_out_with_their_parent() -> None:
+    flow = _abfe_flow()
+    result = inject_analysis(flow, AnalysisSpec.contacts(), states=("last",))
+
+    binder_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "binder"]
+    assert binder_nodes == []
+
+    # 4 complex targets x 1 window x (1 factory + 2 derived).
+    assert len(result.analysis_nodes) == 4 * 3
+
+
+def test_a_derived_factory_without_its_parent_is_rejected_at_spec_construction() -> None:
+    """Fail where the mistake is, not silently at injection time."""
+    from amberscope.injection.spec import AnalysisSpec as Spec
+    from amberscope.injection.spec import _contact_barcode, _ligand_rmsd
+
+    with pytest.raises(ValueError, match="absent from `factories`"):
+        Spec(factories=(_ligand_rmsd,), derived_factories=(_contact_barcode,))
+
+    def _unmarked(spec, wnid, target): ...
+
+    with pytest.raises(ValueError, match="not marked"):
+        Spec(factories=(_ligand_rmsd,), derived_factories=(_unmarked,))
+
+
 def test_md_targets_need_no_slice() -> None:
     flow = _abfe_flow()
     result = inject_analysis(flow, AnalysisSpec.rmsd(), select=select_md_nodes)
@@ -224,10 +320,11 @@ def test_enforce_env_true_drops_protein_factories_on_the_binder_leg() -> None:
     binder_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "binder"]
     complex_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "complex"]
 
-    # 2 binder targets x 1 window x 1 kept factory (`_ligand_rmsd`).
+    # 2 binder targets x 1 window x 1 kept factory (`_ligand_rmsd`). Both derived
+    # contact factories require protein, so they gate out with their parent.
     assert len(binder_nodes) == 2
-    # 4 complex targets x 1 window x 5 factories (all of `.default()`).
-    assert len(complex_nodes) == 4 * 5
+    # 4 complex targets x 1 window x (5 factories + 2 derived), all of `.default()`.
+    assert len(complex_nodes) == 4 * (5 + 2)
 
 
 def test_enforce_env_false_builds_every_factory_regardless_of_environment() -> None:
@@ -237,8 +334,8 @@ def test_enforce_env_false_builds_every_factory_regardless_of_environment() -> N
     binder_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "binder"]
     complex_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "complex"]
 
-    assert len(binder_nodes) == 2 * 5
-    assert len(complex_nodes) == 4 * 5
+    assert len(binder_nodes) == 2 * (5 + 2)
+    assert len(complex_nodes) == 4 * (5 + 2)
     assert result.skipped == []
 
 
@@ -254,10 +351,19 @@ def test_injection_result_skipped_names_the_gated_factories_and_missing_capabili
         assert "protein" in missing
         skipped_by_target.setdefault(target_id, set()).add(factory_name)
 
-    # Every binder target gates out the same 4 protein-requiring `.default()` factories.
+    # Every binder target gates out the same 6 protein-requiring `.default()`
+    # factories -- 4 direct, plus both derived contact factories, which carry the
+    # same `requires` as their parent so they never outlive it.
     assert set(skipped_by_target) == binder_ids
     for names in skipped_by_target.values():
-        assert names == {"protein_rmsd", "binding_site_rmsd", "contacts", "hbonds"}
+        assert names == {
+            "protein_rmsd",
+            "binding_site_rmsd",
+            "contacts",
+            "hbonds",
+            "contact_frequency",
+            "contact_barcode",
+        }
 
 
 def test_enforce_env_false_records_no_skips() -> None:
@@ -306,7 +412,14 @@ def test_regression_default_spec_creates_zero_protein_nodes_on_binder_targets() 
     flow = _abfe_flow()
     result = inject_analysis(flow, AnalysisSpec.default(), states=("first", "last"))
 
-    protein_requiring = {"protein_rmsd", "binding_site_rmsd", "contacts", "hbonds"}
+    protein_requiring = {
+        "protein_rmsd",
+        "binding_site_rmsd",
+        "contacts",
+        "hbonds",
+        "contact_frequency",
+        "contact_barcode",
+    }
     for node in result.analysis_nodes:
         entry = result.provenance[node.id]
         if entry["env"] == "binder":
@@ -320,7 +433,7 @@ def test_regression_default_spec_creates_zero_protein_nodes_on_binder_targets() 
     assert "complex" in complex_envs
     n_complex_nodes = sum(1 for env in complex_envs if env == "complex")
     n_binder_nodes = sum(1 for env in complex_envs if env == "binder")
-    assert n_complex_nodes == 4 * 2 * 5
+    assert n_complex_nodes == 4 * 2 * (5 + 2)
     assert n_binder_nodes == 2 * 2 * 1
 
 
@@ -413,6 +526,36 @@ def test_injected_pipeline_round_trips_through_pickle(abfe_pipeline: Pipeline) -
     assert result.collector is not None
     restored_collector = next(node for node in restored.flow.nodes if node.id == result.collector.id)
     assert restored_collector.provenance == result.collector.provenance
+
+
+def test_injected_pipeline_with_derived_factories_round_trips_through_pickle(
+    abfe_pipeline: Pipeline,
+) -> None:
+    """`derives_from` must not cost the graph its picklability.
+
+    The marker is set on the factory object rather than wrapping it precisely so
+    module-level factories keep pickling by reference -- a wrapper would break
+    checkpoint restore for any pipeline carrying a two-level analysis subgraph.
+    """
+    result = inject_analysis(abfe_pipeline, AnalysisSpec.default(), states=("first", "last"))
+
+    derived_ids = {
+        node.id
+        for node in result.analysis_nodes
+        if type(node).__name__ in ("ContactFrequencySummary", "ContactBarcodePlot")
+    }
+    assert derived_ids
+
+    restored = pickle.loads(pickle.dumps(abfe_pipeline))
+    restored_by_id = {node.id: node for node in restored.flow.nodes}
+    assert derived_ids <= set(restored_by_id)
+    assert restored.flow.number_of_edges() == abfe_pipeline.flow.number_of_edges()
+
+    # The second-level edge survives the round trip, not just the node.
+    for node_id in derived_ids:
+        predecessors = list(restored.flow.predecessors(restored_by_id[node_id]))
+        assert len(predecessors) == 1
+        assert type(predecessors[0]).__name__ == "ProteinLigandContacts"
 
 
 def test_injected_pipeline_with_gating_and_fails_system_round_trips(abfe_pipeline: Pipeline) -> None:

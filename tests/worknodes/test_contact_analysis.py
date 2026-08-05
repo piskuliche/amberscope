@@ -5,6 +5,7 @@ when these worknodes moved to amberscope. The RMSD, RMSF, and hydrogen-bond
 tests stayed behind with their worknodes.
 """
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +49,7 @@ from amberscope.worknodes.analysis import (
     ProteinLigandSaltBridgeAnalysis,
     ProteinLigandWaterBridgeAnalysis,
 )
+from amberscope.analysis import densify_counts
 from amberscope.worknodes.analysis import bridges as bridges_analysis
 from amberscope.worknodes.analysis import prolifcontacts as prolif_contacts_analysis
 from amberscope.worknodes.analysis import dihedrals as dihedrals_analysis
@@ -401,14 +403,20 @@ def _write_prolif_contacts_csv(path: Path) -> None:
     dataframe.to_csv(path)
 
 
-def test_count_by_frame_uses_scaffold_to_fill_zero_frames() -> None:
+def test_densify_counts_uses_the_frame_index_to_fill_zero_frames() -> None:
+    """The zero-fill that keeps event-derived averages honest.
+
+    This helper used to be ``report._count_by_frame``, private to the report,
+    while the collector re-derived a worse version that dropped zero-event
+    frames entirely. Both now share ``amberscope.analysis.frames``.
+    """
     dataframe = pd.DataFrame(
         [
             {"frame": 0, "time_ps": 0.0, "value": 1},
             {"frame": 2, "time_ps": 4.0, "value": 1},
         ]
     )
-    scaffold = pd.DataFrame(
+    index = pd.DataFrame(
         [
             {"frame": 0, "time_ps": 0.0},
             {"frame": 1, "time_ps": 2.0},
@@ -416,12 +424,9 @@ def test_count_by_frame_uses_scaffold_to_fill_zero_frames() -> None:
         ]
     )
 
-    result = report_analysis._count_by_frame(
-        dataframe,
-        count_col_name="n_hbonds",
-        frame_time_scaffold=scaffold,
-    )
+    result = densify_counts(dataframe, name="n_hbonds", index=index)
 
+    assert result is not None
     assert result.to_dict(orient="records") == [
         {"frame": 0, "time_ps": 0.0, "n_hbonds": 1},
         {"frame": 1, "time_ps": 2.0, "n_hbonds": 0},
@@ -983,23 +988,38 @@ def test_analysis_html_report_writes_self_contained_html(tmp_path: Path) -> None
     assert out_html.exists()
     report = out_html.read_text(encoding="utf-8")
     assert "Amberstudio Analysis Report" in report
-    assert "Binding-Site RMSD" in report
-    assert "Binding-Site RMSD Block Summary" in report
-    assert "Protein-Ligand Interaction Diagram" in report
-    assert "Top Contact Occupancies" in report
-    assert "Protein-Ligand Hydrogen Bonds" in report
-    assert "Protein-Ligand Salt Bridges" in report
-    assert "Protein-Ligand Water Bridges" in report
-    assert "Protein-Ligand Hydrogen-Bond Table" in report
-    assert "Protein-Ligand Salt-Bridge Table" in report
-    assert "Protein-Ligand Water-Bridge Table" in report
-    assert "Ligand Rotatable-Bond Dihedral Histograms" in report
+
+    # The target card set: every card is a plot or an embedded image.
+    for card_title in (
+        "RMSD",
+        "RMSD Block Convergence",
+        "Binding Site RMSF",
+        "Protein-Ligand Interaction Counts",
+        "Contact Occupancy",
+        "Contact Occupancy Stability",
+        "Contact Barcode",
+        "Hydrogen-Bond Geometry",
+        "WatPocket Water Count",
+        "Protein-Ligand Interaction Diagram",
+        "Ligand Rotatable-Bond Dihedrals",
+    ):
+        assert f"<h2>{card_title}</h2>" in report, card_title
+
     assert "C1-C2-C3-C4" in report
     assert "Normalized density" in report
     assert "data:image/png;base64" in report
     assert "LigNetwork" in report
-    assert "WatPocket Water Count" in report
-    assert "WatPocket Table" in report
+
+    # Issue #7's decision, enforced: no table dumps anywhere in the report.
+    # The LigNetwork iframe carries its own escaped HTML, so check the
+    # document with that srcdoc attribute removed.
+    without_iframes = re.sub(r'srcdoc="[^"]*"', "", report)
+    assert "<table" not in without_iframes
+    assert "datatable" not in without_iframes
+
+    # The plotly bundle is emitted exactly once, by whichever figure renders
+    # first -- not hardcoded onto one artifact that may be absent.
+    assert without_iframes.count("cdn.plot.ly") == 1
 
     out_htmls = result.get_as_list("AnalysisReportHTML")
     assert len(out_htmls) == 1
@@ -1044,8 +1064,8 @@ def test_analysis_html_report_forwards_torsion_bin_width(tmp_path: Path, monkeyp
 
     captured: dict[str, float] = {}
 
-    def _fake_torsion_plot(dataframe, *, title: str, bin_width_deg: float = 5.0, include_plotlyjs=False):
-        del dataframe, title, include_plotlyjs
+    def _fake_torsion_plot(dataframe, *, title: str, bin_width_deg: float = 5.0, bundle=None):
+        del dataframe, title, bundle
         captured["bin_width_deg"] = bin_width_deg
         return "<div>plot</div>"
 
@@ -1076,3 +1096,80 @@ def test_analysis_html_report_is_never_skippable(tmp_path: Path) -> None:
     )
 
     assert node.skippable is False
+
+
+def test_analysis_html_report_runs_on_the_partial_inputs_injection_delivers(tmp_path: Path) -> None:
+    """The regression guard for the `scope_report_*` production failure.
+
+    ``AnalysisHTMLReport`` used to declare all 19 analysis artifacts as *required*
+    inputs, so ``worknodesdecorators.filter_input_artifacts`` raised a ``TypeError``
+    before ``_run`` was ever entered.  Two ordinary graphs deliver fewer than 19:
+    block summaries only exist when a producer ran with ``block_average=True``
+    (``AnalysisSpec.block_average`` defaults to False), and environment gating drops
+    protein-requiring producers on a ligand-only binder leg.
+
+    The node failed, emitted no ``AnalysisReportHTML``, and so nothing reached
+    ``flow.leaf`` or ``ScopeS3AnalysisBackup`` -- which uploads what its parents
+    produced.  This exercises the *public* ``run``, not ``_run``, because the type
+    gate lives in the decorator.
+    """
+    require_plotly()
+    ligand_rmsd = tmp_path / "ligand-rmsd.dat"
+    ligand_rmsd.write_text("# frame time_ps ligand_rmsd_angstrom\n0 0.0 1.0\n1 2.0 1.5\n", encoding="utf-8")
+
+    protein_rmsd = tmp_path / "protein-rmsd.dat"
+    protein_rmsd.write_text("# frame time_ps protein_rmsd_angstrom\n0 0.0 0.8\n1 2.0 1.1\n", encoding="utf-8")
+
+    prolif_csv = tmp_path / "prolif-contacts.csv"
+    _write_prolif_contacts_csv(prolif_csv)
+
+    protein_ligand_hbonds = tmp_path / "protein-ligand-hbonds.csv"
+    pd.DataFrame(
+        [{"frame": 0, "time_ps": 0.0, "donor_idx": 1, "hydrogen_idx": 2, "acceptor_idx": 3, "distance": 2.9}]
+    ).to_csv(protein_ligand_hbonds, index=False)
+
+    # Built without the `_make_analysis_report_node` helper: that one pins
+    # `logger=False` and a hand-made `work_dir`, both of which the public `run`
+    # sets up itself.
+    node = AnalysisHTMLReport("scope_report")
+
+    # Exactly what a default injected chain delivers: no block summaries, and none
+    # of the three contact types the crash named.
+    result = node.run(
+        ArtifactContainer(
+            "sys",
+            [
+                LigandRMSDDataFile(ligand_rmsd),
+                ProteinRMSDDataFile(protein_rmsd),
+                ProLIFContactsCSVFile(prolif_csv),
+                ProteinLigandHBondCSVFile(protein_ligand_hbonds),
+            ],
+        ),
+        cwd=tmp_path,
+        sysname="sys",
+    )
+
+    out_htmls = result.get_as_list("AnalysisReportHTML")
+    assert len(out_htmls) == 1
+    report = out_htmls[0].filepath.read_text(encoding="utf-8")
+
+    # Every card is still rendered; the ones with no data degrade to a placeholder
+    # rather than taking the whole node down.
+    for card_title in ("RMSD", "Contact Occupancy", "Contact Occupancy Stability", "Contact Barcode"):
+        assert f"<h2>{card_title}</h2>" in report, card_title
+    assert "Contact barcode PNG not found." in report
+    assert "cdn.plot.ly" in report
+
+
+def test_analysis_html_report_still_fails_when_nothing_usable_arrives(tmp_path: Path) -> None:
+    """Relaxing the input contract must not make the node silently vacuous.
+
+    ``need_all_input_artifacts=False`` lets partial inputs through; ``_run`` is
+    what still refuses to write an all-placeholder report from no data at all.
+    """
+    require_plotly()
+    node = _make_analysis_report_node(tmp_path)
+    node.input_artifacts = ArtifactContainer("sys", [])
+
+    with pytest.raises(ValueError, match="did not receive any supported analysis artifacts"):
+        node._run(cwd=tmp_path, sysname="sys")

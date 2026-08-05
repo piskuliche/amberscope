@@ -97,6 +97,63 @@ def test_report_renders_one_html_with_per_trial_traces(tmp_path: Path) -> None:
     assert len(text) > 500_000, "expected the inlined plotly bundle"
 
 
+def test_report_titles_and_axes_come_from_the_schema_registry(tmp_path: Path) -> None:
+    """Axis labels and units are declared once, not spelled out per plot.
+
+    The y-axis used to be the raw metric name, so a plot of
+    ``protein-ligand-hbonds:count`` was labelled with that string and carried no
+    unit at all. Both now come from ``amberscope.analysis.schema``.
+    """
+    require_plotly()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    path = data_dir / f"{ScopeTrialSummaryCSV.prefix}_sys1{ScopeTrialSummaryCSV.suffix}"
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(list(SUMMARY_HEADER))
+        for frame in range(3):
+            writer.writerow(
+                [
+                    "complex",
+                    "1",
+                    "vdw",
+                    "0.20000",
+                    "protein-ligand-hbonds:count",
+                    str(frame),
+                    f"{frame * 10.0:.1f}",
+                    "2.000000",
+                ]
+            )
+
+    batch = BatchArtifacts(
+        _id="batch",
+        data={"sys1": ArtifactContainer("sys1", [ScopeTrialSummaryCSV(path)])},
+    )
+    node = ScopeTrialReport(wnid="scope_trial_report", skippable=False)
+    node.run(batch, cwd=tmp_path, systems={"sys1": tmp_path})
+
+    text = Path(node.work_dir, node._html_filename(None)).read_text(encoding="utf-8")
+    assert "Hydrogen bonds" in text
+    assert "Hydrogen bonds (count)" in text
+
+
+def test_metric_titles_cover_every_metric_the_collector_can_emit() -> None:
+    """The two consumers read the same registry, so labels can never drift.
+
+    A metric name built by the collector and a title looked up by the report are
+    both ``metric_name(prefix, metric)`` over ``SCHEMAS``; this asserts the two
+    really do line up rather than agreeing by coincidence.
+    """
+    from amberscope.analysis import SCHEMAS, metric_name
+    from amberscope.worknodes.trialreport import _METRIC_TITLES
+
+    for artifact_type, schema in SCHEMAS.items():
+        prefix = getattr(artifact_type, "prefix", artifact_type.__name__)
+        for metric in schema.metrics:
+            assert metric_name(prefix, metric) in _METRIC_TITLES
+
+
 def test_starved_report_logs_an_error_and_writes_a_valid_empty_html(tmp_path: Path, caplog) -> None:
     """A batch with no `ScopeTrialSummaryCSV` input must degrade, not raise.
 

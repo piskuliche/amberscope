@@ -33,7 +33,23 @@ from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 
 from amberscope.artifacts.analysis import WatpocketCSVFile, WatpocketDrawPDB
 
-__all__ = ("Watpocket",)
+__all__ = ("Watpocket", "WATPOCKET_CSV_HEADER")
+
+#: Canonical column contract of :class:`WatpocketCSVFile`.
+#:
+#: ``time_ps`` is what makes pocket hydration a *trial metric* rather than a
+#: table nobody can aggregate: :class:`~amberscope.worknodes.trialcollect.ScopeTrialCollector`
+#: only consumes CSVs that carry a frame axis, and the report otherwise has to
+#: fall back to plotting against frame index.  Structure mode writes this
+#: directly; trajectory mode normalizes the external ``watpocket`` package's
+#: output onto it after the call.
+WATPOCKET_CSV_HEADER: tuple[str, ...] = ("frame", "time_ps", "water_count", "water_resids")
+
+#: Historical column names, mapped onto :data:`WATPOCKET_CSV_HEADER`.
+_LEGACY_COLUMN_ALIASES: dict[str, str] = {
+    "total_count": "water_count",
+    "resnums": "water_resids",
+}
 
 
 @worknodehelper(
@@ -150,6 +166,12 @@ class Watpocket(BaseSingleWorkNode):
                     f"Watpocket skipped {len(summary.skipped_frame_warnings)} frame(s): "
                     f"{summary.skipped_frame_warnings}"
                 )
+            # The CSV is written by the external package, so the canonical
+            # header can only be imposed after the call.
+            self._normalize_trajectory_csv(
+                csv_out,
+                mda.Universe(str(in_top.filepath), str(in_traj.filepath)),
+            )
         else:
             self.node_logger.info(f"Watpocket mode: structure (structure={in_str.filepath})")
             if Path(in_str.filepath).suffix.lower() != ".pdb":
@@ -229,11 +251,80 @@ class Watpocket(BaseSingleWorkNode):
 
     @staticmethod
     def _write_structure_csv(output_csv: Path, water_residue_ids: list[int]) -> None:
+        """Write the single-frame structure-mode CSV on the canonical header.
+
+        A structure has no trajectory clock, so ``time_ps`` is ``0.0``.  The
+        column is still written: its presence is what lets the collector treat
+        this file as a frame-indexed series at all.
+        """
         output_csv.parent.mkdir(parents=True, exist_ok=True)
         with output_csv.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["frame", "resnums", "total_count"])
-            writer.writerow([1, " ".join(str(resid) for resid in water_residue_ids), len(water_residue_ids)])
+            writer.writerow(list(WATPOCKET_CSV_HEADER))
+            writer.writerow(
+                [
+                    0,
+                    0.0,
+                    len(water_residue_ids),
+                    " ".join(str(resid) for resid in water_residue_ids),
+                ]
+            )
+
+    def _normalize_trajectory_csv(self, output_csv: Path, universe: "mda.Universe") -> None:
+        """Rewrite the external package's CSV onto :data:`WATPOCKET_CSV_HEADER`.
+
+        Trajectory-mode CSVs are written by the ``watpocket`` package itself, so
+        the canonical header can only be imposed afterwards.  The frame numbers
+        it emits are mapped to times through ``universe.trajectory``.
+
+        Normalization never fails the node: a watpocket CSV that cannot be
+        normalized is still a valid analysis output, it just cannot become a
+        trial metric.  That is logged as a warning.
+        """
+        try:
+            with output_csv.open(newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle)
+                fieldnames = list(reader.fieldnames or [])
+                rows = [dict(row) for row in reader]
+        except OSError as exc:
+            self.node_logger.warning(f"Could not read watpocket CSV for normalization: {exc}")
+            return
+
+        if not fieldnames:
+            self.node_logger.warning(f"Watpocket CSV '{output_csv.name}' is empty; leaving it untouched.")
+            return
+        if "frame" not in fieldnames:
+            self.node_logger.warning(
+                f"Watpocket CSV '{output_csv.name}' carries no 'frame' column "
+                f"(got {fieldnames}). Leaving it untouched: it cannot become a trial metric."
+            )
+            return
+
+        frame_times = self._frame_times(universe)
+        renamed = [_LEGACY_COLUMN_ALIASES.get(name, name) for name in fieldnames]
+        header = ["frame", "time_ps"] + [name for name in renamed if name != "frame"]
+
+        with output_csv.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=header)
+            writer.writeheader()
+            for row in rows:
+                record = {_LEGACY_COLUMN_ALIASES.get(name, name): value for name, value in row.items()}
+                try:
+                    frame_number = int(float(record["frame"]))
+                except (KeyError, TypeError, ValueError):
+                    frame_number = -1
+                record["time_ps"] = frame_times.get(frame_number, "")
+                writer.writerow({name: record.get(name, "") for name in header})
+
+        self.node_logger.info(
+            f"Normalized watpocket CSV '{output_csv.name}' onto {list(WATPOCKET_CSV_HEADER)}, "
+            f"mapping {len(rows)} frame(s) to trajectory times."
+        )
+
+    @staticmethod
+    def _frame_times(universe: "mda.Universe") -> dict[int, float]:
+        """Return ``{frame_number: time_ps}`` for every frame of the trajectory."""
+        return {int(ts.frame): float(ts.time) for ts in universe.trajectory}
 
     def _try_and_skip(self, sysname: str, *, csv_out: Path, draw_out: Optional[Path]) -> bool:
         if self.skippable:

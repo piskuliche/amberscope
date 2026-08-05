@@ -9,6 +9,8 @@ Public API
 ``production_trials``, ``select_md_nodes``, ``select_lambda_nodes`` -- selectors.
 ``requires``, ``factory_requirements``, ``ENV_CAPABILITIES`` -- the capability model
 that lets ``inject_analysis`` skip factories a target's environment cannot satisfy.
+``derives_from``, ``derived_parent`` -- the second-level marker, for analysis nodes
+that consume another node's output instead of the trajectory.
 """
 
 from .selectors import (
@@ -21,7 +23,16 @@ from .selectors import (
     select_lambda_nodes,
     select_md_nodes,
 )
-from .spec import AnalysisSpec, BoundFactory, SpecFactory, factory_requirements, missing_capabilities, requires
+from .spec import (
+    AnalysisSpec,
+    BoundFactory,
+    SpecFactory,
+    derived_parent,
+    derives_from,
+    factory_requirements,
+    missing_capabilities,
+    requires,
+)
 from .inject import InjectionResult, inject_analysis
 
 __all__ = (
@@ -37,6 +48,8 @@ __all__ = (
     "requires",
     "factory_requirements",
     "missing_capabilities",
+    "derives_from",
+    "derived_parent",
     "parse_trial_wnid",
     "production_trials",
     "select_lambda_nodes",

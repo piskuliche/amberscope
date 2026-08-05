@@ -155,6 +155,50 @@ def test_inject_wires_a_single_side_branch_funnel() -> None:
     assert nx.is_directed_acyclic_graph(flow.dag)
 
 
+def test_inject_funnel_reaches_the_report_and_the_derived_contact_outputs() -> None:
+    """The three artifacts the production failure cost us, back on the upload path.
+
+    `AnalysisHTMLReport` used to die on its input-type contract, so no
+    `AnalysisReportHTML` existed for the funnel to collect; and nothing wired
+    `ContactFrequencySummary` / `ContactBarcodePlot`, so their outputs were absent
+    too. All four types are already in `DEFAULT_ANALYSIS_ARTIFACT_TYPES` -- the gap
+    was upstream, in what the funnel's parents produced.
+    """
+    from amberscope.artifacts.analysis import (
+        AnalysisReportHTML,
+        ContactBarcodePlotPNG,
+        ContactFrequencyBlockSummaryCSVFile,
+        ContactFrequencySummaryCSVFile,
+    )
+
+    flow = _abfe_flow("injs3contacts")
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.default() | AnalysisSpec.report(),
+        states=("first",),
+        s3_analysis_url=_S3_URL,
+        s3_mover=_FakeMover(),
+    )
+
+    funnel = result.s3_analysis_node
+    assert funnel is not None
+
+    # `output_artifact_types` lives in the decorator's closure, not on the instance,
+    # so pair each artifact with the node class that writes it.
+    parent_types = {type(parent).__name__ for parent in flow.dag.predecessors(funnel)}
+    for producer, artifact_type in (
+        ("AnalysisHTMLReport", AnalysisReportHTML),
+        ("ContactFrequencySummary", ContactFrequencySummaryCSVFile),
+        ("ContactBarcodePlot", ContactBarcodePlotPNG),
+    ):
+        assert producer in parent_types, producer
+        assert artifact_type in funnel.artifact_types, artifact_type.__name__
+
+    # Only written when `block_average=True`, which the default spec leaves off --
+    # the reason `AnalysisHTMLReport` must tolerate partial inputs regardless.
+    assert ContactFrequencyBlockSummaryCSVFile in funnel.artifact_types
+
+
 # ---------------------------------------------------------------------------
 # build_s3_analysis_node
 # ---------------------------------------------------------------------------

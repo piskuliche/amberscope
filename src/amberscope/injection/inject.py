@@ -16,16 +16,25 @@ Wiring rules
   analysis node would both emit e.g. ``ComplexProteinLigandTrajectoryNC`` and
   trip the ancestor-collision guard in
   ``amberstudio.schedulers.schedulers.BaseScheduler.get_output_from_ancestors``.
+* **Two levels, then fan-in.**  ``spec.factories`` hang off the source;
+  ``spec.derived_factories`` hang off *one named factory's node* (via the
+  ``amberscope.injection.spec.derives_from`` marker), for analyses that read
+  another node's output rather than the trajectory -- ``ContactFrequencySummary``
+  and ``ContactBarcodePlot`` both consume ``ProLIFContactsCSVFile``.
+  ``spec.terminal_factories`` then fan in from both levels.  Derived nodes reach
+  the terminal report and ``ScopeS3AnalysisBackup``, but deliberately *not*
+  ``ScopeTrialCollector``, which excludes frame-reduced tables by design.
 
 Cost arithmetic
 ---------------
 ``FlowABFEProduction`` with the shipped defaults has 4 complex + 2 binder
 production trials.  With ``states=("first", "last")``, ``AnalysisSpec.default()``
-(5 factories) and the default ``enforce_env=True``, the complex leg keeps all 5
-factories while the ligand-only binder leg keeps just ``ligand_rmsd``, so that is
-``4 x 2 x (1 + 5) + 2 x 2 x (1 + 1) = 56`` new work nodes, plus a collector and a
-report.  Keep ``AnalysisSpec.default()`` lean, and narrow ``select``/``states``
-when the graph gets uncomfortable.
+(5 factories + 2 derived) and the default ``enforce_env=True``, the complex leg
+keeps all 5 factories and both derived nodes while the ligand-only binder leg
+keeps just ``ligand_rmsd``, so that is
+``4 x 2 x (1 + 5 + 2) + 2 x 2 x (1 + 1) = 72`` new work nodes, plus a collector
+and a report.  Keep ``AnalysisSpec.default()`` lean, and narrow
+``select``/``states`` when the graph gets uncomfortable.
 
 Environment gating
 ------------------
@@ -42,7 +51,7 @@ it is observing.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional, Sequence, Union
 
 import networkx as nx
@@ -52,7 +61,7 @@ from amberstudio.flows import BaseFlow
 from amberstudio.worknodes import BaseWorkNode
 
 from amberscope.injection.selectors import TargetNode, production_trials
-from amberscope.injection.spec import AnalysisSpec
+from amberscope.injection.spec import AnalysisSpec, SpecFactory, derived_parent, missing_capabilities
 from amberscope.worknodes.s3analysis import build_s3_analysis_node
 from amberscope.worknodes.stateslice import ScopeStateSlice, lambda_tag
 from amberscope.worknodes.trialcollect import ScopeTrialCollector
@@ -153,9 +162,26 @@ class _GraphWriter:
             self._pipeline.append_node(child, old_worknodes=[parent], update_leaves="add")
 
     def link_to_leaf(self, node: BaseWorkNode) -> None:
-        """Attach a terminal node to ``flow.leaf`` (no-op on a ``Pipeline``)."""
-        if self._flow is not None:
-            self._flow.dag.add_edge(node, self._flow.leaf)
+        """Attach a terminal node to ``flow.leaf`` (no-op on a ``Pipeline``).
+
+        Injection creates one terminal per ``(target, window)`` and links every
+        one of them here, so ``leaf`` routinely gains several parents emitting
+        the same artifact type. ``BaseScheduler.get_output_from_ancestors``
+        rejects that -- *unless* the entering node declares it takes multiple
+        artifacts, in which case it merges the containers instead
+        (``schedulers.py:172-186``). Marking ``leaf`` is the correct escape
+        hatch rather than a loosening of a real check: ``flow.leaf`` is a
+        ``WorkNodeDummy`` whose ``_run`` iterates *all* input artifacts and
+        copies them through, with no type-keyed lookup that two same-typed
+        artifacts could make ambiguous. ``ArtifactContainer.__or__``
+        concatenates, so every report survives to the leaf rather than one
+        displacing another.
+        """
+        if self._flow is None:
+            return
+        self._flow.leaf.takes_multiple_artifacts = True
+        self._flow.leaf.takes_multiple_nodes = True
+        self._flow.dag.add_edge(node, self._flow.leaf)
 
     def finalize(self) -> None:
         """Recompute ``Pipeline.leaves`` from the graph (no-op on a ``BaseFlow``).
@@ -306,8 +332,9 @@ def inject_analysis(
         # on the window, and `skipped` is keyed by target id.
         env = target_node.env if enforce_env else None
         factories, gated = spec.factories_for(env)
+        derived_factories, gated_derived = spec.derived_factories_for(env)
         terminal_factories, gated_terminals = spec.terminal_factories_for(env)
-        for factory, missing in (*gated, *gated_terminals):
+        for factory, missing in (*gated, *gated_derived, *gated_terminals):
             result.skipped.append((target_node.id, _factory_name(factory), missing))
 
         # A fully gated target gets nothing at all -- not even a slice, which would
@@ -337,18 +364,56 @@ def inject_analysis(
                 source = target_node.node
                 suffix = f"_{target_node.node.id}"
 
-            chain_nodes: list[BaseWorkNode] = []
+            # One terminal per (target, window), all writing for the same sysname, so
+            # every factory sees the window it is being built for and can name its
+            # output after it. `AnalysisSpec` is frozen; `replace` is the supported
+            # way to specialize it, and it is the same channel `ligand_selection` and
+            # the block-averaging knobs already travel through.
+            window_spec = replace(spec, window_label=suffix.lstrip("_"))
+
+            # `direct_nodes` and `derived_nodes` are kept apart rather than being one
+            # accumulating list: the collector takes only the first level, the terminal
+            # fan-in takes both. Expressing that as two names instead of as the order
+            # of an `extend` keeps it true when these loops are next moved around.
+            direct_nodes: list[BaseWorkNode] = []
+            derived_nodes: list[BaseWorkNode] = []
+            node_by_factory: dict[SpecFactory, BaseWorkNode] = {}
             for factory in factories:
-                node = factory(spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
+                node = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
                 writer.connect(source, node)
-                chain_nodes.append(node)
+                direct_nodes.append(node)
+                node_by_factory[factory] = node
                 result.analysis_nodes.append(node)
                 result.provenance[node.id] = dict(provenance)
-            collector_parents.extend(chain_nodes)
+
+            # Second level: nodes that consume another node's output rather than the
+            # trajectory. They reach the terminal fan-in and `ScopeS3AnalysisBackup`,
+            # but not `ScopeTrialCollector`, which excludes the contact-frequency
+            # tables on purpose -- they are already reduced over frames and carry no
+            # frame axis (see `trialcollect._CSV_TYPES`).
+            for factory in derived_factories:
+                parent_factory = derived_parent(factory)
+                parent = node_by_factory.get(parent_factory)  # type: ignore[arg-type]
+                if parent is None:
+                    # `AnalysisSpec.__post_init__` rejects a derived factory whose
+                    # parent is absent from `factories`, so this only fires when the
+                    # parent was gated out by the environment while the child was not
+                    # -- possible only if they carry different `requires` sets. Record
+                    # the *parent's* gap: that is the reason this child is missing.
+                    missing = missing_capabilities(parent_factory, env) if parent_factory else frozenset()
+                    result.skipped.append((target_node.id, _factory_name(factory), missing))
+                    continue
+                node = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
+                writer.connect(parent, node)
+                derived_nodes.append(node)
+                result.analysis_nodes.append(node)
+                result.provenance[node.id] = dict(provenance)
+
+            collector_parents.extend(direct_nodes)
 
             for factory in terminal_factories:
-                terminal = factory(spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
-                for chain_node in chain_nodes:
+                terminal = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
+                for chain_node in (*direct_nodes, *derived_nodes):
                     writer.connect(chain_node, terminal)
                 result.analysis_nodes.append(terminal)
                 result.provenance[terminal.id] = dict(provenance)
