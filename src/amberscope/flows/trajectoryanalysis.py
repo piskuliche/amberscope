@@ -264,7 +264,6 @@ class TrajectoryAnalysisFlow(BaseFlow):
 
         analysis_report = AnalysisHTMLReport(
             f"analysis_report_{self.name}",
-            max_table_rows=50,
             torsion_bin_width_deg=torsion_bin_width_deg,
             logger=logger,
         )

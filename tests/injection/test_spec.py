@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from amberscope.injection import AnalysisSpec, factory_requirements, missing_capabilities, requires
+from amberscope.injection import (
+    AnalysisSpec,
+    derived_parent,
+    derives_from,
+    factory_requirements,
+    missing_capabilities,
+    requires,
+)
 from amberscope.injection.selectors import ENV_CAPABILITIES, TargetNode
 from amberstudio.worknodes import WorkNodeDummy
 from amberstudio.worknodes.analysis.rmsd import LigandRMSD
@@ -25,6 +32,14 @@ def test_presets_have_the_documented_node_counts() -> None:
     assert len(AnalysisSpec.bridges().factories) == 2
     assert len(AnalysisSpec.dihedrals().factories) == 1
     assert len(AnalysisSpec.default().factories) == 5
+
+    # Both contact presets carry the second level that feeds the report's three
+    # contact cards and the S3 uploader.
+    assert len(AnalysisSpec.contacts().derived_factories) == 2
+    assert len(AnalysisSpec.default().derived_factories) == 2
+    assert len(AnalysisSpec.contacts()) == 3
+    assert len(AnalysisSpec.default()) == 7
+    assert len(AnalysisSpec.rmsd().derived_factories) == 0
 
 
 def test_granular_rmsd_presets_build_the_documented_node_type() -> None:
@@ -121,6 +136,8 @@ _FACTORY_REQUIREMENTS = {
     "_binding_site_rmsf": (AnalysisSpec.rmsf().factories, frozenset({"protein", "ligand"})),
     "_hbonds": (AnalysisSpec.hbonds().factories, frozenset({"protein", "ligand"})),
     "_contacts": (AnalysisSpec.contacts().factories, frozenset({"protein", "ligand"})),
+    "_contact_frequency": ((AnalysisSpec.contacts().derived_factories[0],), frozenset({"protein", "ligand"})),
+    "_contact_barcode": ((AnalysisSpec.contacts().derived_factories[1],), frozenset({"protein", "ligand"})),
     "_salt_bridges": ((AnalysisSpec.bridges().factories[0],), frozenset({"protein", "ligand"})),
     "_water_bridges": ((AnalysisSpec.bridges().factories[1],), frozenset({"protein", "ligand", "water"})),
     "_report": (AnalysisSpec.report().terminal_factories, frozenset({"protein", "ligand"})),
@@ -182,6 +199,101 @@ def test_requires_preserves_identity_for_or_dedup() -> None:
     merged = AnalysisSpec.protein_rmsd() | AnalysisSpec.protein_rmsd()
     assert len(merged.factories) == 1
     assert factory_requirements(merged.factories[0]) == frozenset({"protein"})
+
+
+# ------------------------------------------------------------ derived factories
+
+
+def test_derives_from_returns_the_same_factory_object_and_records_its_parent() -> None:
+    """Same unwrapped-marker contract as `requires`, for the same two reasons.
+
+    `AnalysisSpec.__or__` de-duplicates by identity and module-level factories
+    pickle by reference, so wrapping would break both spec composition and
+    pipeline checkpointing.
+    """
+
+    def _parent(spec: AnalysisSpec, wnid: str, target: TargetNode) -> LigandRMSD:
+        del spec, target
+        return LigandRMSD(wnid=wnid)
+
+    def _child(spec: AnalysisSpec, wnid: str, target: TargetNode) -> LigandRMSD:
+        del spec, target
+        return LigandRMSD(wnid=wnid)
+
+    decorated = derives_from(_parent)(_child)
+    assert decorated is _child
+    assert derived_parent(decorated) is _parent
+    assert derived_parent(_parent) is None
+
+
+def test_derived_factories_merge_with_or_and_dedup_by_identity() -> None:
+    merged = AnalysisSpec.contacts() | AnalysisSpec.contacts()
+    assert len(merged.factories) == 1
+    assert len(merged.derived_factories) == 2
+
+    # Merging with an unrelated preset keeps the parent alongside the children, so
+    # `__post_init__`'s parent check still passes.
+    combined = AnalysisSpec.rmsd() | AnalysisSpec.contacts()
+    assert len(combined.derived_factories) == 2
+    assert all(derived_parent(f) in combined.factories for f in combined.derived_factories)
+
+
+def test_derived_factories_for_gates_in_lockstep_with_the_parent() -> None:
+    spec = AnalysisSpec.default()
+
+    kept, skipped = spec.derived_factories_for("complex")
+    assert len(kept) == 2
+    assert skipped == ()
+
+    kept, skipped = spec.derived_factories_for("binder")
+    assert kept == ()
+    assert len(skipped) == 2
+    for _factory, missing in skipped:
+        assert "protein" in missing
+
+
+def test_bound_derived_factories_match_the_documented_two_argument_signature() -> None:
+    from tests._workspace_harness import require_matplotlib, require_prolif
+
+    require_prolif()
+    require_matplotlib()
+    from amberscope.worknodes.analysis.contactsummary import ContactBarcodePlot, ContactFrequencySummary
+
+    bound = AnalysisSpec.contacts().bound_derived_factories()
+    assert len(bound) == 2
+
+    summary = bound[0]("my_contact_frequency", _target())
+    barcode = bound[1]("my_contact_barcode", _target())
+    assert isinstance(summary, ContactFrequencySummary)
+    assert isinstance(barcode, ContactBarcodePlot)
+    assert summary.id == "my_contact_frequency"
+    assert barcode.id == "my_contact_barcode"
+
+
+def test_derived_factories_forward_the_shared_contact_and_block_knobs() -> None:
+    from tests._workspace_harness import require_matplotlib, require_prolif
+
+    require_prolif()
+    require_matplotlib()
+
+    spec = AnalysisSpec.contacts(
+        contacts_min_occupancy=0.42,
+        contacts_barcode_top_n=7,
+        block_average=True,
+        block_n_blocks=4,
+    )
+    summary, barcode = (f(spec, "wnid", _target()) for f in spec.derived_factories)
+
+    assert summary.min_occupancy == 0.42
+    assert summary.block_average is True
+    assert summary.n_blocks == 4
+    assert barcode.min_occupancy == 0.42
+    assert barcode.top_n == 7
+
+
+def test_contacts_barcode_top_n_is_validated() -> None:
+    with pytest.raises(ValueError, match="contacts_barcode_top_n"):
+        AnalysisSpec(contacts_barcode_top_n=0)
 
 
 class TestFactoriesFor:

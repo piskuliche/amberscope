@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 from pathlib import Path
 
 import pytest
@@ -17,9 +18,15 @@ from amberstudio.artifacts.analysis import (
 from amberstudio.artifacts.baseartifact import SystemArtifacts
 from amberstudio.primitives import WorkNodeRunningError
 
-from amberscope.artifacts.analysis import ScopeTrialStatsCSV, ScopeTrialSummaryCSV
+from amberscope.artifacts.analysis import (
+    LigandRotatableBondDihedralsCSVFile,
+    ScopeTrialStatsCSV,
+    ScopeTrialSummaryCSV,
+    WatpocketCSVFile,
+)
 from amberscope.worknodes import ScopeTrialCollector
 from amberscope.worknodes.trialcollect import STATS_HEADER, SUMMARY_HEADER
+from amberscope.worknodes.watpocket import WATPOCKET_CSV_HEADER
 
 
 def _write_rmsd_dat(directory: Path, prefix: str, values: list[float]) -> Path:
@@ -178,12 +185,14 @@ def test_collector_raises_when_nothing_is_aggregatable(tmp_path: Path) -> None:
         node.run(system_artifacts, cwd=tmp_path, sysname="sys")
 
 
-def test_collector_skips_frameless_block_summary_csv_alongside_a_per_frame_series(tmp_path: Path) -> None:
-    """A block-summary CSV (no ``frame``/``time_ps`` columns) must be silently
-    skipped -- and logged -- while a co-located per-frame ``.dat`` series from
-    the same trial still contributes its rows. This is the "frame-less-CSV
-    skip path" the collector's docstring promises for block summaries and
-    contact-frequency tables."""
+def test_collector_ignores_a_block_summary_csv_alongside_a_per_frame_series(tmp_path: Path) -> None:
+    """A block-summary CSV contributes nothing while a co-located per-frame
+    ``.dat`` series from the same trial still contributes its rows.
+
+    Block summaries are declared as ``ROW_SCOPE_REDUCTION`` and are no longer in
+    ``_CSV_TYPES`` at all, so they are filtered out before the collector sees
+    them. Either way the contract is the same: no crash, and no
+    ``ligand-rmsd-block-summary`` metric in the output."""
     directory = tmp_path / "run"
     directory.mkdir()
     dat_path = _write_rmsd_dat(directory, LigandRMSDDataFile.prefix, [1.0, 2.0])
@@ -216,6 +225,301 @@ def test_collector_skips_frameless_block_summary_csv_alongside_a_per_frame_serie
     # metric in the output).
     assert len(rows) == 2
     assert {row[4] for row in rows} == {LigandRMSDDataFile.prefix}
+
+
+def _write_full_hbond_csv(directory: Path, rows: list[dict[str, object]]) -> Path:
+    """Write an H-bond CSV with the real header, identifiers and magnitudes included."""
+    path = directory / f"{ProteinLigandHBondCSVFile.prefix}_sys.csv"
+    header = [
+        "frame",
+        "time_ps",
+        "donor_index",
+        "donor_resid",
+        "hydrogen_index",
+        "acceptor_index",
+        "acceptor_resid",
+        "distance_angstrom",
+        "angle_deg",
+    ]
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=header)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({name: row.get(name, 0) for name in header})
+    return path
+
+
+def _hbond_event(frame: int, time_ps: float, acceptor_resid: int) -> dict[str, object]:
+    return {
+        "frame": frame,
+        "time_ps": time_ps,
+        "donor_index": 100 + acceptor_resid,
+        "donor_resid": acceptor_resid,
+        "hydrogen_index": 200 + acceptor_resid,
+        "acceptor_index": 300 + acceptor_resid,
+        "acceptor_resid": acceptor_resid,
+        "distance_angstrom": 2.9,
+        "angle_deg": 160.0,
+    }
+
+
+def test_collector_emits_only_the_declared_count_metric_from_an_event_table(tmp_path: Path) -> None:
+    """Identifier columns must never become metrics.
+
+    ``donor_index``/``acceptor_resid`` all parse as floats, and the old
+    every-numeric-column extraction turned each into a plotted, averaged
+    pseudo-observable -- the literal symptom issue #7 reported. Only
+    ``<prefix>:count`` may come out of an event table, and it is one row per
+    *frame*, not per event.
+    """
+    directory = tmp_path / "run"
+    directory.mkdir()
+    dat_path = _write_rmsd_dat(directory, LigandRMSDDataFile.prefix, [1.0, 1.1, 1.2])
+    csv_path = _write_full_hbond_csv(
+        directory,
+        [_hbond_event(0, 0.0, 12), _hbond_event(0, 0.0, 44), _hbond_event(1, 10.0, 12)],
+    )
+    system_artifacts = SystemArtifacts(
+        _id="sys",
+        data={
+            "scope_ligand_rmsd_t1_complex_abfe_last": ArtifactContainer("sys", [LigandRMSDDataFile(dat_path)]),
+            "scope_hbonds_t1_complex_abfe_last": ArtifactContainer("sys", [ProteinLigandHBondCSVFile(csv_path)]),
+        },
+    )
+    key = {"env": "complex", "trial": 1, "stage": "", "lambda": ""}
+    node = ScopeTrialCollector(
+        wnid="scope_trial_collect",
+        provenance={
+            "scope_ligand_rmsd_t1_complex_abfe_last": key,
+            "scope_hbonds_t1_complex_abfe_last": key,
+        },
+    )
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+    _header, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+
+    count_metric = f"{ProteinLigandHBondCSVFile.prefix}:count"
+    assert {row[4] for row in rows} == {LigandRMSDDataFile.prefix, count_metric}
+
+    hbond_rows = [row for row in rows if row[4] == count_metric]
+    # One row per frame of the trial's axis (3), not one per event (3 events in 2 frames).
+    assert len(hbond_rows) == 3
+    assert [row[7] for row in hbond_rows] == ["2.000000", "1.000000", "0.000000"]
+
+
+def test_collector_never_emits_magnitudes_as_trial_metrics(tmp_path: Path) -> None:
+    """``distance_angstrom``/``angle_deg`` are undefined on a frame with no event.
+
+    Averaging them answers "mean H-bond distance *given an H-bond exists*",
+    which is not the quantity the column name suggests. They stay in the raw CSV
+    and appear only as report detail panels.
+    """
+    directory = tmp_path / "run"
+    directory.mkdir()
+    csv_path = _write_full_hbond_csv(directory, [_hbond_event(0, 0.0, 12)])
+    system_artifacts = SystemArtifacts(
+        _id="sys",
+        data={"scope_hbonds_t1_complex_abfe_last": ArtifactContainer("sys", [ProteinLigandHBondCSVFile(csv_path)])},
+    )
+    node = ScopeTrialCollector(
+        wnid="scope_trial_collect",
+        provenance={"scope_hbonds_t1_complex_abfe_last": {"env": "complex", "trial": 1, "stage": "", "lambda": ""}},
+    )
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+    _header, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+    metrics = {row[4] for row in rows}
+
+    for forbidden in ("distance_angstrom", "angle_deg", "acceptor_index", "donor_resid"):
+        assert not any(forbidden in metric for metric in metrics), forbidden
+
+
+def test_collector_densifies_zero_event_frames_into_the_mean(tmp_path: Path) -> None:
+    """The regression test for the whole change.
+
+    An event table only carries rows for frames in which an event occurred. Ten
+    frames of trajectory with H-bonds in only two of them must average over
+    **ten** frames, not two: the eight empty frames contribute ``0``. Without
+    the zero-fill the reported mean is ``3/2 = 1.5`` instead of ``3/10 = 0.3``,
+    a 5x over-estimate of the H-bond count.
+
+    The mean is asserted numerically on purpose, so a future refactor that drops
+    the frame scaffold fails loudly rather than quietly re-inflating the number.
+    """
+    directory = tmp_path / "run"
+    directory.mkdir()
+    dat_path = _write_rmsd_dat(directory, LigandRMSDDataFile.prefix, [1.0] * 10)
+    csv_path = _write_full_hbond_csv(
+        directory,
+        [_hbond_event(2, 20.0, 12), _hbond_event(2, 20.0, 44), _hbond_event(5, 50.0, 12)],
+    )
+    key = {"env": "complex", "trial": 1, "stage": "", "lambda": ""}
+    system_artifacts = SystemArtifacts(
+        _id="sys",
+        data={
+            "scope_ligand_rmsd_t1_complex_abfe_last": ArtifactContainer("sys", [LigandRMSDDataFile(dat_path)]),
+            "scope_hbonds_t1_complex_abfe_last": ArtifactContainer("sys", [ProteinLigandHBondCSVFile(csv_path)]),
+        },
+    )
+    node = ScopeTrialCollector(
+        wnid="scope_trial_collect",
+        provenance={
+            "scope_ligand_rmsd_t1_complex_abfe_last": key,
+            "scope_hbonds_t1_complex_abfe_last": key,
+        },
+    )
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    count_metric = f"{ProteinLigandHBondCSVFile.prefix}:count"
+    _header, summary_rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+    hbond_rows = [row for row in summary_rows if row[4] == count_metric]
+    assert len(hbond_rows) == 10
+    assert sum(1 for row in hbond_rows if float(row[7]) == 0.0) == 8
+
+    _stats_header, stats_rows = _read_csv(Path(result[ScopeTrialStatsCSV.__name__].filepath))
+    hbond_stats = next(row for row in stats_rows if row[4] == count_metric)
+    assert hbond_stats[5] == "10"  # n counts frames, not events
+    assert float(hbond_stats[6]) == pytest.approx(0.3)  # 3 events / 10 frames, not / 2
+
+
+def test_collector_warns_when_a_trial_has_no_frame_dense_source(tmp_path: Path, caplog) -> None:
+    """An event-only trial gets an inferred axis, and says so.
+
+    A binder leg carrying only event tables has no RMSD series to take a frame
+    axis from. The union of its event tables is the best available guess, but it
+    cannot recover trailing frames in which nothing happened -- so the counts may
+    still be biased upward, and that has to be visible in the log rather than
+    silently assumed away.
+    """
+    directory = tmp_path / "run"
+    directory.mkdir()
+    csv_path = _write_full_hbond_csv(directory, [_hbond_event(0, 0.0, 12), _hbond_event(1, 10.0, 12)])
+    system_artifacts = SystemArtifacts(
+        _id="sys",
+        data={"scope_hbonds_t1_complex_abfe_last": ArtifactContainer("sys", [ProteinLigandHBondCSVFile(csv_path)])},
+    )
+    node = ScopeTrialCollector(
+        wnid="scope_trial_collect",
+        provenance={"scope_hbonds_t1_complex_abfe_last": {"env": "complex", "trial": 1, "stage": "", "lambda": ""}},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    assert "no frame-dense source" in caplog.text
+    _header, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+    assert len(rows) == 2
+
+
+def test_collector_takes_no_trial_metric_from_dihedrals(tmp_path: Path, caplog) -> None:
+    """Torsions declare no trial metric: a mean over every torsion is meaningless.
+
+    The omission is deliberate and logged at INFO, not a silent drop.
+    """
+    directory = tmp_path / "run"
+    directory.mkdir()
+    dat_path = _write_rmsd_dat(directory, LigandRMSDDataFile.prefix, [1.0, 2.0])
+    dihedral_path = directory / f"{LigandRotatableBondDihedralsCSVFile.prefix}_sys.csv"
+    with dihedral_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["frame", "time_ps", "bond_index", "torsion_label", "angle_deg"])
+        writer.writerow([0, 0.0, 0, "C1-C2-C3-C4", -60.0])
+        writer.writerow([1, 10.0, 0, "C1-C2-C3-C4", 65.0])
+
+    key = {"env": "complex", "trial": 1, "stage": "", "lambda": ""}
+    system_artifacts = SystemArtifacts(
+        _id="sys",
+        data={
+            "scope_ligand_rmsd_t1_complex_abfe_last": ArtifactContainer("sys", [LigandRMSDDataFile(dat_path)]),
+            "scope_dihedrals_t1_complex_abfe_last": ArtifactContainer(
+                "sys", [LigandRotatableBondDihedralsCSVFile(dihedral_path)]
+            ),
+        },
+    )
+    node = ScopeTrialCollector(
+        wnid="scope_trial_collect",
+        provenance={
+            "scope_ligand_rmsd_t1_complex_abfe_last": key,
+            "scope_dihedrals_t1_complex_abfe_last": key,
+        },
+    )
+
+    with caplog.at_level(logging.INFO):
+        result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    _header, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+    assert {row[4] for row in rows} == {LigandRMSDDataFile.prefix}
+    assert "no trial metric by design" in caplog.text
+
+
+def test_collector_emits_watpocket_water_count(tmp_path: Path) -> None:
+    """Watpocket is a real trial metric again, now that its CSV carries ``time_ps``."""
+    directory = tmp_path / "run"
+    directory.mkdir()
+    watpocket_path = directory / f"{WatpocketCSVFile.prefix}_sys.csv"
+    with watpocket_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(list(WATPOCKET_CSV_HEADER))
+        writer.writerow([0, 0.0, 4, "10 11 12 13"])
+        writer.writerow([1, 10.0, 6, "10 11 12 13 14 15"])
+
+    system_artifacts = SystemArtifacts(
+        _id="sys",
+        data={"scope_watpocket_t1_complex_abfe_last": ArtifactContainer("sys", [WatpocketCSVFile(watpocket_path)])},
+    )
+    node = ScopeTrialCollector(
+        wnid="scope_trial_collect",
+        provenance={"scope_watpocket_t1_complex_abfe_last": {"env": "complex", "trial": 1, "stage": "", "lambda": ""}},
+    )
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+    _header, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+
+    metric = f"{WatpocketCSVFile.prefix}:water_count"
+    assert [row[4] for row in rows] == [metric, metric]
+    assert [row[7] for row in rows] == ["4.000000", "6.000000"]
+    # The residue-id column is an identifier, not an observable.
+    assert not any("resid" in row[4] for row in rows)
+
+
+def test_collector_warns_and_falls_back_for_an_undeclared_artifact(tmp_path: Path, caplog) -> None:
+    """An artifact with no schema still contributes, but names itself in a warning.
+
+    The fallback is the old every-numeric-column behaviour. Keeping it means a
+    newly added artifact is not silently dropped; warning means the gap in
+    ``SCHEMAS`` does not stay invisible.
+    """
+    from amberscope.analysis import schema as schema_module
+
+    directory = tmp_path / "run"
+    directory.mkdir()
+    csv_path = directory / f"{WatpocketCSVFile.prefix}_sys.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["frame", "time_ps", "some_new_column"])
+        writer.writerow([0, 0.0, 1.5])
+
+    original = dict(schema_module.SCHEMAS)
+    schema_module.SCHEMAS.pop(WatpocketCSVFile)
+    try:
+        system_artifacts = SystemArtifacts(
+            _id="sys",
+            data={"scope_new_t1_complex_abfe_last": ArtifactContainer("sys", [WatpocketCSVFile(csv_path)])},
+        )
+        node = ScopeTrialCollector(
+            wnid="scope_trial_collect",
+            provenance={"scope_new_t1_complex_abfe_last": {"env": "complex", "trial": 1, "stage": "", "lambda": ""}},
+        )
+        with caplog.at_level(logging.WARNING):
+            result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+    finally:
+        schema_module.SCHEMAS.clear()
+        schema_module.SCHEMAS.update(original)
+
+    assert "no declared schema" in caplog.text
+    _header, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+    assert [row[4] for row in rows] == [f"{WatpocketCSVFile.prefix}:some_new_column"]
 
 
 def test_collector_rejects_a_bad_confidence_level() -> None:

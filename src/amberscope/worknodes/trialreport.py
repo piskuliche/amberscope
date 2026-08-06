@@ -27,6 +27,7 @@ from amberstudio.artifacts import ArtifactContainer, BatchArtifacts
 from amberstudio.primitives import dirpath_t
 from amberstudio.worknodes import BaseBatchWorkNode, worknodehelper
 
+from amberscope.analysis import SCHEMAS, metric_name
 from amberscope.artifacts.analysis import ScopeTrialReportHTML, ScopeTrialSummaryCSV
 
 __all__ = ("ScopeTrialReport",)
@@ -38,6 +39,26 @@ def _trace_label(env: str, trial: str, stage: str, lambda_value: str) -> str:
     if lambda_value:
         parts.append(f"λ={lambda_value}")
     return " / ".join(parts) if parts else "unlabeled"
+
+
+def _metric_titles() -> dict[str, tuple[str, str]]:
+    """Return ``{metric_name: (title, axis_title)}`` from the schema registry.
+
+    The collector builds metric names from the same registry, so a metric it can
+    emit always has a label here.  Metrics from an artifact with no declared
+    schema fall through to their raw name -- which is exactly the signal that
+    something needs declaring.
+    """
+    titles: dict[str, tuple[str, str]] = {}
+    for artifact_type, schema in SCHEMAS.items():
+        prefix = getattr(artifact_type, "prefix", artifact_type.__name__)
+        for metric in schema.metrics:
+            titles[metric_name(prefix, metric)] = (metric.label, metric.axis_title)
+    return titles
+
+
+#: Built once at import: the registry is a module-level constant.
+_METRIC_TITLES: dict[str, tuple[str, str]] = _metric_titles()
 
 
 @worknodehelper(
@@ -159,10 +180,11 @@ class ScopeTrialReport(BaseBatchWorkNode):
         for label in sorted(traces):
             xs, ys = self._downsample(*traces[label])
             figure.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name=label))
+        title, axis_title = _METRIC_TITLES.get(metric, (metric, metric))
         figure.update_layout(
-            title=metric,
+            title=title,
             xaxis_title="Time (ps)",
-            yaxis_title=metric,
+            yaxis_title=axis_title,
             template="plotly_white",
             height=380,
             margin=dict(l=50, r=20, t=50, b=45),

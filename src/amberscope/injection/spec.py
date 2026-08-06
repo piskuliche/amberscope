@@ -5,8 +5,10 @@ An :class:`AnalysisSpec` bundles two things:
 * **factories** -- callables that build one analysis work node for a given
   ``(wnid, target)`` pair.  ``factories`` produce nodes hanging directly off the
   target (or off its :class:`~amberscope.worknodes.stateslice.ScopeStateSlice`);
-  ``terminal_factories`` produce fan-in nodes wired *after* all of them, which
-  is exactly the shape ``TrajectoryAnalysisFlow`` uses for
+  ``derived_factories`` produce second-level nodes wired after *one* named
+  ``factories`` entry, for analyses that read another node's output rather than
+  the trajectory; ``terminal_factories`` produce fan-in nodes wired *after* all
+  of them, which is exactly the shape ``TrajectoryAnalysisFlow`` uses for
   ``AnalysisHTMLReport``.
 * **shared parameters** -- selection strings and block-averaging knobs, lifted
   from ``ideayacustom.customflows.trajectoryanalysis.TrajectoryAnalysisFlow`` so
@@ -27,7 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Callable, Literal, Optional, Union
+from typing import Any, Callable, Literal, Optional, Union
 
 from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.analysis.hbonds import ProteinLigandHBondAnalysis
@@ -47,6 +49,8 @@ __all__ = (
     "requires",
     "factory_requirements",
     "missing_capabilities",
+    "derives_from",
+    "derived_parent",
 )
 
 #: Factory as stored on a spec.
@@ -132,6 +136,71 @@ def missing_capabilities(factory: Callable[..., object], env: Optional[str]) -> 
     return factory_requirements(factory) - ENV_CAPABILITIES[env]
 
 
+def derives_from(parent: SpecFactory) -> Callable[[SpecFactory], SpecFactory]:
+    """Mark a factory as building a node wired *after* ``parent``'s node.
+
+    ``factories`` all hang directly off the analysis source, which is one flat
+    level.  Some analysis nodes consume another node's *output* instead:
+    ``ContactFrequencySummary`` and ``ContactBarcodePlot`` both read the
+    ``ProLIFContactsCSVFile`` that ``ProteinLigandContacts`` writes.  Marking
+    them here lets :func:`~amberscope.injection.inject.inject_analysis` wire a
+    second level without widening :data:`SpecFactory`, which every user-defined
+    factory implements.
+
+    The marker is set as a ``derives_from`` attribute **on the factory itself**,
+    for the same two reasons :func:`requires` does it that way: spec composition
+    de-duplicates factories by identity, and module-level factories pickle by
+    reference, so a wrapper would break checkpointing.
+
+    A derived factory keeps its own :func:`requires` marker.  Give it the same
+    capabilities as its parent so both are gated out of an incompatible
+    environment together -- the injector skips a derived factory whose parent
+    produced no node, but recording the skip against its own requirements makes
+    ``InjectionResult.skipped`` read correctly.
+
+    Parameters
+    ----------
+    parent : SpecFactory
+        The factory whose node this one is wired after.  Must appear in the same
+        spec's ``factories``.
+
+    Returns
+    -------
+    Callable[[SpecFactory], SpecFactory]
+        Decorator returning the *same* factory object, now marked.
+
+    Examples
+    --------
+    >>> def _parent(spec, wnid, target): ...
+    >>> @derives_from(_parent)
+    ... def _child(spec, wnid, target): ...
+    >>> derived_parent(_child) is _parent
+    True
+    """
+
+    def decorate(factory: SpecFactory) -> SpecFactory:
+        factory.derives_from = parent  # type: ignore[attr-defined]
+        return factory
+
+    return decorate
+
+
+def derived_parent(factory: Callable[..., object]) -> Optional[SpecFactory]:
+    """Return the factory ``factory`` is wired after, or ``None`` when unmarked.
+
+    Parameters
+    ----------
+    factory : Callable
+        A spec factory, marked with :func:`derives_from` or not.
+
+    Returns
+    -------
+    SpecFactory or None
+        ``None`` means the factory hangs directly off the analysis source.
+    """
+    return getattr(factory, "derives_from", None)
+
+
 def _split_by_env(
     factories: tuple[SpecFactory, ...],
     env: Optional[str],
@@ -148,8 +217,13 @@ def _split_by_env(
     return tuple(kept), tuple(skipped)
 
 
-def _block_kwargs(spec: "AnalysisSpec") -> dict[str, object]:
-    """Shared block-averaging keyword arguments."""
+def _block_kwargs(spec: "AnalysisSpec") -> dict[str, Any]:
+    """Shared block-averaging keyword arguments.
+
+    ``Any`` rather than ``object``: this is splatted into constructors that type
+    each of these four parameters precisely, and ``dict[str, object]`` would make
+    every such call an ``arg-type`` error.
+    """
     return {
         "block_average": spec.block_average,
         "n_blocks": spec.block_n_blocks,
@@ -260,6 +334,35 @@ def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNo
 
 
 @requires("protein", "ligand")
+@derives_from(_contacts)
+def _contact_frequency(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.analysis.contactsummary import ContactFrequencySummary
+
+    return ContactFrequencySummary(
+        wnid,
+        min_occupancy=spec.contacts_min_occupancy,
+        top_n=None,
+        logger=spec.logger,
+        **_block_kwargs(spec),
+    )
+
+
+@requires("protein", "ligand")
+@derives_from(_contacts)
+def _contact_barcode(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.analysis.contactsummary import ContactBarcodePlot
+
+    return ContactBarcodePlot(
+        wnid,
+        top_n=spec.contacts_barcode_top_n,
+        min_occupancy=spec.contacts_min_occupancy,
+        logger=spec.logger,
+    )
+
+
+@requires("protein", "ligand")
 def _salt_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     from amberscope.worknodes.analysis.bridges import ProteinLigandSaltBridgeAnalysis
@@ -316,7 +419,7 @@ def _report(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode
 
     return AnalysisHTMLReport(
         wnid,
-        max_table_rows=50,
+        label=spec.window_label,
         torsion_bin_width_deg=spec.torsion_bin_width_deg,
         logger=spec.logger,
     )
@@ -330,8 +433,16 @@ class AnalysisSpec:
     ----------
     factories : tuple[SpecFactory, ...]
         Node factories wired directly off the analysis source.
+    derived_factories : tuple[SpecFactory, ...]
+        Node factories wired after *one specific* node from ``factories`` -- the
+        one built by the factory named in their :func:`derives_from` marker.
+        This is the second level of the analysis subgraph, for nodes that read
+        another node's output rather than the trajectory.  A derived factory
+        whose parent is absent from ``factories`` (or was gated out by the
+        environment) is skipped.
     terminal_factories : tuple[SpecFactory, ...]
-        Node factories wired *after* every node from ``factories``.
+        Node factories wired *after* every node from ``factories`` and
+        ``derived_factories``.
     ligand_selection, protein_selection, binding_site_selection : str
         MDAnalysis selection strings shared by every factory.
     protein_rmsd_mask : str
@@ -342,10 +453,27 @@ class AnalysisSpec:
         Block-averaging configuration forwarded to every block-aware node.
     contacts_step, contacts_min_cores, contacts_parallel_strategy, contacts_min_occupancy
         ProLIF contact-analysis knobs.
+    contacts_barcode_top_n : int
+        How many contacts the barcode heatmap keeps, ranked by occupancy.
     torsion_bin_width_deg : float
         Dihedral histogram bin width used by the HTML report.
     logger : str or bool
         Logger selector forwarded to every node.
+    window_label : str, optional
+        Filename component identifying the ``(target, window)`` a factory is being
+        built for.  Set by :func:`~amberscope.injection.inject.inject_analysis`, not
+        by callers.
+
+    Notes
+    -----
+    **Two levels is the intended ceiling, not a step toward N.**  ``factories`` and
+    ``derived_factories`` cover "reads the trajectory" and "reads another node's
+    output", which is every analysis shape amberscope has.  A third level should not
+    be added as a third tuple: collapse to a single ``factories`` tuple whose entries
+    each carry an optional :func:`derives_from`, and have the injector build the nodes
+    in topological order of that marker.  That version is *less* code than this one --
+    the three ``*_factories_for`` splitters become one -- so the only reason not to
+    write it now is that nothing needs it.
 
     Examples
     --------
@@ -357,6 +485,7 @@ class AnalysisSpec:
     """
 
     factories: tuple[SpecFactory, ...] = field(default=())
+    derived_factories: tuple[SpecFactory, ...] = field(default=())
     terminal_factories: tuple[SpecFactory, ...] = field(default=())
 
     ligand_selection: str = "resname LIG"
@@ -374,9 +503,16 @@ class AnalysisSpec:
     contacts_min_cores: int = 4
     contacts_parallel_strategy: Literal["chunk", "queue"] = "queue"
     contacts_min_occupancy: float = 0.10
+    contacts_barcode_top_n: int = 20
 
     torsion_bin_width_deg: float = 20.0
     logger: Union[str, bool] = "file"
+
+    #: Set by `inject_analysis` per (target, window) via `dataclasses.replace`, never
+    #: by the caller. Factories that write one file per window read it so their outputs
+    #: do not collide: `flow.leaf` copies every input artifact into a single directory,
+    #: so two windows resolving to the same filename lose one of the two reports.
+    window_label: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not 0.0 < self.block_confidence_level < 1.0:
@@ -385,6 +521,22 @@ class AnalysisSpec:
             raise ValueError(f"contacts_step must be >= 1. Got: {self.contacts_step}")
         if not 0.0 <= self.contacts_min_occupancy <= 1.0:
             raise ValueError(f"contacts_min_occupancy must be within [0, 1]. Got: {self.contacts_min_occupancy}")
+        if self.contacts_barcode_top_n < 1:
+            raise ValueError(f"contacts_barcode_top_n must be >= 1. Got: {self.contacts_barcode_top_n}")
+        # A derived factory whose parent is missing would silently build nothing at
+        # injection time. Catching it here points at the spec that is actually wrong.
+        for factory in self.derived_factories:
+            parent = derived_parent(factory)
+            if parent is None:
+                raise ValueError(
+                    f"`derived_factories` entry {getattr(factory, '__name__', factory)!r} is not marked "
+                    "with `@derives_from(...)`; the injector would have no node to wire it after."
+                )
+            if parent not in self.factories:
+                raise ValueError(
+                    f"`derived_factories` entry {getattr(factory, '__name__', factory)!r} derives from "
+                    f"{getattr(parent, '__name__', parent)!r}, which is absent from `factories`."
+                )
 
     # ------------------------------------------------------------- composition
 
@@ -393,18 +545,30 @@ class AnalysisSpec:
         if not isinstance(other, AnalysisSpec):
             raise TypeError(f"Cannot combine AnalysisSpec with {type(other).__name__}.")
         merged_factories = self.factories + tuple(f for f in other.factories if f not in self.factories)
+        merged_derived = self.derived_factories + tuple(
+            f for f in other.derived_factories if f not in self.derived_factories
+        )
         merged_terminals = self.terminal_factories + tuple(
             f for f in other.terminal_factories if f not in self.terminal_factories
         )
-        return replace(self, factories=merged_factories, terminal_factories=merged_terminals)
+        return replace(
+            self,
+            factories=merged_factories,
+            derived_factories=merged_derived,
+            terminal_factories=merged_terminals,
+        )
 
     def __len__(self) -> int:
         """Number of nodes one chain of this spec creates."""
-        return len(self.factories) + len(self.terminal_factories)
+        return len(self.factories) + len(self.derived_factories) + len(self.terminal_factories)
 
     def bound_factories(self) -> tuple[BoundFactory, ...]:
         """Return ``factories`` as ``Callable[[str, TargetNode], BaseWorkNode]``."""
         return tuple(partial(factory, self) for factory in self.factories)
+
+    def bound_derived_factories(self) -> tuple[BoundFactory, ...]:
+        """Return ``derived_factories`` as ``Callable[[str, TargetNode], BaseWorkNode]``."""
+        return tuple(partial(factory, self) for factory in self.derived_factories)
 
     def bound_terminal_factories(self) -> tuple[BoundFactory, ...]:
         """Return ``terminal_factories`` as ``Callable[[str, TargetNode], BaseWorkNode]``."""
@@ -440,6 +604,36 @@ class AnalysisSpec:
         5
         """
         return _split_by_env(self.factories, env)
+
+    def derived_factories_for(
+        self, env: Optional[str]
+    ) -> tuple[tuple[SpecFactory, ...], tuple[tuple[SpecFactory, frozenset[str]], ...]]:
+        """Split :attr:`derived_factories` the way :meth:`factories_for` splits ``factories``.
+
+        Gating is by the derived factory's *own* :func:`requires` marker.  Giving
+        it the same capabilities as its parent -- as both contact factories do --
+        makes the two drop out of an incompatible environment together, so the
+        injector never has to skip a derived factory for a missing parent.
+
+        Parameters
+        ----------
+        env : str or None
+            Environment label, typically ``TargetNode.env``.
+
+        Returns
+        -------
+        tuple[tuple[SpecFactory, ...], tuple[tuple[SpecFactory, frozenset[str]], ...]]
+            ``(kept, skipped)``.
+
+        Examples
+        --------
+        >>> kept, skipped = AnalysisSpec.default().derived_factories_for("binder")
+        >>> len(kept), len(skipped)
+        (0, 2)
+        >>> len(AnalysisSpec.default().derived_factories_for("complex")[0])
+        2
+        """
+        return _split_by_env(self.derived_factories, env)
 
     def terminal_factories_for(
         self, env: Optional[str]
@@ -492,8 +686,21 @@ class AnalysisSpec:
 
     @classmethod
     def contacts(cls, **kwargs) -> "AnalysisSpec":
-        """ProLIF protein-ligand contacts (1 node). Requires the ``prolif`` extra."""
-        return cls(factories=(_contacts,), **kwargs)
+        """ProLIF protein-ligand contacts: 1 node plus 2 derived (3 total).
+
+        ``ContactFrequencySummary`` and ``ContactBarcodePlot`` read the contact
+        table rather than the trajectory, so they are wired as
+        :attr:`derived_factories` off ``ProteinLigandContacts``.  Without them
+        ``AnalysisHTMLReport`` renders its three contact cards as placeholders
+        and their CSV/PNG outputs never reach ``ScopeS3AnalysisBackup``.
+
+        Requires the ``prolif`` and ``matplotlib`` extras.
+        """
+        return cls(
+            factories=(_contacts,),
+            derived_factories=(_contact_frequency, _contact_barcode),
+            **kwargs,
+        )
 
     @classmethod
     def bridges(cls, **kwargs) -> "AnalysisSpec":
@@ -509,25 +716,38 @@ class AnalysisSpec:
     def report(cls, **kwargs) -> "AnalysisSpec":
         """Fan-in HTML report (1 terminal node). Requires the ``plotly`` extra.
 
-        ``AnalysisHTMLReport`` declares every analysis artifact as a *required*
-        input, so this preset is only usable combined with a spec that produces
-        all of them.  It is deliberately excluded from :meth:`default`.
+        ``AnalysisHTMLReport`` renders whatever arrives and degrades every card
+        it has no data for to a placeholder, so this preset composes with any
+        spec.  Combine it with a richer one for a fuller dashboard::
+
+            AnalysisSpec.default() | AnalysisSpec.report()
+
+        It stays out of :meth:`default` so the lean preset costs no extra
+        terminal node per ``(target, window)`` and does not make ``plotly`` a
+        hard requirement of the default path.
         """
         return cls(terminal_factories=(_report,), **kwargs)
 
     @classmethod
     def default(cls, **kwargs) -> "AnalysisSpec":
-        """The lean default: RMSD (3) + contacts (1) + hydrogen bonds (1).
+        """The lean default: RMSD (3) + contacts (1 + 2 derived) + hydrogen bonds (1).
 
         Kept small on purpose.  ``FlowABFEProduction`` with the shipped defaults
         has 4 complex + 2 binder production trials.  With
         ``states=("first", "last")`` and ``inject_analysis``'s default
-        ``enforce_env=True``, the complex leg keeps all 5 factories and the
-        ligand-only binder leg keeps only ``_ligand_rmsd``, so this is
-        ``4 x 2 x (1 slice + 5 analysis) + 2 x 2 x (1 slice + 1 analysis) = 56``
+        ``enforce_env=True``, the complex leg keeps all 5 factories *and* both
+        derived contact factories, while the ligand-only binder leg keeps only
+        ``_ligand_rmsd``, so this is
+        ``4 x 2 x (1 slice + 5 analysis + 2 derived) + 2 x 2 x (1 slice + 1 analysis) = 72``
         new nodes.
+
+        The two derived nodes are what give ``AnalysisSpec.report()`` real
+        contact-occupancy cards instead of placeholders, and what puts the
+        contact summary CSVs and the barcode PNG in front of
+        ``ScopeS3AnalysisBackup``.
         """
         return cls(
             factories=(_ligand_rmsd, _protein_rmsd, _binding_site_rmsd, _contacts, _hbonds),
+            derived_factories=(_contact_frequency, _contact_barcode),
             **kwargs,
         )
