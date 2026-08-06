@@ -71,6 +71,20 @@ master_doc = "index"
 language: str = "en"
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
+# Only the `python/` API reference actually imports amberscope -- every other dev
+# page is prose. amberstudio is published to a private GitLab registry rather than
+# PyPI, so the GitLab Pages job cannot install it; setting this env var drops the
+# API reference and lets that job publish the rest of the dev guide with nothing
+# but the Sphinx toolchain (see docs/requirements.txt).
+#
+# `toc.excluded` is suppressed because index.md's second toctree still names
+# python/index, which -W would otherwise treat as an error. The complete guide,
+# API reference included, is built by .github/workflows/docs-to-s3.yml.
+SKIP_API = bool(os.environ.get("AMBERSCOPE_DOCS_SKIP_API"))
+if SKIP_API:
+    exclude_patterns += ["python/**", "python"]
+    suppress_warnings.append("toc.excluded")
+
 pygments_style = "sphinx"
 todo_include_todos = False
 autosummary_generate = True

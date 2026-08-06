@@ -18,18 +18,54 @@ This structural rule is fundamental: an admin reading about how to install amber
 
 ## Build command and CI deployment
 
-The CI job in `.gitlab-ci.yml` (lines 57–85) builds and publishes all three guides to GitLab Pages. It loops over the three guides and builds each independently:
+The docs are published to two places, because they have different constraints.
+
+**DocHub** (`.github/workflows/docs-to-s3.yml`) is the canonical site: the shared
+`attmos-docs-private` S3 bucket behind CloudFront/Cognito, the same place amberstudio publishes to.
+It builds **all three guides in full, including the dev guide's `python/` API reference**. Pushes to
+`main` publish rolling docs at `amberscope/dev/<guide>/`; a version tag publishes to
+`amberscope/releases/amberscope-<version>/<guide>/` and registers the version with DocHub. Pull
+requests build only.
+
+That workflow checks out **ATTMOS/amberstudio** and installs it from source before installing
+amberscope. It has to: amberscope depends on amberstudio, and amberstudio is published only to a
+private GitLab package registry, not to PyPI, so `pip install amberscope` cannot resolve it on a
+clean runner. Checking out the sibling repository mirrors how the amberform worktrees already work
+locally and avoids putting registry credentials in a second CI system.
+
+**GitLab Pages** (`.gitlab-ci.yml`) is a second copy served from the RutgersLBSR mirror. It has no
+credentials for the private registry, so it installs only the Sphinx toolchain from
+`docs/requirements.txt` and sets `AMBERSCOPE_DOCS_SKIP_API=1`, which drops the `python/` API
+reference — the only part of any guide that imports amberscope:
 
 ```bash
+uv pip install -r docs/requirements.txt
+export AMBERSCOPE_DOCS_SKIP_API=1
 for guide in dev admin user; do
   sphinx-build -b html -W --keep-going "docs/$guide" "public/$guide"
 done
 cp docs/_landing/index.html public/index.html
 ```
 
-The order is `dev`, `admin`, `user` (heavy guide first, so errors surface fastest). This publishes the User Guide to `public/user/`, the Admin Guide to `public/admin/`, the Dev Guide to `public/dev/`, and a landing page at `public/index.html`.
+So the Pages site carries every prose page and the DocHub site additionally carries the generated
+API reference. The order is `dev`, `admin`, `user` — heavy guide first, so errors surface fastest.
+Both jobs remove `docs/dev/api` before building: `automodapi` regenerates those stubs on every run,
+and leftovers become orphaned pages that `-W` treats as errors.
 
-The job also cleans up regenerated autodoc stubs before each build (`rm -rf docs/dev/api`) to prevent orphaned pages, which would otherwise cause a build failure under `-W`.
+### Secrets and variables
+
+The DocHub workflow needs the same configuration as amberstudio's, plus one more:
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `AMBERSTUDIO_READ_TOKEN` | secret | Read access to `ATTMOS/amberstudio` for the source install. **amberscope-specific.** |
+| `AWS_DOCS_DEPLOY_ROLE` | secret | Role assumed via OIDC to write to the docs bucket |
+| `AWS_DOCS_PRIVATE_S3_BUCKET` | secret | Destination bucket |
+| `AWS_CLOUDFRONT_DOCS_DISTRIBUTION_ID` | secret | Distribution to invalidate after a sync |
+| `DOCHUB_DEPLOY_TOKEN` | secret | `x-api-key` for version registration |
+| `DOCHUB_BASE_URL` | variable | DocHub API base URL |
+
+Without `AMBERSTUDIO_READ_TOKEN` the checkout step fails and no guide is built.
 
 ## Building guides locally
 
@@ -68,24 +104,22 @@ Within a single guide, `{doc}` is fine and preferred. The rule is about crossing
 
 ## Documentation dependencies
 
-Docs dependencies come from the `docs` extra in `pyproject.toml` (line 49):
+There are deliberately **two** dependency sets, and they are not interchangeable.
 
-```python
-docs = [
-    "sphinx",
-    "sphinx_rtd_theme",
-    "readthedocs-sphinx-search",
-    "furo",
-    "myst_parser",
-    "sphinxcontrib-mermaid",
-    "sphinx-automodapi",
-    "sphinx-copybutton",
-    "sphinx-inline-tabs",
-]
-```
+`docs/requirements.txt` is the Sphinx toolchain alone — no amberscope, no amberstudio. This is what
+the GitLab Pages job installs, and it is why that job can run without private-registry credentials.
+It is not a duplicate of the `docs` extra; keep it that way.
 
-The old `docs/source/requirements.txt` was removed in the docs split as a duplicate. Install the docs extra to build any guide locally:
+The `docs` extra in `pyproject.toml` installs the same toolchain *and* amberscope itself, which is
+what the dev guide's API reference needs. Use it locally and in the DocHub workflow:
 
 ```bash
-pip install amberscope[docs]
+pip install -e ".[docs]"          # needs amberstudio importable
+```
+
+If amberstudio is not available in your environment, build with the API reference skipped instead:
+
+```bash
+pip install -r docs/requirements.txt
+AMBERSCOPE_DOCS_SKIP_API=1 make -C docs all
 ```
