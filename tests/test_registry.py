@@ -167,4 +167,9 @@ def test_amberscope_defines_the_expected_new_worknodes() -> None:
 
 def test_amberscope_defines_the_expected_new_artifacts() -> None:
     new_names = sorted(name for name in _amberscope_classes(ArtifactRegistry.name) if name.startswith("Scope"))
-    assert new_names == ["ScopeTrialReportHTML", "ScopeTrialStatsCSV", "ScopeTrialSummaryCSV"]
+    assert new_names == [
+        "ScopeAnalysisManifestJSON",
+        "ScopeTrialReportHTML",
+        "ScopeTrialStatsCSV",
+        "ScopeTrialSummaryCSV",
+    ]

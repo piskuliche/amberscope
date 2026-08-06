@@ -31,6 +31,7 @@ from amberstudio.artifacts.analysis import (
 
 from amberscope.artifacts.analysis import (
     ContactBarcodePlotPNG,
+    ContactFrequencyBlockSummaryCSVFile,
     ContactFrequencySummaryCSVFile,
     LigandRotatableBondDihedralDiagramsCSVFile,
     LigandRotatableBondDihedralsCSVFile,
@@ -49,7 +50,7 @@ from amberscope.worknodes.analysis import (
     ProteinLigandSaltBridgeAnalysis,
     ProteinLigandWaterBridgeAnalysis,
 )
-from amberscope.analysis import densify_counts
+from amberscope.analysis import densify_counts, manifest_name, read_manifest
 from amberscope.worknodes.analysis import bridges as bridges_analysis
 from amberscope.worknodes.analysis import prolifcontacts as prolif_contacts_analysis
 from amberscope.worknodes.analysis import dihedrals as dihedrals_analysis
@@ -1173,3 +1174,171 @@ def test_analysis_html_report_still_fails_when_nothing_usable_arrives(tmp_path: 
 
     with pytest.raises(ValueError, match="did not receive any supported analysis artifacts"):
         node._run(cwd=tmp_path, sysname="sys")
+
+
+# --------------------------------------------------------------- scope manifest
+
+
+def _manifest_entries(node, sysname: str) -> dict[str, dict]:
+    """Return ``{relative path: entry}`` from the manifest ``node`` just wrote."""
+    document = read_manifest(node.work_dir / manifest_name(sysname, node.id))
+    assert document["worknode"] == node.id
+    assert document["sysname"] == sysname
+    return {str(entry["path"]): entry for entry in document["files"]}
+
+
+def _touch(directory: Path, artifact_type, text: str = "x\n") -> Path:
+    """Create an empty-but-present output file named as ``artifact_type`` expects."""
+    path = directory / f"{artifact_type.prefix}{artifact_type.suffix}"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_protein_ligand_contacts_manifest_lists_every_file_it_wrote(tmp_path: Path) -> None:
+    """Every analysis node describes its own outputs, or the contract has a hole.
+
+    The manifest is what lets a consumer outside the running pipeline -- a
+    notebook, an S3 prefix, someone without amberscope installed -- know that
+    ``prolif-contacts.csv`` is a four-level wide matrix rather than guess it
+    from the suffix.
+    """
+    require_prolif()
+    node = _make_contacts_node(tmp_path)
+    out_csv = _touch(node.work_dir, ProLIFContactsCSVFile)
+    out_html = _touch(node.work_dir, ProLIFLigNetworkHTML, "<html></html>\n")
+
+    container = node.fill_output_artifacts("sys", out_csv=out_csv, out_html=out_html)
+
+    entries = _manifest_entries(node, "sys")
+    assert set(entries) == {out_csv.name, out_html.name}
+    # The dialect comes from SCHEMAS, which is the whole point: a reader never
+    # has to sniff the suffix.
+    assert entries[out_csv.name]["dialect"] == "prolif-wide"
+    assert entries[out_html.name]["content_type"] == "text/html"
+
+    # The manifest is written beside the outputs but is deliberately NOT an
+    # output artifact -- see ScopeS3AnalysisBackup._sibling_manifests.
+    assert "ScopeAnalysisManifestJSON" not in container.keys()
+    manifest_path = node.work_dir / manifest_name("sys", node.id)
+    assert manifest_path.is_file()
+    # The manifest never describes itself.
+    assert manifest_name("sys", node.id) not in entries
+
+
+def test_salt_bridge_manifest_lists_its_csv_with_declared_columns(tmp_path: Path) -> None:
+    node = _make_salt_bridge_node(tmp_path)
+    out_csv = _touch(node.work_dir, ProteinLigandSaltBridgeCSVFile)
+
+    node.fill_output_artifacts("sys", out_csv=out_csv)
+
+    entry = _manifest_entries(node, "sys")[out_csv.name]
+    assert entry["row_scope"] == "event"
+    assert {"frame", "time_ps"}.issubset({column["name"] for column in entry["columns"]})
+    # Counts are the only thing an event table contributes as a trial metric.
+    assert [metric["name"] for metric in entry["metrics"]] == [f"{ProteinLigandSaltBridgeCSVFile.prefix}:count"]
+
+
+def test_water_bridge_manifest_lists_its_csv(tmp_path: Path) -> None:
+    node = _make_water_bridge_node(tmp_path)
+    out_csv = _touch(node.work_dir, ProteinLigandWaterBridgeCSVFile)
+
+    node.fill_output_artifacts("sys", out_csv=out_csv)
+
+    assert set(_manifest_entries(node, "sys")) == {out_csv.name}
+
+
+def test_dihedrals_manifest_lists_both_csvs(tmp_path: Path) -> None:
+    node = _make_rotatable_bond_node(tmp_path)
+    out_csv = _touch(node.work_dir, LigandRotatableBondDihedralsCSVFile)
+    out_diagram_csv = _touch(node.work_dir, LigandRotatableBondDihedralDiagramsCSVFile)
+
+    node.fill_output_artifacts("sys", out_csv=out_csv, out_diagram_csv=out_diagram_csv)
+
+    entries = _manifest_entries(node, "sys")
+    assert set(entries) == {out_csv.name, out_diagram_csv.name}
+    # Torsions declare no trial metric on purpose; the manifest says so rather
+    # than leaving a consumer to infer it.
+    assert entries[out_csv.name]["metrics"] == []
+
+
+def test_contact_frequency_summary_manifest_covers_the_optional_block_csv(tmp_path: Path) -> None:
+    """The manifest describes what was *actually* emitted, not what could be.
+
+    ``ContactFrequencyBlockSummaryCSVFile`` only exists when
+    ``block_average=True``, so a manifest that listed it unconditionally would
+    promise a file that is not there.
+    """
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "blocked").mkdir()
+
+    plain = _make_contact_summary_node(tmp_path / "plain")
+    plain_csv = _touch(plain.work_dir, ContactFrequencySummaryCSVFile)
+    plain.fill_output_artifacts("sys", out_csv=plain_csv, out_block_csv=None)
+    assert set(_manifest_entries(plain, "sys")) == {plain_csv.name}
+
+    blocked = _make_contact_summary_node(tmp_path / "blocked", block_average=True, n_blocks=2)
+    blocked_csv = _touch(blocked.work_dir, ContactFrequencySummaryCSVFile)
+    block_csv = _touch(blocked.work_dir, ContactFrequencyBlockSummaryCSVFile)
+    blocked.fill_output_artifacts("sys", out_csv=blocked_csv, out_block_csv=block_csv)
+    assert set(_manifest_entries(blocked, "sys")) == {blocked_csv.name, block_csv.name}
+
+
+def test_contact_barcode_manifest_describes_the_png_as_opaque(tmp_path: Path) -> None:
+    """An opaque output is described, never converted."""
+    node = _make_contact_barcode_node(tmp_path)
+    out_png = _touch(node.work_dir, ContactBarcodePlotPNG)
+
+    node.fill_output_artifacts("sys", out_png=out_png)
+
+    entry = _manifest_entries(node, "sys")[out_png.name]
+    assert entry["row_scope"] == "opaque"
+    assert entry["content_type"] == "image/png"
+    assert entry["columns"] == [] and entry["metrics"] == []
+
+
+def test_a_skipped_node_still_ends_up_with_a_valid_manifest(tmp_path: Path) -> None:
+    """The manifest is derived, so requiring it would make a node unskippable.
+
+    ``_try_and_skip`` calls ``fill_output_artifacts`` and treats
+    ``FileNotFoundError``/``ValueError`` as "cannot skip". If the manifest were
+    treated as an input that has to pre-exist, every completed node would re-run
+    once, and a node whose real work is a multi-hour trajectory scan would do it
+    twice.
+    """
+    node = _make_salt_bridge_node(tmp_path)
+    node.skippable = True
+    out_csv = _touch(node.work_dir, ProteinLigandSaltBridgeCSVFile)
+    manifest_path = node.work_dir / manifest_name("sys", node.id)
+    assert not manifest_path.exists()
+
+    assert node._try_and_skip("sys", out_csv=out_csv) is True
+
+    assert manifest_path.exists()
+    assert set(_manifest_entries(node, "sys")) == {out_csv.name}
+    assert "ScopeAnalysisManifestJSON" not in node.output_artifacts.keys()
+
+
+def test_two_sibling_nodes_write_two_distinct_manifest_filenames(tmp_path: Path) -> None:
+    """``node_id`` in the filename is load-bearing, not decorative.
+
+    Every analysis node emits a manifest and they all flow to ``flow.leaf``,
+    where ``WorkNodeDummy`` copies each input artifact into one directory. A
+    bare ``scope-manifest_<sysname>.json`` would have the ~8 nodes of a system
+    silently overwriting one another.
+    """
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    out_csv = _touch(work_dir, ProteinLigandSaltBridgeCSVFile)
+
+    names = set()
+    for wnid in ("scope_salt_bridges_t1_first", "scope_salt_bridges_t1_last"):
+        node = ProteinLigandSaltBridgeAnalysis(wnid, logger=False)
+        node.work_dir = work_dir
+        node.fill_output_artifacts("sys", out_csv=out_csv)
+        names.add(manifest_name("sys", node.id))
+
+    assert names == {
+        "scope-manifest_sys_scope_salt_bridges_t1_first.json",
+        "scope-manifest_sys_scope_salt_bridges_t1_last.json",
+    }
+    assert all((work_dir / name).exists() for name in names)

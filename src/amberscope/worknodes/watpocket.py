@@ -31,6 +31,7 @@ from amberstudio.artifacts import (
 from amberstudio.primitives import dirpath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 
+from amberscope.analysis import write_manifest
 from amberscope.artifacts.analysis import WatpocketCSVFile, WatpocketDrawPDB
 
 __all__ = ("Watpocket", "WATPOCKET_CSV_HEADER")
@@ -347,12 +348,18 @@ class Watpocket(BaseSingleWorkNode):
         csv_out: Path,
         draw_out: Optional[Path] = None,
     ) -> ArtifactContainer:
+        """Resolve the watpocket outputs and describe them in a scope manifest.
+
+        The manifest is *derived* from the artifacts assembled here, so it is
+        regenerated on every call -- including the ``_try_and_skip`` call, which
+        keeps a completed node skippable.
+        """
         if not csv_out.exists():
             err_msg = f"Expected watpocket CSV output not found: {csv_out}"
             self.node_logger.error(err_msg)
             raise FileNotFoundError(err_msg)
 
-        artifacts = [WatpocketCSVFile(csv_out)]
+        artifacts: list[Any] = [WatpocketCSVFile(csv_out)]
         if draw_out is not None:
             if not draw_out.exists():
                 err_msg = f"Expected watpocket draw output not found: {draw_out}"
@@ -360,4 +367,6 @@ class Watpocket(BaseSingleWorkNode):
                 raise FileNotFoundError(err_msg)
             artifacts.append(ArtifactRegistry.create_instance_by_filename(draw_out))
 
-        return ArtifactContainer(sysname, artifacts)
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(Path(self.work_dir), container, sysname=sysname, node_id=self.id)
+        return container

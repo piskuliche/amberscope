@@ -17,8 +17,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from amberscope.analysis import schema_for
-from amberscope.artifacts.analysis import WatpocketCSVFile
+from amberscope.analysis import manifest_name, read_manifest, schema_for
+from amberscope.artifacts.analysis import WatpocketCSVFile, WatpocketDrawPDB
 from amberscope.worknodes.watpocket import WATPOCKET_CSV_HEADER, Watpocket
 
 pytestmark = pytest.mark.skipif(find_spec("watpocket") is None, reason="watpocket is not installed")
@@ -140,3 +140,59 @@ def test_trajectory_mode_normalization_tolerates_an_unmapped_frame(tmp_path: Pat
     _header, rows = _read(out_csv)
     assert rows[0]["time_ps"] == "0.0"
     assert rows[1]["time_ps"] == ""
+
+
+def test_watpocket_writes_a_manifest_listing_its_outputs(tmp_path: Path) -> None:
+    """Pocket hydration is described alongside every other analysis output.
+
+    ``WatpocketDrawPDB`` is deliberately not ``@fileartifact``-decorated, so it
+    is the artifact most likely to fall out of a description built by filename
+    resolution. The manifest is built from the emitted *container*, so it
+    catches it anyway.
+    """
+    node = _bare_node()
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    node.id = "scope_watpocket_t1_complex_abfe_last"
+
+    csv_out = node.work_dir / f"{WatpocketCSVFile.prefix}_sys{WatpocketCSVFile.suffix}"
+    Watpocket._write_structure_csv(csv_out, [10, 11])
+    draw_out = node.work_dir / f"{WatpocketDrawPDB.prefix}_sys{WatpocketDrawPDB.suffix}"
+    draw_out.write_text("END\n", encoding="utf-8")
+
+    container = node.fill_output_artifacts("sys", csv_out=csv_out, draw_out=draw_out)
+
+    # Written beside the outputs, never propagated as an artifact.
+    assert "ScopeAnalysisManifestJSON" not in container.keys()
+    manifest_path = Path(node.work_dir) / manifest_name("sys", node.id)
+    assert manifest_path.is_file()
+
+    document = read_manifest(manifest_path)
+    entries = {str(entry["path"]): entry for entry in document["files"]}
+    assert set(entries) == {csv_out.name, draw_out.name}
+    assert entries[csv_out.name]["row_scope"] == "frame"
+    assert [metric["name"] for metric in entries[csv_out.name]["metrics"]] == [f"{WatpocketCSVFile.prefix}:water_count"]
+    assert entries[draw_out.name]["content_type"] == "chemical/x-pdb"
+
+
+def test_watpocket_manifest_survives_a_skip(tmp_path: Path) -> None:
+    """A skipped node still ends up with a valid manifest.
+
+    The manifest is derived, never a required pre-existing input, so
+    ``_try_and_skip`` keeps working for a node whose real work is a full
+    trajectory scan.
+    """
+    node = _bare_node()
+    node.work_dir = tmp_path / "work"
+    node.work_dir.mkdir()
+    node.id = "scope_watpocket_t1_complex_abfe_last"
+    node.skippable = True
+
+    csv_out = node.work_dir / f"{WatpocketCSVFile.prefix}_sys{WatpocketCSVFile.suffix}"
+    Watpocket._write_structure_csv(csv_out, [10])
+
+    assert node._try_and_skip("sys", csv_out=csv_out, draw_out=None) is True
+
+    manifest_path = node.work_dir / manifest_name("sys", node.id)
+    assert manifest_path.exists()
+    assert {str(entry["path"]) for entry in read_manifest(manifest_path)["files"]} == {csv_out.name}

@@ -23,11 +23,13 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Optional
 
+import pandas as pd
+
 from amberstudio.artifacts import ArtifactContainer, BatchArtifacts
 from amberstudio.primitives import dirpath_t
 from amberstudio.worknodes import BaseBatchWorkNode, worknodehelper
 
-from amberscope.analysis import SCHEMAS, metric_name
+from amberscope.analysis import SCHEMAS, metric_name, plot
 from amberscope.artifacts.analysis import ScopeTrialReportHTML, ScopeTrialSummaryCSV
 
 __all__ = ("ScopeTrialReport",)
@@ -174,22 +176,29 @@ class ScopeTrialReport(BaseBatchWorkNode):
         *,
         include_plotlyjs: Any,
     ) -> str:
-        import plotly.graph_objects as go
+        """Render one metric's per-trial overlay through the public plot layer.
 
-        figure = go.Figure()
+        The figure is built by :func:`amberscope.analysis.plot.timeseries` and
+        serialized by :func:`amberscope.analysis.plot.figure_html`; this method
+        only decides *what* is plotted.
+
+        The tidy frame's ``metric`` column carries the **trial label**, not the
+        metric name: this figure is already one metric, so the series it
+        overlays are the trials, and ``timeseries`` draws one trace per distinct
+        ``metric`` value.  The y-axis is therefore titled explicitly from
+        ``SCHEMAS`` -- a trial label declares no unit.
+        """
+        title, axis_title = _METRIC_TITLES.get(metric, (metric, metric))
+        if not traces:
+            return plot.figure_html(plot.timeseries(None, title=title), include_plotlyjs=include_plotlyjs)
+
+        pieces = []
         for label in sorted(traces):
             xs, ys = self._downsample(*traces[label])
-            figure.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name=label))
-        title, axis_title = _METRIC_TITLES.get(metric, (metric, metric))
-        figure.update_layout(
-            title=title,
-            xaxis_title="Time (ps)",
-            yaxis_title=axis_title,
-            template="plotly_white",
-            height=380,
-            margin=dict(l=50, r=20, t=50, b=45),
-        )
-        return figure.to_html(full_html=False, include_plotlyjs=include_plotlyjs)
+            pieces.append(pd.DataFrame({"time_ps": xs, "value": ys, "metric": label}))
+        figure = plot.timeseries(pd.concat(pieces, ignore_index=True), title=title)
+        figure.update_yaxes(title_text=axis_title)
+        return plot.figure_html(figure, include_plotlyjs=include_plotlyjs)
 
     def render_html(self, out_html: Path, system_csvs: dict[str, Path]) -> None:
         """Write the combined report for every system to ``out_html``."""
@@ -224,7 +233,11 @@ class ScopeTrialReport(BaseBatchWorkNode):
                     self._metric_plot_html(
                         metric,
                         grouped[metric],
-                        include_plotlyjs="inline" if first_plot else False,
+                        # `inline`, not `cdn`: this is one document for a whole
+                        # run and is meant to be readable without a network.
+                        # `AnalysisHTMLReport` keeps `cdn` for the opposite
+                        # reason; the two are deliberately not unified.
+                        include_plotlyjs=plot.BUNDLE_INLINE if first_plot else False,
                     )
                 )
                 first_plot = False

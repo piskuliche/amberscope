@@ -18,6 +18,7 @@ from amberstudio.artifacts.analysis import (
 from amberstudio.artifacts.baseartifact import SystemArtifacts
 from amberstudio.primitives import WorkNodeRunningError
 
+from amberscope.analysis import manifest_name, read_manifest
 from amberscope.artifacts.analysis import (
     LigandRotatableBondDihedralsCSVFile,
     ScopeTrialStatsCSV,
@@ -531,3 +532,51 @@ def test_collector_takes_multiple_artifacts_and_nodes() -> None:
     node = ScopeTrialCollector(wnid="scope_trial_collect")
     assert node.takes_multiple_artifacts is True
     assert node.takes_multiple_nodes is True
+
+
+def test_collector_writes_a_manifest_describing_both_output_csvs(tmp_path: Path, two_trial_inputs) -> None:
+    """The collector's own outputs are described like any other analysis output.
+
+    ``ScopeTrialSummaryCSV`` and ``ScopeTrialStatsCSV`` are the two files a
+    downstream consumer is most likely to open without amberscope installed, so
+    they are exactly the ones that must not require reading Python source to
+    interpret.
+    """
+    system_artifacts, provenance = two_trial_inputs
+    node = ScopeTrialCollector(wnid="scope_trial_collect", provenance=provenance)
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    assert "ScopeAnalysisManifestJSON" not in result.keys()
+    manifest_path = Path(node.work_dir) / manifest_name("sys", node.id)
+    assert manifest_path.is_file()
+
+    document = read_manifest(manifest_path)
+    assert document["worknode"] == node.id
+    listed = {str(entry["path"]) for entry in document["files"]}
+    assert listed == {
+        Path(result[ScopeTrialSummaryCSV.__name__].filepath).name,
+        Path(result[ScopeTrialStatsCSV.__name__].filepath).name,
+    }
+    # A manifest never describes itself.
+    assert manifest_path.name not in listed
+
+
+def test_collector_manifest_survives_a_skip(tmp_path: Path, two_trial_inputs) -> None:
+    """A skipped collector still leaves a valid manifest behind.
+
+    The manifest is derived from the artifacts ``fill_output_artifacts``
+    assembles, never required as a pre-existing input -- otherwise the first
+    ``_try_and_skip`` after an upgrade would fail and re-run the whole funnel.
+    """
+    system_artifacts, provenance = two_trial_inputs
+    node = ScopeTrialCollector(wnid="scope_trial_collect", provenance=provenance)
+    node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    manifest_path = node.work_dir / manifest_name("sys", node.id)
+    manifest_path.unlink()
+    node.skippable = True
+
+    assert node._try_and_skip("sys", summary_path=node._summary_path("sys"), stats_path=node._stats_path("sys")) is True
+    assert manifest_path.exists()
+    assert read_manifest(manifest_path)["worknode"] == node.id

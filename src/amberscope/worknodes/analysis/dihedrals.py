@@ -18,6 +18,7 @@ from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 from amberstudio.worknodes.analysis.common import write_csv_rows
 
+from amberscope.analysis import write_manifest
 from amberscope.artifacts.analysis import (
     LigandRotatableBondDihedralDiagramsCSVFile,
     LigandRotatableBondDihedralsCSVFile,
@@ -136,7 +137,10 @@ def _build_rotatable_bond_diagram_rows(ligand_atoms, dihedral_specs: list[dict[s
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(BaseTopologyFile, BaseTrajectoryFile),
-    output_artifact_types=(LigandRotatableBondDihedralsCSVFile, LigandRotatableBondDihedralDiagramsCSVFile),
+    output_artifact_types=(
+        LigandRotatableBondDihedralsCSVFile,
+        LigandRotatableBondDihedralDiagramsCSVFile,
+    ),
 )
 class LigandRotatableBondDihedrals(BaseSingleWorkNode):
     """Measure ligand torsions for every detected rotatable bond.
@@ -238,7 +242,11 @@ class LigandRotatableBondDihedrals(BaseSingleWorkNode):
                 rows.append(
                     [
                         int(ts.frame),
-                        float(ts.time),
+                        # Contract rule 6: every float in an analysis output
+                        # serializes as `%.6f`. This column was the one producer
+                        # writing a bare `repr(float)`, so its `time_ps` text
+                        # did not match the identical axis in every sibling CSV.
+                        f"{float(ts.time):.6f}",
                         int(spec["bond_index"]),
                         spec["bond_label"],
                         spec["torsion_label"],
@@ -271,6 +279,12 @@ class LigandRotatableBondDihedrals(BaseSingleWorkNode):
         return False
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path, out_diagram_csv: Path) -> ArtifactContainer:
+        """Resolve both dihedral CSVs and describe them in a scope manifest.
+
+        The manifest is *derived* from the artifacts assembled here, so it is
+        regenerated on every call -- including the ``_try_and_skip`` call, which
+        keeps a completed node skippable.
+        """
         if not out_csv.exists():
             err_msg = f"Expected LigandRotatableBondDihedrals output not found: {out_csv}"
             self.node_logger.error(err_msg)
@@ -279,10 +293,10 @@ class LigandRotatableBondDihedrals(BaseSingleWorkNode):
             err_msg = f"Expected LigandRotatableBondDihedrals diagram output not found: {out_diagram_csv}"
             self.node_logger.error(err_msg)
             raise FileNotFoundError(err_msg)
-        return ArtifactContainer(
-            sysname,
-            [
-                LigandRotatableBondDihedralsCSVFile(out_csv),
-                LigandRotatableBondDihedralDiagramsCSVFile(out_diagram_csv),
-            ],
-        )
+        artifacts: list[Any] = [
+            LigandRotatableBondDihedralsCSVFile(out_csv),
+            LigandRotatableBondDihedralDiagramsCSVFile(out_diagram_csv),
+        ]
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
+        return container

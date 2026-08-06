@@ -10,13 +10,20 @@ import pandas as pd
 try:
     import prolif
 except ImportError:
-    prolif = None
+    # The sentinel is what `__init__` checks, so the module stays importable on a
+    # `--no-deps` install.  Annotated for mypy because the name is bound to a
+    # module in the happy path.
+    prolif = None  # type: ignore[assignment]
 
 from amberstudio.artifacts import ArtifactContainer, BaseTopologyFile, BaseTrajectoryFile
 from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 
-from amberscope.artifacts.analysis import ProLIFContactsCSVFile, ProLIFLigNetworkHTML
+from amberscope.analysis import read_table, write_manifest
+from amberscope.artifacts.analysis import (
+    ProLIFContactsCSVFile,
+    ProLIFLigNetworkHTML,
+)
 
 __all__ = (
     "ProteinLigandContacts",
@@ -25,15 +32,47 @@ __all__ = (
 )
 
 
-def _load_prolif_contacts_dataframe(filepath: Path):
-    """Read a ProLIF CSV using the four-level column structure it is written with."""
-    dataframe = pd.read_csv(filepath, header=[0, 1, 2, 3], index_col=0)
+def _load_prolif_contacts_dataframe(filepath: Path) -> pd.DataFrame:
+    """Read a ProLIF contact matrix through the package's canonical reader.
+
+    The four-level ``header=[0, 1, 2, 3], index_col=0`` parse is *declared* on
+    :class:`~amberscope.artifacts.analysis.ProLIFContactsCSVFile` as the
+    ``prolif-wide`` dialect, so :func:`amberscope.analysis.load.read_table` is
+    the only place that knows it.  Restating the parse here is what let this
+    module and the report drift apart in the first place.
+
+    Parameters
+    ----------
+    filepath : Path
+        The ProLIF contacts CSV.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The wide boolean matrix, its index named ``"frame"``.
+
+    Raises
+    ------
+    ValueError
+        If the file is missing, empty or unparseable.  ``read_table`` returns
+        ``None`` rather than raising, but every caller here needs the table, so
+        the ``None`` is turned into the error the callers already expect --
+        ``_try_and_skip`` catches ``ValueError``.
+    """
+    dataframe = read_table(filepath, ProLIFContactsCSVFile)
+    if dataframe is None:
+        err_msg = f"Could not read '{filepath}' as a ProLIF contact matrix: missing, empty or unparseable."
+        raise ValueError(err_msg)
     dataframe.index.name = "frame"
     return dataframe
 
 
-def _prolif_contacts_to_long_dataframe(filepath: Path):
-    """Expand a wide ProLIF table into one boolean contact row per frame."""
+def _prolif_contacts_to_long_dataframe(filepath: Path) -> pd.DataFrame:
+    """Expand a wide ProLIF table into one boolean contact row per frame.
+
+    Consumes :func:`_load_prolif_contacts_dataframe`'s output, so the file is
+    read exactly once and only by ``read_table``.
+    """
     dataframe = _load_prolif_contacts_dataframe(filepath).fillna(0)
     present = dataframe.astype(bool)
     long_df = present.stack(list(range(present.columns.nlevels))).reset_index()
@@ -215,6 +254,13 @@ class ProteinLigandContacts(BaseSingleWorkNode):
         return False
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path, out_html: Path) -> ArtifactContainer:
+        """Resolve this node's outputs and describe them in a scope manifest.
+
+        The manifest is *derived* from the artifacts assembled here, so it is
+        regenerated on every call -- including the ``_try_and_skip`` call, which
+        would otherwise become unskippable the moment a manifest were required
+        to pre-exist.
+        """
         if not out_csv.exists():
             err_msg = f"Expected ProteinLigandContacts output not found: {out_csv}"
             self.node_logger.error(err_msg)
@@ -226,4 +272,6 @@ class ProteinLigandContacts(BaseSingleWorkNode):
                 self.node_logger.error(err_msg)
                 raise FileNotFoundError(err_msg)
             artifacts.append(ProLIFLigNetworkHTML(out_html))
-        return ArtifactContainer(sysname, artifacts)
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
+        return container

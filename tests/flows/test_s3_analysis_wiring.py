@@ -16,7 +16,12 @@ from amberstudio.flows import FlowABFEProduction
 
 from amberscope.flows import ScopeMDAnalysisFlow, TrajectoryAnalysisFlow
 from amberscope.injection import AnalysisSpec, inject_analysis
-from amberscope.worknodes.s3analysis import HAS_S3_SUPPORT, ScopeS3AnalysisBackup, build_s3_analysis_node
+from amberscope.worknodes.s3analysis import (
+    DEFAULT_ANALYSIS_ARTIFACT_TYPES,
+    HAS_S3_SUPPORT,
+    ScopeS3AnalysisBackup,
+    build_s3_analysis_node,
+)
 
 pytestmark = pytest.mark.skipif(
     not HAS_S3_SUPPORT,
@@ -212,4 +217,6 @@ def test_builder_uses_the_default_allow_list_and_exclude_suffixes() -> None:
     node = build_s3_analysis_node(_S3_URL, wnid="builder_defaults", flow_name="flow", logger=False)
 
     assert node.exclude_suffixes == (".nc", ".dcd", ".rst7", ".parm7")
-    assert len(node.artifact_types) == 25
+    # Derived, not a magic number: adding an analysis artifact widens the
+    # allow-list, and this assertion is about the builder passing it through.
+    assert tuple(node.artifact_types) == DEFAULT_ANALYSIS_ARTIFACT_TYPES

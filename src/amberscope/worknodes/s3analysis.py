@@ -66,6 +66,7 @@ from amberscope.artifacts.analysis import (
     ProLIFLigNetworkHTML,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
+    ScopeAnalysisManifestJSON,
     ScopeTrialReportHTML,
     ScopeTrialStatsCSV,
     ScopeTrialSummaryCSV,
@@ -102,6 +103,7 @@ _MISSING_S3_MSG = (
 #: amberscope's own analysis artifacts, sourced from
 #: ``amberscope/artifacts/analysis/__init__.py``'s ``__all__``.
 SCOPE_ANALYSIS_ARTIFACT_TYPES: tuple[Type[BaseArtifact], ...] = (
+    ScopeAnalysisManifestJSON,
     ScopeTrialSummaryCSV,
     ScopeTrialStatsCSV,
     ScopeTrialReportHTML,
@@ -234,7 +236,42 @@ class ScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
                 )
                 continue
             kept.append((node_id, filepath))
-        return kept
+        return kept + self._sibling_manifests(kept)
+
+    def _sibling_manifests(self, collected: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
+        """Return the ``scope-manifest_*.json`` files beside the collected paths.
+
+        Manifests are deliberately **not** output artifacts, so they never reach
+        this node through ``input_artifacts`` and have to be picked up from disk.
+
+        The reason they are not artifacts is worth stating, because making them
+        artifacts is the obvious design and it is wrong: every analysis node
+        emits one, and ``AnalysisHTMLReport`` is a fan-in over all of them, so
+        ``BaseScheduler.get_output_from_ancestors`` fires its "ancestors which
+        output the same artifacts" guard and the run dies before the report
+        starts.  That guard already exempts ``RunConfigFile`` for exactly this
+        reason -- a per-node sidecar every node emits is not a conflict -- but
+        the exemption is a hardcoded amberstudio name, and teaching the platform
+        about an amberscope class to work around it would be the wrong direction
+        for a downstream package.  Keeping the manifest off the graph entirely
+        costs nothing: nothing downstream consumes it in Python, and
+        ``amberscope.analysis.load.discover`` reads it from the filesystem.
+        """
+        seen: set[Path] = set()
+        found: list[tuple[str, Path]] = []
+        for node_id, filepath in collected:
+            directory = filepath.parent
+            if directory in seen:
+                continue
+            seen.add(directory)
+            for manifest in sorted(
+                directory.glob(f"{ScopeAnalysisManifestJSON.prefix}_*{ScopeAnalysisManifestJSON.suffix}")
+            ):
+                if manifest.is_file():
+                    found.append((node_id, manifest))
+        if found:
+            self.node_logger.info(f"Including {len(found)} analysis manifest(s) in the backup.")
+        return found
 
 
 def build_s3_analysis_node(

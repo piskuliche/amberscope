@@ -13,6 +13,7 @@ from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 from amberstudio.worknodes.analysis.common import build_block_slices, validate_block_config
 
+from amberscope.analysis import write_manifest
 from amberscope.artifacts.analysis import (
     ContactBarcodePlotPNG,
     ContactFrequencyBlockSummaryCSVFile,
@@ -31,7 +32,10 @@ __all__ = (
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(ProLIFContactsCSVFile,),
-    output_artifact_types=(ContactFrequencySummaryCSVFile, ContactFrequencyBlockSummaryCSVFile),
+    output_artifact_types=(
+        ContactFrequencySummaryCSVFile,
+        ContactFrequencyBlockSummaryCSVFile,
+    ),
 )
 class ContactFrequencySummary(BaseSingleWorkNode):
     """Reduce a ProLIF contact table to occupancy-based summaries."""
@@ -172,24 +176,32 @@ class ContactFrequencySummary(BaseSingleWorkNode):
         return False
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path, out_block_csv: Optional[Path]) -> ArtifactContainer:
+        """Resolve this node's outputs and describe them in a scope manifest.
+
+        The manifest is *derived* from the artifacts assembled here, so it is
+        regenerated on every call -- including the ``_try_and_skip`` call, which
+        keeps a completed node skippable.
+        """
         if not out_csv.exists():
             err_msg = f"Expected ContactFrequencySummary output not found: {out_csv}"
             self.node_logger.error(err_msg)
             raise FileNotFoundError(err_msg)
-        artifacts = [ContactFrequencySummaryCSVFile(out_csv)]
+        artifacts: list[Any] = [ContactFrequencySummaryCSVFile(out_csv)]
         if self.block_average:
             if out_block_csv is None or not out_block_csv.exists():
                 err_msg = f"Expected ContactFrequencySummary block-summary output not found: {out_block_csv}"
                 self.node_logger.error(err_msg)
                 raise FileNotFoundError(err_msg)
             artifacts.append(ContactFrequencyBlockSummaryCSVFile(out_block_csv))
-        return ArtifactContainer(sysname, artifacts)
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
+        return container
 
 
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(ProLIFContactsCSVFile,),
-    output_artifact_types=(ContactBarcodePlotPNG,),
+    output_artifact_types=(ContactBarcodePlotPNG),
 )
 class ContactBarcodePlot(BaseSingleWorkNode):
     """Render a barcode heatmap for the most persistent ProLIF contacts."""
@@ -284,8 +296,16 @@ class ContactBarcodePlot(BaseSingleWorkNode):
         return False
 
     def fill_output_artifacts(self, sysname: str, *, out_png: Path) -> ArtifactContainer:
+        """Resolve the barcode PNG and describe it in a scope manifest.
+
+        A PNG is ``ROW_SCOPE_OPAQUE``: the manifest records its ``content_type``
+        and nothing else.  Opaque outputs are *described*, never converted.
+        """
         if not out_png.exists():
             err_msg = f"Expected ContactBarcodePlot output not found: {out_png}"
             self.node_logger.error(err_msg)
             raise FileNotFoundError(err_msg)
-        return ArtifactContainer(sysname, [ContactBarcodePlotPNG(out_png)])
+        artifacts: list[Any] = [ContactBarcodePlotPNG(out_png)]
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
+        return container
