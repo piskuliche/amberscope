@@ -27,6 +27,13 @@ It builds **all three guides in full, including the dev guide's `python/` API re
 `amberscope/releases/amberscope-<version>/<guide>/` and registers the version with DocHub. Pull
 requests build only.
 
+The tag-registration payload is emitted immediately after the S3 sync step, before the CloudFront
+invalidation. The workflow now follows the shared DocHub example more closely: it computes
+`VERSION="${{ github.ref_name }}"`, derives `VERSION_ID="${VERSION#*-}"`, and posts guides in the
+order `user`, `dev`, `admin`. amberscope tags are bare versions like `0.2.0`, so the `${VERSION#*-}`
+expansion is currently a no-op here but keeps the payload template aligned with repositories whose
+tags include a project prefix.
+
 That workflow checks out **ATTMOS/amberstudio** and installs it from source before installing
 amberscope. It has to: amberscope depends on amberstudio, and amberstudio is published only to a
 private GitLab package registry, not to PyPI, so `pip install amberscope` cannot resolve it on a

@@ -5,7 +5,7 @@ name: Documentation
 #
 #   push to main / workflow_dispatch -> rolling docs at  amberscope/dev/<guide>/
 #   tag <version>                    -> release docs at  amberscope/releases/amberscope-<ver>/<guide>/
-#                                       + register the version with DocHub
+#                                       + register the docs version with DocHub
 #   pull_request                     -> build only (no deploy)
 #
 # Guides: `dev` is the real documentation (docs/dev/, and the only guide that
@@ -128,7 +128,6 @@ jobs:
               exit 1
             fi
             echo "prefix=amberscope/releases/amberscope-${VERSION_ID}" >> "$GITHUB_OUTPUT"
-            echo "version_id=${VERSION_ID}" >> "$GITHUB_OUTPUT"
           else
             echo "prefix=amberscope/dev" >> "$GITHUB_OUTPUT"
           fi
@@ -145,23 +144,17 @@ jobs:
               --delete --cache-control "max-age=300"
           done
 
-      - name: Invalidate CloudFront
-        if: github.event_name != 'pull_request' && github.repository == 'ATTMOS/amberscope' && steps.s3-deploy.outcome == 'success'
-        run: |
-          aws cloudfront create-invalidation \
-            --distribution-id "${{ secrets.AWS_CLOUDFRONT_DOCS_DISTRIBUTION_ID }}" \
-            --paths "/${{ steps.paths.outputs.prefix }}/*"
-
       # Register the release with DocHub (tags only). Rolling dev docs are picked up
       # by DocHub's rolling-version config and don't need registration.
-      - name: Register version with DocHub
+      - name: Register docs version with DocHub
         if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ATTMOS/amberscope' && steps.s3-deploy.outcome == 'success'
         env:
           DOCHUB_BASE_URL: ${{ vars.DOCHUB_BASE_URL }}
           DOCHUB_DEPLOY_TOKEN: ${{ secrets.DOCHUB_DEPLOY_TOKEN }}
-          VERSION_ID: ${{ steps.paths.outputs.version_id }}
         run: |
           set -euo pipefail
+          VERSION="${{ github.ref_name }}"
+          VERSION_ID="${VERSION#*-}"
           if [[ -z "${DOCHUB_BASE_URL:-}" || -z "${DOCHUB_DEPLOY_TOKEN:-}" ]]; then
             echo "::error::DOCHUB_BASE_URL variable and DOCHUB_DEPLOY_TOKEN secret must be set"
             exit 1
@@ -176,12 +169,19 @@ jobs:
               "label": "'"${VERSION_ID}"'",
               "basePath": "/amberscope/releases/amberscope-'"${VERSION_ID}"'/",
               "guides": [
+                { "guideId": "user",  "label": "User Guide",  "pathSuffix": "user/" },
                 { "guideId": "dev",   "label": "Dev Guide",   "pathSuffix": "dev/" },
-                { "guideId": "admin", "label": "Admin Guide", "pathSuffix": "admin/" },
-                { "guideId": "user",  "label": "User Guide",  "pathSuffix": "user/" }
+                { "guideId": "admin", "label": "Admin Guide", "pathSuffix": "admin/" }
               ],
               "markStable": false
             }'
+
+      - name: Invalidate CloudFront
+        if: github.event_name != 'pull_request' && github.repository == 'ATTMOS/amberscope' && steps.s3-deploy.outcome == 'success'
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ secrets.AWS_CLOUDFRONT_DOCS_DISTRIBUTION_ID }}" \
+            --paths "/${{ steps.paths.outputs.prefix }}/*"
 
       - name: Summary
         if: always()
