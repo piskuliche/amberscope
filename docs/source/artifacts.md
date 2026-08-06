@@ -33,6 +33,13 @@ These are *new* amberscope classes, so they follow the `Scope*` naming rule and 
 - **Produced by:** `ScopeTrialReport`
 - **Description:** Self-contained interactive plotly HTML dashboard. Renders metric traces per trial with downsampling for performance.
 
+### ScopeAnalysisManifestJSON
+
+- **Class:** `amberscope.artifacts.analysis.manifest.ScopeAnalysisManifestJSON`
+- **Prefix/suffix/tags:** `scope-manifest` / `.json` / `("scope", "manifest")`
+- **Produced by:** All analysis worknodes
+- **Description:** Machine-readable description of one analysis work node's outputs. Embeds the output filenames, artifact classes, encoding, column descriptions, and trial-metric flags.
+
 ## Trajectory analysis artifacts (migrated from amberstudio)
 
 These classes were moved from amberstudio. They keep their original names, prefixes, suffixes, and tags to maintain compatibility with `ArtifactRegistry.create_instance_by_filename` and existing `artifactmap.yaml` files. Renaming would break filename-driven resolution.
@@ -40,60 +47,60 @@ These classes were moved from amberstudio. They keep their original names, prefi
 ### Contact analysis
 
 **ProLIFContactsCSVFile**
-- **Prefix/suffix/tags:** `profilcontacts` / `.csv` / `()`
+- **Prefix/suffix/tags:** `prolif-contacts` / `.csv` / `("contacts", "prolif")`
 - **Produced by:** `ProteinLigandContacts`
 - **Used by:** `ContactFrequencySummary`, `ContactBarcodePlot`, `AnalysisHTMLReport`
 - **Description:** ProLIF fingerprints; one row per frame, one column per contact type.
 
 **ContactFrequencySummaryCSVFile**
-- **Prefix/suffix/tags:** `contactfrequency` / `.csv` / `()`
+- **Prefix/suffix/tags:** `contact-frequency-summary` / `.csv` / `("contacts", "summary")`
 - **Produced by:** `ContactFrequencySummary`
 - **Used by:** `AnalysisHTMLReport`
 
 **ContactFrequencyBlockSummaryCSVFile**
-- **Prefix/suffix/tags:** `contactfrequencyblock` / `.csv` / `()`
+- **Prefix/suffix/tags:** `contact-frequency-block-summary` / `.csv` / `("contacts", "summary", "block")`
 - **Produced by:** `ContactFrequencySummary`
 - **Used by:** `AnalysisHTMLReport`
 
 **ContactBarcodePlotPNG**
-- **Prefix/suffix/tags:** `contactbarcode` / `.png` / `()`
+- **Prefix/suffix/tags:** `contact-barcode` / `.png` / `("contacts", "plot")`
 - **Produced by:** `ContactBarcodePlot`
 - **Description:** Matplotlib heatmap of contact frequencies over time.
 
 ### Bridge analysis
 
 **ProteinLigandSaltBridgeCSVFile**
-- **Prefix/suffix/tags:** `proligbridge` / `.csv` / `()`
+- **Prefix/suffix/tags:** `protein-ligand-salt-bridges` / `.csv` / `("saltbridge", "protein", "ligand")`
 - **Produced by:** `ProteinLigandSaltBridgeAnalysis`
 - **Used by:** `AnalysisHTMLReport`
 
 **ProteinLigandWaterBridgeCSVFile**
-- **Prefix/suffix/tags:** `proligbridge` / `.csv` / `()`
+- **Prefix/suffix/tags:** `protein-ligand-water-bridges` / `.csv` / `("water", "bridge", "protein", "ligand")`
 - **Produced by:** `ProteinLigandWaterBridgeAnalysis`
 - **Used by:** `AnalysisHTMLReport`
 
 ### Dihedral analysis
 
 **LigandRotatableBondDihedralsCSVFile**
-- **Prefix/suffix/tags:** `liganddihedral` / `.csv` / `()`
+- **Prefix/suffix/tags:** `ligand-rotatable-bond-dihedrals` / `.csv` / `("ligand", "dihedral", "torsion")`
 - **Produced by:** `LigandRotatableBondDihedrals`
 - **Used by:** `AnalysisHTMLReport`
 
 **LigandRotatableBondDihedralDiagramsCSVFile**
-- **Prefix/suffix/tags:** `liganddihedraldiagrams` / `.csv` / `()`
+- **Prefix/suffix/tags:** `ligand-rotatable-bond-dihedral-diagrams` / `.csv` / `("ligand", "dihedral", "diagram")`
 - **Produced by:** `LigandRotatableBondDihedrals`
 - **Used by:** `AnalysisHTMLReport`
 
 ### Report
 
 **AnalysisReportHTML**
-- **Prefix/suffix/tags:** `analysisreport` / `.html` / `()`
+- **Prefix/suffix/tags:** `analysis-report` / `.html` / `("analysis", "html", "report")`
 - **Produced by:** `AnalysisHTMLReport`
 - **Description:** Interactive plotly HTML combining all analysis outputs.
 
 **ProLIFLigNetworkHTML**
-- **Prefix/suffix/tags:** `prolifnetwork` / `.html` / `()`
-- **Produced by:** (no worknodes produce this; legacy artifact)
+- **Prefix/suffix/tags:** `prolif-lignetwork` / `.html` / `("contacts", "prolif", "html")`
+- **Produced by:** `ProteinLigandContacts`
 
 ## Pocket hydration artifacts (migrated from amberstudio)
 

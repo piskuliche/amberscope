@@ -48,11 +48,10 @@ Consequences of that fix, stated plainly because they change published numbers:
 
 from __future__ import annotations
 
-import csv
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import pandas as pd
 
@@ -66,20 +65,24 @@ from amberstudio.artifacts.analysis import (
 from amberstudio.artifacts.baseartifact import BaseArtifact
 from amberstudio.primitives import WorkNodeRunningError, dirpath_t
 from amberstudio.worknodes import BaseFunnelWorkNode, worknodehelper
+from amberstudio.worknodes.analysis.common import write_csv_rows
 
 from amberscope.analysis import (
+    DAT_VALUE_COLUMN,
     FRAME_COLUMNS,
-    PER_FRAME_MEAN,
     ROW_SCOPE_FRAME,
+    ROW_SCOPE_OPAQUE,
     ROW_SCOPE_REDUCTION,
-    Metric,
-    densify_counts,
-    densify_values,
+    AnalysisSchema,
+    OutputRef,
     frame_index,
     metric_name,
     read_frame_source,
+    read_series,
+    read_table,
     schema_for,
     union_frame_index,
+    write_manifest,
 )
 from amberscope.artifacts.analysis import (
     LigandRotatableBondDihedralsCSVFile,
@@ -330,23 +333,6 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
 
     # ---------------------------------------------------------------- parsing
 
-    @staticmethod
-    def _read_dat_series(path: Path) -> list[tuple[str, str, float]]:
-        """Parse a ``frame time_ps value`` whitespace series, ignoring ``#`` lines."""
-        rows: list[tuple[str, str, float]] = []
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            parts = stripped.split()
-            if len(parts) < 3:
-                continue
-            value = _as_float(parts[2])
-            if value is None:
-                continue
-            rows.append((parts[0], parts[1], value))
-        return rows
-
     def _rows_from_series(
         self,
         series: pd.DataFrame,
@@ -380,10 +366,19 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
         prefix: str,
         key: Mapping[str, str],
         *,
-        metrics: Optional[Sequence[Metric]],
+        artifact_type: type,
+        schema: Optional[AnalysisSchema],
         index: Optional[pd.DataFrame],
     ) -> list[_Observation]:
         """Extract the declared metrics from one analysis CSV.
+
+        Every metric is read through
+        :func:`amberscope.analysis.load.read_series`, which is the package's
+        single definition of "this output as a timeseries": it dispatches on the
+        declared dialect, densifies counts against ``index`` and leaves
+        magnitudes alone.  The collector used to re-implement that dispatch, and
+        that duplication is how it and ``AnalysisHTMLReport`` came to disagree
+        about whether a frame with no event contributes ``0``.
 
         Parameters
         ----------
@@ -393,45 +388,32 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
             The artifact's filename prefix, used to build metric names.
         key : Mapping[str, str]
             The trial's ``env``/``trial``/``stage``/``lambda`` labels.
-        metrics : Sequence[Metric], optional
-            The artifact's declared metrics.  ``None`` means the artifact has no
-            schema at all and the legacy auto-discovery is used instead.
+        artifact_type : type
+            The emitting artifact class.  Passed explicitly so the loader never
+            has to re-resolve it from the filename.
+        schema : AnalysisSchema, optional
+            Its declared schema.  ``None`` means the artifact has no schema at
+            all and the legacy auto-discovery is used instead.
         index : pandas.DataFrame, optional
             The trial's frame axis.  ``count`` metrics are densified against it
             so zero-event frames contribute ``0``.
         """
-        table = read_frame_source(path)
-        if table is None or table.empty or not all(column in table.columns for column in FRAME_COLUMNS):
-            self.node_logger.info(
-                f"{self.id} skipping '{path.name}': no per-frame ('frame', 'time_ps') columns to aggregate."
-            )
-            return []
-
-        if metrics is None:
+        if schema is None:
+            table = read_frame_source(path)
+            if table is None or table.empty or not all(column in table.columns for column in FRAME_COLUMNS):
+                self.node_logger.info(
+                    f"{self.id} skipping '{path.name}': no per-frame ('frame', 'time_ps') columns to aggregate."
+                )
+                return []
             return self._observations_by_auto_discovery(table, path, prefix, key)
 
+        ref = OutputRef(path=path, artifact_type=artifact_type, schema=schema)
         observations: list[_Observation] = []
-        for metric in metrics:
-            name = metric_name(prefix, metric)
-            if metric.per_frame == "count":
-                dense = densify_counts(table, name="_count", index=index)
-                if dense is None:
-                    continue
-                observations.extend(self._rows_from_series(dense, "_count", name, key))
+        for metric in schema.metrics:
+            series = read_series(ref, metric=metric.name, index=index)
+            if series is None:
                 continue
-            if metric.column is None or metric.column not in table.columns:
-                self.node_logger.info(
-                    f"{self.id} '{path.name}' declares metric '{name}' on column "
-                    f"'{metric.column}', which the file does not carry. Skipping it."
-                )
-                continue
-            if metric.per_frame == PER_FRAME_MEAN:
-                dense = densify_values(table, column=metric.column, index=index, how="mean")
-                if dense is None:
-                    continue
-                observations.extend(self._rows_from_series(dense, metric.column, name, key))
-            else:
-                observations.extend(self._rows_from_series(table, metric.column, name, key))
+            observations.extend(self._rows_from_series(series, "value", metric_name(prefix, metric), key))
         return observations
 
     def _observations_by_auto_discovery(
@@ -473,27 +455,35 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
         prefix = getattr(artifact, "prefix", type(artifact).__name__)
         schema = schema_for(artifact)
 
+        # Declared-but-deliberately-empty scopes, handled before the suffix
+        # dispatch so an opaque artifact (PNG / HTML / PDB) is reported as
+        # "known, contributes nothing" rather than as an unsupported input --
+        # and, crucially, can never reach the every-numeric-column fallback,
+        # which exists only for artifacts with *no* schema at all.
+        if schema is not None and schema.row_scope == ROW_SCOPE_OPAQUE:
+            self.node_logger.info(
+                f"{self.id} '{path.name}' is declared opaque "
+                f"(content type '{schema.content_type or 'unknown'}'); it is not tabular "
+                "and contributes no trial metric by design."
+            )
+            return []
+        if schema is not None and schema.row_scope == ROW_SCOPE_REDUCTION:
+            self.node_logger.info(
+                f"{self.id} '{path.name}' is declared as already reduced over frames; "
+                "it carries no time axis and contributes no trial metric by design."
+            )
+            return []
+
         if path.suffix == ".dat":
-            return [
-                _Observation(
-                    env=key["env"],
-                    trial=key["trial"],
-                    stage=key["stage"],
-                    lambda_value=key["lambda"],
-                    metric=prefix,
-                    frame=frame,
-                    time_ps=time_ps,
-                    value=value,
-                )
-                for frame, time_ps, value in self._read_dat_series(path)
-            ]
-        if path.suffix == ".csv":
-            if schema is not None and schema.row_scope == ROW_SCOPE_REDUCTION:
-                self.node_logger.info(
-                    f"{self.id} '{path.name}' is declared as already reduced over frames; "
-                    "it carries no time axis and contributes no trial metric by design."
-                )
+            # `read_table` owns the whitespace-`.dat` dialect (`#` comments,
+            # `sep=r"\s+"`, the declared column names). Parsing it by hand here
+            # was a second definition of the same file format.
+            table = read_table(path, type(artifact))
+            if table is None:
+                self.node_logger.info(f"{self.id} skipping '{path.name}': not readable as a per-frame series.")
                 return []
+            return self._rows_from_series(table, DAT_VALUE_COLUMN, prefix, key)
+        if path.suffix == ".csv":
             if schema is not None and not schema.metrics:
                 self.node_logger.info(
                     f"{self.id} '{path.name}' is declared with no trial metric by design "
@@ -505,7 +495,8 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
                 path,
                 prefix,
                 key,
-                metrics=None if schema is None else schema.metrics,
+                artifact_type=type(artifact),
+                schema=schema,
                 index=index,
             )
         self.node_logger.info(f"{self.id} ignoring unsupported input '{path.name}'.")
@@ -672,14 +663,6 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
 
     # -------------------------------------------------------------------- run
 
-    @staticmethod
-    def _write_csv(path: Path, header: Iterable[str], rows: Iterable[Sequence[str]]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(list(header))
-            writer.writerows([list(row) for row in rows])
-
     def _run(
         self,
         *args,
@@ -719,8 +702,8 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
             self.node_logger.error(err_msg)
             raise WorkNodeRunningError(err_msg)
 
-        self._write_csv(summary_path, SUMMARY_HEADER, [obs.as_row() for obs in observations])
-        self._write_csv(stats_path, STATS_HEADER, self.build_stats_rows(observations))
+        write_csv_rows(summary_path, list(SUMMARY_HEADER), [obs.as_row() for obs in observations])
+        write_csv_rows(stats_path, list(STATS_HEADER), self.build_stats_rows(observations))
         self.node_logger.info(
             f"{self.id} wrote {len(observations)} observations for '{sysname}' to {summary_path.name}."
         )
@@ -748,9 +731,18 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
         summary_path: Path,
         stats_path: Path,
     ) -> ArtifactContainer:
+        """Resolve both collected CSVs and describe them in a scope manifest.
+
+        The manifest is *derived* from the artifacts assembled here, so it is
+        regenerated on every call -- including the ``_try_and_skip`` call, which
+        keeps a completed node skippable.
+        """
         for path in (summary_path, stats_path):
             if not path.exists():
                 err_msg = f"Expected {self.__class__.__name__} output not found: {path}"
                 self.node_logger.error(err_msg)
                 raise FileNotFoundError(err_msg)
-        return ArtifactContainer(sysname, [ScopeTrialSummaryCSV(summary_path), ScopeTrialStatsCSV(stats_path)])
+        artifacts: list[Any] = [ScopeTrialSummaryCSV(summary_path), ScopeTrialStatsCSV(stats_path)]
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
+        return container

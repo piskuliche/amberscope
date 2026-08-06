@@ -25,15 +25,28 @@ from typing import Iterable, Optional
 import pandas as pd
 
 __all__ = (
+    "DAT_VALUE_COLUMN",
     "FRAME_COLUMNS",
     "densify_counts",
     "densify_values",
     "frame_index",
     "read_frame_source",
+    "union_frame_index",
 )
 
 #: The two columns that together identify a frame across every analysis output.
 FRAME_COLUMNS: tuple[str, str] = ("frame", "time_ps")
+
+#: Name given to the third, headerless column of a whitespace ``.dat`` series.
+#:
+#: This is the same name :data:`amberscope.analysis.schema.SCHEMAS` declares for
+#: it (``Column("value", unit="angstrom", ..., role=ROLE_METRIC)``).  It used to
+#: be ``"_value"`` here and ``"value"`` there, so a caller that looked the column
+#: up by its declared name never found it.  The constant is not imported from
+#: :mod:`amberscope.analysis.schema` on purpose: that module imports artifact
+#: classes, and this one is deliberately dependency-free so the densification
+#: primitives stay usable from anywhere.
+DAT_VALUE_COLUMN: str = "value"
 
 
 def read_frame_source(path: Optional[Path]) -> Optional[pd.DataFrame]:
@@ -55,7 +68,7 @@ def read_frame_source(path: Optional[Path]) -> Optional[pd.DataFrame]:
     path = Path(path)
     try:
         if path.suffix == ".dat":
-            return pd.read_csv(path, comment="#", sep=r"\s+", names=["frame", "time_ps", "_value"])
+            return pd.read_csv(path, comment="#", sep=r"\s+", names=[*FRAME_COLUMNS, DAT_VALUE_COLUMN])
         if path.suffix == ".csv":
             return pd.read_csv(path)
     except (OSError, ValueError, pd.errors.ParserError):

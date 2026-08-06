@@ -1,4 +1,4 @@
-"""The single declaration of which analysis-CSV columns are actually observables.
+"""The single declaration of what every analysis output physically contains.
 
 Before this module, nothing in the codebase said which columns of an analysis CSV
 mean anything.  Every consumer guessed, and both guessed badly:
@@ -11,8 +11,36 @@ mean anything.  Every consumer guessed, and both guessed badly:
   titles, axis labels and units as string literals next to each card.
 
 ``SCHEMAS`` is now the one place that knows.  It is keyed by artifact class, in
-the spirit of ``_TIME_SERIES_DAT_TYPES`` / ``_CSV_TYPES``, and both the collector
-and the report read from it.
+the spirit of ``_TIME_SERIES_DAT_TYPES`` / ``_CSV_TYPES``, and every consumer --
+the collector, the per-system report, the trial report, and the public
+load/plot API -- reads from it.
+
+The output contract
+-------------------
+
+Each entry declares four independent things:
+
+1. **How the file is encoded** -- :data:`DIALECT_CSV`,
+   :data:`DIALECT_WHITESPACE_DAT`, :data:`DIALECT_PROLIF_WIDE`,
+   :data:`DIALECT_OPAQUE`.  A loader needs this and nothing else to open the
+   file; it must never sniff the suffix.
+2. **What a row means** -- ``row_scope``: one row per frame, one row per event,
+   already reduced over frames, or not tabular at all
+   (:data:`ROW_SCOPE_OPAQUE`).
+3. **What each column is** -- a tuple of :class:`Column`, each carrying a
+   ``unit`` drawn from :data:`UNIT_VOCABULARY`, a human ``label``, and a
+   ``role`` (:data:`ROLE_AXIS`, :data:`ROLE_METRIC`, :data:`ROLE_DETAIL`,
+   :data:`ROLE_IDENTIFIER`).
+4. **Which columns are trial observables** -- ``metrics``, unchanged.
+
+Contract rule 2: **every ``frame``- or ``event``-scoped schema declares both
+``frame`` and ``time_ps`` as** :data:`ROLE_AXIS` **columns.**  That is what lets
+a generic loader put any two analysis outputs on the same time axis without
+special-casing the producer.
+
+Contract rule 8: **every artifact class amberscope exports has an entry here.**
+An artifact with no entry falls through to the collector's every-numeric-column
+auto-discovery, which is the bug ATTMOS/amberscope#7 reported.
 
 Counts densify, magnitudes do not
 ---------------------------------
@@ -28,9 +56,9 @@ The rule that keeps trial averages honest:
 * A **magnitude** (``distance_angstrom``, ``angle_deg``, ...) is *undefined* for
   a frame with no event -- not zero.  Averaging it answers "mean H-bond distance
   **given that an H-bond exists**", which is a different quantity from the one
-  the column name suggests.  Magnitudes are therefore ``detail_columns``: kept in
-  the raw CSV, drawn as report detail panels over the events that do exist, and
-  never collected as trial metrics.
+  the column name suggests.  Magnitudes are therefore :data:`ROLE_DETAIL`: kept
+  in the raw file, drawn as report detail panels over the events that do exist,
+  and never collected as trial metrics.
 * An **identifier** (``acceptor_index``, ``water_resid``, ...) is never plotted
   and never aggregated, however numeric it looks.
 
@@ -56,29 +84,70 @@ from amberstudio.artifacts.analysis import (
 )
 
 from amberscope.artifacts.analysis import (
+    AnalysisReportHTML,
+    ContactBarcodePlotPNG,
     ContactFrequencyBlockSummaryCSVFile,
     ContactFrequencySummaryCSVFile,
+    LigandRotatableBondDihedralDiagramsCSVFile,
     LigandRotatableBondDihedralsCSVFile,
     ProLIFContactsCSVFile,
+    ProLIFLigNetworkHTML,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
+    ScopeAnalysisManifestJSON,
+    ScopeTrialReportHTML,
+    ScopeTrialStatsCSV,
+    ScopeTrialSummaryCSV,
     WatpocketCSVFile,
+    WatpocketDrawPDB,
 )
 
 __all__ = (
     "AnalysisSchema",
+    "Column",
+    "DIALECT_CSV",
+    "DIALECT_OPAQUE",
+    "DIALECT_PROLIF_WIDE",
+    "DIALECT_WHITESPACE_DAT",
+    "DIALECTS",
     "Metric",
     "PER_FRAME_COUNT",
     "PER_FRAME_MEAN",
     "PER_FRAME_VALUE",
+    "ROLE_AXIS",
+    "ROLE_DETAIL",
+    "ROLE_IDENTIFIER",
+    "ROLE_METRIC",
+    "ROLES",
     "ROW_SCOPE_EVENT",
     "ROW_SCOPE_FRAME",
+    "ROW_SCOPE_OPAQUE",
     "ROW_SCOPE_REDUCTION",
     "SCHEMAS",
+    "UNIT_VOCABULARY",
+    "axis_title_for",
     "collectable_metrics",
+    "column_for",
+    "label_for",
     "metric_name",
     "schema_for",
 )
+
+# --------------------------------------------------------------------- dialects
+
+#: Plain comma-separated values with a single header row.
+DIALECT_CSV = "csv"
+#: ``#``-commented, whitespace-separated ``frame time_ps value`` (amberstudio RMSD ``.dat``).
+DIALECT_WHITESPACE_DAT = "dat"
+#: ProLIF's wide boolean matrix: ``pd.read_csv(header=[0, 1, 2, 3], index_col=0)``.
+DIALECT_PROLIF_WIDE = "prolif-wide"
+#: Not tabular at all -- an image, an HTML document, a PDB.  See ``content_type``.
+DIALECT_OPAQUE = "opaque"
+
+#: Every dialect a schema may declare.
+DIALECTS: frozenset[str] = frozenset({DIALECT_CSV, DIALECT_WHITESPACE_DAT, DIALECT_PROLIF_WIDE, DIALECT_OPAQUE})
+
+# ------------------------------------------------------------------ row scopes
 
 #: One row per trajectory frame; every column is defined on every frame.
 ROW_SCOPE_FRAME = "frame"
@@ -86,6 +155,38 @@ ROW_SCOPE_FRAME = "frame"
 ROW_SCOPE_EVENT = "event"
 #: Already reduced over frames (block summaries, occupancy tables). No time axis.
 ROW_SCOPE_REDUCTION = "reduction"
+#: No rows at all: the artifact is an image, a document or a structure file.
+ROW_SCOPE_OPAQUE = "opaque"
+
+# ----------------------------------------------------------------- column roles
+
+#: The quantity the file exists to report.
+ROLE_METRIC = "metric"
+#: A real measurement that is nonetheless never aggregated into a trial metric.
+ROLE_DETAIL = "detail"
+#: An atom / residue / block index.  Never plotted, never aggregated.
+ROLE_IDENTIFIER = "identifier"
+#: The independent variable -- ``frame`` and ``time_ps``, and their reduction analogues.
+ROLE_AXIS = "axis"
+
+#: Every role a :class:`Column` may declare.
+ROLES: frozenset[str] = frozenset({ROLE_METRIC, ROLE_DETAIL, ROLE_IDENTIFIER, ROLE_AXIS})
+
+#: The closed set of units a :class:`Column` may declare.  Keeping it closed is
+#: what lets a plotting layer decide axis formatting from the unit alone, and
+#: what makes "``*_angstrom`` declares ``angstrom``" a checkable invariant.
+UNIT_VOCABULARY: frozenset[str] = frozenset(
+    {
+        "angstrom",
+        "deg",
+        "ps",
+        "ns",
+        "count",
+        "fraction",
+        "percent",
+        "kcal_per_mol",
+    }
+)
 
 #: ``per_frame`` values a :class:`Metric` may declare.
 PER_FRAME_VALUE = "value"
@@ -94,13 +195,49 @@ PER_FRAME_MEAN = "mean"
 
 
 @dataclass(frozen=True)
+class Column:
+    """One column of an analysis output.
+
+    Parameters
+    ----------
+    name : str
+        The column's name exactly as it appears in the file's header.
+    unit : str, default ""
+        A member of :data:`UNIT_VOCABULARY`, or ``""`` for a dimensionless or
+        non-numeric column.
+    label : str, default ""
+        Human-readable text for an axis or a legend entry.
+    role : str, default ROLE_DETAIL
+        One of :data:`ROLE_AXIS`, :data:`ROLE_METRIC`, :data:`ROLE_DETAIL`,
+        :data:`ROLE_IDENTIFIER`.
+
+    Examples
+    --------
+    >>> Column("distance_angstrom", unit="angstrom", label="Distance").axis_title
+    'Distance (angstrom)'
+    >>> Column("frame", label="Frame", role=ROLE_AXIS).axis_title
+    'Frame'
+    """
+
+    name: str
+    unit: str = ""
+    label: str = ""
+    role: str = ROLE_DETAIL
+
+    @property
+    def axis_title(self) -> str:
+        """Return ``"Label (unit)"``, or just the label when dimensionless."""
+        return f"{self.label} ({self.unit})" if self.unit else self.label
+
+
+@dataclass(frozen=True)
 class Metric:
-    """One quantity worth collecting and plotting.
+    """One quantity worth collecting *and* plotting as a trial observable.
 
     Parameters
     ----------
     column : str, optional
-        Source column in the artifact's CSV.  ``None`` means "the per-frame row
+        Source column in the artifact's file.  ``None`` means "the per-frame row
         count", which is what an event table contributes.
     name : str
         Metric-name suffix.  ``""`` for a whole-file ``.dat`` series, whose
@@ -129,54 +266,167 @@ class Metric:
 
 @dataclass(frozen=True)
 class AnalysisSchema:
-    """What one analysis artifact's CSV actually contains.
+    """What one analysis artifact actually contains.
 
     Parameters
     ----------
     row_scope : str
         One of :data:`ROW_SCOPE_FRAME`, :data:`ROW_SCOPE_EVENT`,
-        :data:`ROW_SCOPE_REDUCTION`.
+        :data:`ROW_SCOPE_REDUCTION`, :data:`ROW_SCOPE_OPAQUE`.
     metrics : tuple of Metric
         Quantities that are both collected as trial metrics and plotted.
-    detail_columns : tuple of str
-        Magnitudes kept in the CSV and drawn as report detail panels, but never
-        aggregated into a trial metric -- they are undefined on frames with no
-        event, so a mean over them answers a conditional question.
-    identifier_columns : tuple of str
-        Numeric-looking columns that are atom/residue identifiers.  Never
-        plotted, never aggregated.
+    dialect : str, default DIALECT_CSV
+        How the file is physically encoded.  A loader dispatches on this, never
+        on the filename suffix.
+    columns : tuple of Column
+        Every column the file carries that anything downstream cares about, in
+        file order where that is knowable.
+    content_type : str, optional
+        MIME-ish type for a :data:`DIALECT_OPAQUE` artifact, e.g. ``"text/html"``,
+        ``"image/png"``, ``"chemical/x-pdb"``.  ``None`` for tabular artifacts.
+
+    Notes
+    -----
+    ``detail_columns`` and ``identifier_columns`` are **derived** from
+    ``columns`` rather than stored.  They were fields before the output contract
+    landed and remain part of the public surface, so existing callers keep
+    working; declaring a column's ``role`` is now the only way to populate them.
     """
 
     row_scope: str
     metrics: tuple[Metric, ...] = ()
-    detail_columns: tuple[str, ...] = ()
-    identifier_columns: tuple[str, ...] = ()
+    dialect: str = DIALECT_CSV
+    columns: tuple[Column, ...] = ()
+    content_type: Optional[str] = None
 
+    @property
+    def detail_columns(self) -> tuple[str, ...]:
+        """Names of the :data:`ROLE_DETAIL` columns, in declaration order.
+
+        Magnitudes kept in the file and drawn as report detail panels, but never
+        aggregated into a trial metric -- they are undefined on frames with no
+        event, so a mean over them answers a conditional question.
+        """
+        return tuple(column.name for column in self.columns if column.role == ROLE_DETAIL)
+
+    @property
+    def identifier_columns(self) -> tuple[str, ...]:
+        """Names of the :data:`ROLE_IDENTIFIER` columns, in declaration order.
+
+        Numeric-looking columns that are atom / residue / block identifiers.
+        Never plotted, never aggregated.
+        """
+        return tuple(column.name for column in self.columns if column.role == ROLE_IDENTIFIER)
+
+    @property
+    def axis_columns(self) -> tuple[str, ...]:
+        """Names of the :data:`ROLE_AXIS` columns, in declaration order."""
+        return tuple(column.name for column in self.columns if column.role == ROLE_AXIS)
+
+    def column(self, name: str) -> Optional[Column]:
+        """Return the declared :class:`Column` called ``name``, or ``None``."""
+        for column in self.columns:
+            if column.name == name:
+                return column
+        return None
+
+
+# --------------------------------------------------------- shared declarations
 
 #: Template for the event tables' shared "how many this frame" metric. Every event
 #: table declares the same shape and differs only in what it calls the events, so
 #: they specialize this with `replace(_COUNT, label=...)` rather than restating it.
 _COUNT = Metric(column=None, name="count", label="Count", unit="count", per_frame=PER_FRAME_COUNT)
 
-#: The block-summary / occupancy tables: already reduced over frames, so they
-#: carry no time axis and contribute no trial metric.  Declared explicitly so
-#: the collector can say "known, deliberately empty" instead of "unknown".
-_REDUCTION = AnalysisSchema(row_scope=ROW_SCOPE_REDUCTION)
+#: Contract rule 2: every frame- or event-scoped output carries these two, so a
+#: loader can put any pair of analysis outputs on one time axis.
+_FRAME_AXIS: tuple[Column, ...] = (
+    Column("frame", unit="", label="Frame", role=ROLE_AXIS),
+    Column("time_ps", unit="ps", label="Time", role=ROLE_AXIS),
+)
+
+#: The value column of a whitespace ``.dat`` series.  The file has no header, so
+#: this name is a convention the readers agree on rather than something parsed.
+_DAT_VALUE = "value"
+
+
+def _dat_series(label: str) -> AnalysisSchema:
+    """Return the schema for a ``frame time_ps value`` RMSD-style ``.dat``."""
+    return AnalysisSchema(
+        row_scope=ROW_SCOPE_FRAME,
+        metrics=(Metric(column=None, name="", label=label, unit="Å"),),
+        dialect=DIALECT_WHITESPACE_DAT,
+        columns=_FRAME_AXIS + (Column(_DAT_VALUE, unit="angstrom", label=label, role=ROLE_METRIC),),
+    )
+
+
+#: Columns shared by every ``scalar_block_summary_rows`` table.  ``block_mean`` /
+#: ``mean`` / the CI bounds carry the *summarised* quantity's unit, so they are
+#: supplied per artifact rather than baked in here.
+_BLOCK_SUMMARY_KEYS: tuple[Column, ...] = (
+    Column("metric", unit="", label="Metric", role=ROLE_IDENTIFIER),
+    Column("block_index", unit="", label="Block", role=ROLE_AXIS),
+    Column("block_start_frame", unit="", label="Block start frame", role=ROLE_IDENTIFIER),
+    Column("block_end_frame", unit="", label="Block end frame", role=ROLE_IDENTIFIER),
+    Column("block_n_samples", unit="count", label="Frames in block", role=ROLE_IDENTIFIER),
+    Column("n_blocks", unit="count", label="Blocks", role=ROLE_IDENTIFIER),
+    Column("n_samples_used", unit="count", label="Frames used", role=ROLE_IDENTIFIER),
+    Column("confidence_level", unit="fraction", label="Confidence level", role=ROLE_IDENTIFIER),
+)
+
+
+def _block_summary(label: str, unit: str) -> AnalysisSchema:
+    """Return the schema for a scalar block-convergence summary table.
+
+    Parameters
+    ----------
+    label : str
+        Human name of the summarised quantity, e.g. ``"Ligand RMSD"``.
+    unit : str
+        Its unit, from :data:`UNIT_VOCABULARY`.
+    """
+    return AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        columns=_BLOCK_SUMMARY_KEYS
+        + (
+            Column("block_mean", unit=unit, label=f"{label} (block mean)", role=ROLE_METRIC),
+            Column("mean", unit=unit, label=f"{label} (mean of blocks)", role=ROLE_METRIC),
+            Column("sd_block_means", unit=unit, label="SD of block means", role=ROLE_METRIC),
+            Column("sem_block_means", unit=unit, label="SEM of block means", role=ROLE_METRIC),
+            Column("t_critical", unit="", label="t critical", role=ROLE_IDENTIFIER),
+            Column("ci_low", unit=unit, label="CI low", role=ROLE_METRIC),
+            Column("ci_high", unit=unit, label="CI high", role=ROLE_METRIC),
+        ),
+    )
+
+
+#: The contact tables' shared descriptive key.  ``contact_label`` is the
+#: categorical axis both the occupancy bar chart and the stability heatmap use.
+_CONTACT_KEYS: tuple[Column, ...] = (
+    Column("ligand", unit="", label="Ligand residue", role=ROLE_IDENTIFIER),
+    Column("protein", unit="", label="Protein residue", role=ROLE_IDENTIFIER),
+    Column("interaction", unit="", label="Interaction type", role=ROLE_IDENTIFIER),
+    Column("atoms", unit="", label="Atoms", role=ROLE_IDENTIFIER),
+    Column("contact_label", unit="", label="Contact", role=ROLE_AXIS),
+)
+
+#: The RMSF tables' shared residue/atom key.  ``resid`` is the sequence axis the
+#: binding-site RMSF bar chart is ordered by -- sorting by magnitude instead
+#: scrambles exactly the structure that makes a flexible loop legible.
+_RMSF_KEYS: tuple[Column, ...] = (
+    Column("segid", unit="", label="Segment", role=ROLE_IDENTIFIER),
+    Column("resid", unit="", label="Residue", role=ROLE_AXIS),
+    Column("resname", unit="", label="Residue name", role=ROLE_IDENTIFIER),
+    Column("atom_name", unit="", label="Atom name", role=ROLE_IDENTIFIER),
+    Column("atom_index", unit="", label="Atom index", role=ROLE_IDENTIFIER),
+)
+
 
 SCHEMAS: dict[type, AnalysisSchema] = {
     # ------------------------------------------------------------ frame-dense
-    LigandRMSDDataFile: AnalysisSchema(
-        row_scope=ROW_SCOPE_FRAME,
-        metrics=(Metric(column=None, name="", label="Ligand RMSD", unit="Å"),),
-    ),
-    ProteinRMSDDataFile: AnalysisSchema(
-        row_scope=ROW_SCOPE_FRAME,
-        metrics=(Metric(column=None, name="", label="Protein RMSD", unit="Å"),),
-    ),
-    BindingSiteRMSDDataFile: AnalysisSchema(
-        row_scope=ROW_SCOPE_FRAME,
-        metrics=(Metric(column=None, name="", label="Binding-site RMSD", unit="Å"),),
-    ),
+    LigandRMSDDataFile: _dat_series("Ligand RMSD"),
+    ProteinRMSDDataFile: _dat_series("Protein RMSD"),
+    BindingSiteRMSDDataFile: _dat_series("Binding-site RMSD"),
     WatpocketCSVFile: AnalysisSchema(
         row_scope=ROW_SCOPE_FRAME,
         metrics=(
@@ -187,33 +437,61 @@ SCHEMAS: dict[type, AnalysisSchema] = {
                 unit="count",
             ),
         ),
-        identifier_columns=("water_resids", "resnums"),
+        columns=_FRAME_AXIS
+        + (
+            Column("water_count", unit="count", label="Pocket water count", role=ROLE_METRIC),
+            Column("water_resids", unit="", label="Water residue ids", role=ROLE_IDENTIFIER),
+            Column("resnums", unit="", label="Pocket residue numbers", role=ROLE_IDENTIFIER),
+        ),
     ),
     # ----------------------------------------------------------- event tables
     ProteinLigandHBondCSVFile: AnalysisSchema(
         row_scope=ROW_SCOPE_EVENT,
         metrics=(replace(_COUNT, label="Hydrogen bonds"),),
-        detail_columns=("distance_angstrom", "angle_deg"),
-        identifier_columns=(
-            "donor_index",
-            "donor_resid",
-            "hydrogen_index",
-            "hydrogen_resid",
-            "acceptor_index",
-            "acceptor_resid",
+        columns=_FRAME_AXIS
+        + (
+            Column("distance_angstrom", unit="angstrom", label="H-bond distance", role=ROLE_DETAIL),
+            Column("angle_deg", unit="deg", label="H-bond angle", role=ROLE_DETAIL),
+            Column("donor_index", unit="", label="Donor atom index", role=ROLE_IDENTIFIER),
+            Column("donor_resid", unit="", label="Donor residue", role=ROLE_IDENTIFIER),
+            Column("hydrogen_index", unit="", label="Hydrogen atom index", role=ROLE_IDENTIFIER),
+            Column("hydrogen_resid", unit="", label="Hydrogen residue", role=ROLE_IDENTIFIER),
+            Column("acceptor_index", unit="", label="Acceptor atom index", role=ROLE_IDENTIFIER),
+            Column("acceptor_resid", unit="", label="Acceptor residue", role=ROLE_IDENTIFIER),
         ),
     ),
     ProteinLigandSaltBridgeCSVFile: AnalysisSchema(
         row_scope=ROW_SCOPE_EVENT,
         metrics=(replace(_COUNT, label="Salt bridges"),),
-        detail_columns=("distance_angstrom",),
-        identifier_columns=("protein_index", "protein_resid", "ligand_index", "ligand_resid"),
+        columns=_FRAME_AXIS
+        + (
+            Column("distance_angstrom", unit="angstrom", label="Salt-bridge distance", role=ROLE_DETAIL),
+            Column("protein_index", unit="", label="Protein atom index", role=ROLE_IDENTIFIER),
+            Column("protein_resid", unit="", label="Protein residue", role=ROLE_IDENTIFIER),
+            Column("ligand_index", unit="", label="Ligand atom index", role=ROLE_IDENTIFIER),
+            Column("ligand_resid", unit="", label="Ligand residue", role=ROLE_IDENTIFIER),
+        ),
     ),
     ProteinLigandWaterBridgeCSVFile: AnalysisSchema(
         row_scope=ROW_SCOPE_EVENT,
         metrics=(replace(_COUNT, label="Water bridges"),),
-        detail_columns=("ligand_min_distance_angstrom", "protein_min_distance_angstrom"),
-        identifier_columns=("water_index", "water_resid"),
+        columns=_FRAME_AXIS
+        + (
+            Column(
+                "ligand_min_distance_angstrom",
+                unit="angstrom",
+                label="Water-ligand min distance",
+                role=ROLE_DETAIL,
+            ),
+            Column(
+                "protein_min_distance_angstrom",
+                unit="angstrom",
+                label="Water-protein min distance",
+                role=ROLE_DETAIL,
+            ),
+            Column("water_index", unit="", label="Water atom index", role=ROLE_IDENTIFIER),
+            Column("water_resid", unit="", label="Water residue", role=ROLE_IDENTIFIER),
+        ),
     ),
     LigandRotatableBondDihedralsCSVFile: AnalysisSchema(
         # Deliberately no trial metric: a mean over every torsion of a ligand is
@@ -221,23 +499,164 @@ SCHEMAS: dict[type, AnalysisSchema] = {
         # of rotatable bonds, which is constant.  The angles stay a report detail
         # panel.  The collector logs this at INFO rather than dropping it silently.
         row_scope=ROW_SCOPE_EVENT,
-        detail_columns=("angle_deg",),
-        identifier_columns=("bond_index", "atom1_idx", "atom2_idx", "atom3_idx", "atom4_idx"),
+        columns=_FRAME_AXIS
+        + (
+            Column("angle_deg", unit="deg", label="Torsion angle", role=ROLE_DETAIL),
+            Column("bond_index", unit="", label="Rotatable bond index", role=ROLE_IDENTIFIER),
+            Column("atom1_idx", unit="", label="Atom 1 index", role=ROLE_IDENTIFIER),
+            Column("atom2_idx", unit="", label="Atom 2 index", role=ROLE_IDENTIFIER),
+            Column("atom3_idx", unit="", label="Atom 3 index", role=ROLE_IDENTIFIER),
+            Column("atom4_idx", unit="", label="Atom 4 index", role=ROLE_IDENTIFIER),
+        ),
     ),
     ProLIFContactsCSVFile: AnalysisSchema(
-        # A wide boolean matrix with a MultiIndex header, not a long event table:
-        # pandas flattens it and no column survives as an observable.
+        # A wide boolean matrix with a four-level MultiIndex header, not a long
+        # event table: pandas flattens it and no flat column name survives, so
+        # `columns` is deliberately empty and the dialect carries the meaning.
         row_scope=ROW_SCOPE_REDUCTION,
+        dialect=DIALECT_PROLIF_WIDE,
     ),
     # ------------------------------------------------------------- reductions
-    LigandRMSDBlockSummaryCSVFile: _REDUCTION,
-    ProteinRMSDBlockSummaryCSVFile: _REDUCTION,
-    BindingSiteRMSDBlockSummaryCSVFile: _REDUCTION,
-    BindingSiteRMSFCSVFile: _REDUCTION,
-    BindingSiteRMSFBlockSummaryCSVFile: _REDUCTION,
-    ProteinLigandHBondBlockSummaryCSVFile: _REDUCTION,
-    ContactFrequencySummaryCSVFile: _REDUCTION,
-    ContactFrequencyBlockSummaryCSVFile: _REDUCTION,
+    LigandRMSDBlockSummaryCSVFile: _block_summary("Ligand RMSD", "angstrom"),
+    ProteinRMSDBlockSummaryCSVFile: _block_summary("Protein RMSD", "angstrom"),
+    BindingSiteRMSDBlockSummaryCSVFile: _block_summary("Binding-site RMSD", "angstrom"),
+    ProteinLigandHBondBlockSummaryCSVFile: _block_summary("Hydrogen bonds", "count"),
+    BindingSiteRMSFCSVFile: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        columns=_RMSF_KEYS
+        + (
+            Column("n_atoms", unit="count", label="Atoms in residue", role=ROLE_IDENTIFIER),
+            Column("rmsf_angstrom", unit="angstrom", label="RMSF", role=ROLE_METRIC),
+        ),
+    ),
+    BindingSiteRMSFBlockSummaryCSVFile: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        columns=_RMSF_KEYS
+        + (
+            Column("block_index", unit="", label="Block", role=ROLE_AXIS),
+            Column("block_start_frame", unit="", label="Block start frame", role=ROLE_IDENTIFIER),
+            Column("block_end_frame", unit="", label="Block end frame", role=ROLE_IDENTIFIER),
+            Column("block_n_samples", unit="count", label="Frames in block", role=ROLE_IDENTIFIER),
+            Column("block_mean", unit="angstrom", label="RMSF (block mean)", role=ROLE_METRIC),
+            Column("mean", unit="angstrom", label="RMSF (mean of blocks)", role=ROLE_METRIC),
+            Column("sd_block_means", unit="angstrom", label="SD of block means", role=ROLE_METRIC),
+            Column("sem_block_means", unit="angstrom", label="SEM of block means", role=ROLE_METRIC),
+            Column("ci_low", unit="angstrom", label="CI low", role=ROLE_METRIC),
+            Column("ci_high", unit="angstrom", label="CI high", role=ROLE_METRIC),
+        ),
+    ),
+    ContactFrequencySummaryCSVFile: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        columns=_CONTACT_KEYS
+        + (
+            Column("n_frames", unit="count", label="Frames present", role=ROLE_IDENTIFIER),
+            Column("occupancy_fraction", unit="fraction", label="Occupancy", role=ROLE_METRIC),
+            Column("occupancy_percent", unit="percent", label="Occupancy", role=ROLE_METRIC),
+        ),
+    ),
+    ContactFrequencyBlockSummaryCSVFile: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        columns=_CONTACT_KEYS
+        + (
+            Column("block_index", unit="", label="Block", role=ROLE_AXIS),
+            Column("block_start_frame", unit="", label="Block start frame", role=ROLE_IDENTIFIER),
+            Column("block_end_frame", unit="", label="Block end frame", role=ROLE_IDENTIFIER),
+            Column("block_n_samples", unit="count", label="Frames in block", role=ROLE_IDENTIFIER),
+            Column("n_blocks", unit="count", label="Blocks", role=ROLE_IDENTIFIER),
+            Column("n_samples_used", unit="count", label="Frames used", role=ROLE_IDENTIFIER),
+            Column("confidence_level", unit="fraction", label="Confidence level", role=ROLE_IDENTIFIER),
+            Column("block_mean", unit="fraction", label="Occupancy (block mean)", role=ROLE_METRIC),
+            Column("mean", unit="fraction", label="Occupancy (mean of blocks)", role=ROLE_METRIC),
+            Column("sd_block_means", unit="fraction", label="SD of block means", role=ROLE_METRIC),
+            Column("sem_block_means", unit="fraction", label="SEM of block means", role=ROLE_METRIC),
+            Column("ci_low", unit="fraction", label="CI low", role=ROLE_METRIC),
+            Column("ci_high", unit="fraction", label="CI high", role=ROLE_METRIC),
+        ),
+    ),
+    LigandRotatableBondDihedralDiagramsCSVFile: AnalysisSchema(
+        # One row per rotatable bond, carrying its 2D depiction as inline SVG.
+        # Nothing per-frame, so nothing collectable -- it exists to give the
+        # torsion panels their diagram.
+        row_scope=ROW_SCOPE_REDUCTION,
+        columns=(
+            Column("bond_index", unit="", label="Rotatable bond index", role=ROLE_IDENTIFIER),
+            Column("bond_label", unit="", label="Bond", role=ROLE_DETAIL),
+            Column("torsion_label", unit="", label="Torsion", role=ROLE_DETAIL),
+            Column("svg", unit="", label="Diagram (SVG)", role=ROLE_DETAIL),
+        ),
+    ),
+    # ------------------------------------------------------ collected outputs
+    ScopeTrialSummaryCSV: AnalysisSchema(
+        # No `metrics` on purpose: this file is *already collected* output. A
+        # metric declaration would make ScopeTrialCollector treat its own
+        # summary as a re-collectable source and fold it into itself.
+        row_scope=ROW_SCOPE_FRAME,
+        columns=(
+            Column("env", unit="", label="Environment", role=ROLE_IDENTIFIER),
+            Column("trial", unit="", label="Trial", role=ROLE_IDENTIFIER),
+            Column("stage", unit="", label="Stage", role=ROLE_IDENTIFIER),
+            Column("lambda", unit="", label="Lambda", role=ROLE_IDENTIFIER),
+            Column("metric", unit="", label="Metric", role=ROLE_IDENTIFIER),
+        )
+        + _FRAME_AXIS
+        + (Column("value", unit="", label="Value", role=ROLE_DETAIL),),
+    ),
+    ScopeTrialStatsCSV: AnalysisSchema(
+        # Likewise already collected; see ScopeTrialSummaryCSV above.
+        row_scope=ROW_SCOPE_REDUCTION,
+        columns=(
+            Column("env", unit="", label="Environment", role=ROLE_IDENTIFIER),
+            Column("trial", unit="", label="Trial", role=ROLE_IDENTIFIER),
+            Column("stage", unit="", label="Stage", role=ROLE_IDENTIFIER),
+            Column("lambda", unit="", label="Lambda", role=ROLE_IDENTIFIER),
+            Column("metric", unit="", label="Metric", role=ROLE_AXIS),
+            Column("n", unit="count", label="Frames", role=ROLE_IDENTIFIER),
+            Column("mean", unit="", label="Mean", role=ROLE_METRIC),
+            Column("std", unit="", label="Standard deviation", role=ROLE_METRIC),
+            Column("sem", unit="", label="Standard error", role=ROLE_METRIC),
+            Column("ci_low", unit="", label="CI low", role=ROLE_METRIC),
+            Column("ci_high", unit="", label="CI high", role=ROLE_METRIC),
+            Column("trial_spread_std", unit="", label="Trial-spread SD", role=ROLE_METRIC),
+            Column("trial_spread_range", unit="", label="Trial-spread range", role=ROLE_METRIC),
+        ),
+    ),
+    # ------------------------------------------------------------ not tabular
+    ContactBarcodePlotPNG: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="image/png",
+    ),
+    ProLIFLigNetworkHTML: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="text/html",
+    ),
+    AnalysisReportHTML: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="text/html",
+    ),
+    ScopeTrialReportHTML: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="text/html",
+    ),
+    # The manifest describes the *other* outputs; it is not itself tabular data
+    # and must never be described as a source of metrics, or a manifest written
+    # for a directory that already contains one would recurse into itself.
+    ScopeAnalysisManifestJSON: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="application/json",
+    ),
+    # `WatpocketDrawPDB` is deliberately not `@fileartifact`-decorated (see
+    # `artifacts/analysis/misc.py`), but it is still a real emitted output, so it
+    # is keyed here like any other.
+    WatpocketDrawPDB: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="chemical/x-pdb",
+    ),
 }
 
 
@@ -254,6 +673,12 @@ def schema_for(artifact: object) -> Optional[AnalysisSchema]:
     AnalysisSchema or None
         ``None`` means nothing has declared what this artifact's columns mean.
         Callers must treat that as a gap to log, not as "no useful columns".
+
+    Notes
+    -----
+    Resolution is by ``issubclass`` over :data:`SCHEMAS` in insertion order, so
+    a subclass declared *before* its base wins.  Keep the most specific entries
+    first when adding related classes.
     """
     artifact_type = artifact if isinstance(artifact, type) else type(artifact)
     for declared_type, schema in SCHEMAS.items():
@@ -290,3 +715,77 @@ def collectable_metrics(artifact: object) -> tuple[Metric, ...]:
     """
     schema = schema_for(artifact)
     return schema.metrics if schema is not None else ()
+
+
+def column_for(artifact: object, name: str) -> Optional[Column]:
+    """Return ``artifact``'s declared :class:`Column` called ``name``.
+
+    Parameters
+    ----------
+    artifact : object
+        An artifact instance or class.
+    name : str
+        A column name as it appears in the file's header.
+
+    Returns
+    -------
+    Column or None
+        ``None`` when the artifact has no schema, or its schema does not declare
+        a column by that name.
+    """
+    schema = schema_for(artifact)
+    return None if schema is None else schema.column(name)
+
+
+def axis_title_for(artifact: object, column: Optional[str] = None, *, default: str = "") -> str:
+    """Return the declared axis title for a column, or for the primary metric.
+
+    Parameters
+    ----------
+    artifact : object
+        An artifact instance or class.
+    column : str, optional
+        A column name.  When ``None`` (the default), the artifact's *primary*
+        metric -- ``metrics[0]`` -- is used instead.
+    default : str, keyword-only, default ""
+        Returned when nothing is declared.
+
+    Returns
+    -------
+    str
+        ``"Label (unit)"``, the bare label for a dimensionless quantity, or
+        ``default``.
+
+    Examples
+    --------
+    >>> from amberstudio.artifacts.analysis import LigandRMSDDataFile
+    >>> axis_title_for(LigandRMSDDataFile)
+    'Ligand RMSD (Å)'
+    >>> axis_title_for(LigandRMSDDataFile, "time_ps")
+    'Time (ps)'
+    >>> axis_title_for(LigandRMSDDataFile, "nope", default="fallback")
+    'fallback'
+    """
+    if column is not None:
+        declared = column_for(artifact, column)
+        return default if declared is None else (declared.axis_title or default)
+    schema = schema_for(artifact)
+    if schema is None or not schema.metrics:
+        return default
+    return schema.metrics[0].axis_title
+
+
+def label_for(artifact: object, *, default: str = "") -> str:
+    """Return the human-readable label of ``artifact``'s primary metric.
+
+    Parameters
+    ----------
+    artifact : object
+        An artifact instance or class.
+    default : str, keyword-only, default ""
+        Returned when the artifact has no schema or no metrics.
+    """
+    schema = schema_for(artifact)
+    if schema is None or not schema.metrics:
+        return default
+    return schema.metrics[0].label

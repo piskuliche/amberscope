@@ -92,6 +92,7 @@ quickstart
 injection
 worknodes
 artifacts
+load_and_plot
 flows
 migration
 development

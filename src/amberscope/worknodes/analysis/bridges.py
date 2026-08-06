@@ -11,7 +11,11 @@ from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 from amberstudio.worknodes.analysis.common import write_csv_rows
 
-from amberscope.artifacts.analysis import ProteinLigandSaltBridgeCSVFile, ProteinLigandWaterBridgeCSVFile
+from amberscope.analysis import write_manifest
+from amberscope.artifacts.analysis import (
+    ProteinLigandSaltBridgeCSVFile,
+    ProteinLigandWaterBridgeCSVFile,
+)
 
 __all__ = (
     "ProteinLigandSaltBridgeAnalysis",
@@ -32,7 +36,7 @@ class _EmptyAtomGroup:
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(BaseTopologyFile, BaseTrajectoryFile),
-    output_artifact_types=(ProteinLigandSaltBridgeCSVFile,),
+    output_artifact_types=(ProteinLigandSaltBridgeCSVFile),
 )
 class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
     """Record oppositely charged protein-ligand atom pairs within a cutoff."""
@@ -171,17 +175,26 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
         return False
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Resolve the salt-bridge CSV and describe it in a scope manifest.
+
+        The manifest is *derived* from the artifacts assembled here, so it is
+        regenerated on every call -- including the ``_try_and_skip`` call, which
+        keeps a completed node skippable.
+        """
         if not out_csv.exists():
             err_msg = f"Expected ProteinLigandSaltBridgeAnalysis output not found: {out_csv}"
             self.node_logger.error(err_msg)
             raise FileNotFoundError(err_msg)
-        return ArtifactContainer(sysname, [ProteinLigandSaltBridgeCSVFile(out_csv)])
+        artifacts: list[Any] = [ProteinLigandSaltBridgeCSVFile(out_csv)]
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
+        return container
 
 
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(BaseTopologyFile, BaseTrajectoryFile),
-    output_artifact_types=(ProteinLigandWaterBridgeCSVFile,),
+    output_artifact_types=(ProteinLigandWaterBridgeCSVFile),
 )
 class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
     """Identify water oxygens that bridge ligand and protein in the same frame."""
@@ -297,8 +310,17 @@ class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
         return False
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Resolve the water-bridge CSV and describe it in a scope manifest.
+
+        The manifest is *derived* from the artifacts assembled here, so it is
+        regenerated on every call -- including the ``_try_and_skip`` call, which
+        keeps a completed node skippable.
+        """
         if not out_csv.exists():
             err_msg = f"Expected ProteinLigandWaterBridgeAnalysis output not found: {out_csv}"
             self.node_logger.error(err_msg)
             raise FileNotFoundError(err_msg)
-        return ArtifactContainer(sysname, [ProteinLigandWaterBridgeCSVFile(out_csv)])
+        artifacts: list[Any] = [ProteinLigandWaterBridgeCSVFile(out_csv)]
+        container = ArtifactContainer(sysname, artifacts)
+        write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
+        return container

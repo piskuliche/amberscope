@@ -18,6 +18,13 @@ Two deliberate decisions this module encodes:
   than vanishing.  H-bond *distances* are not: a frame with no H-bond has no
   distance, so they appear as a pooled geometry histogram over the events that
   exist.  See :mod:`amberscope.analysis.schema`.
+
+This module owns **no** reading, no plotting and no rendering of its own.  It
+reads through :mod:`amberscope.analysis.load`, builds figures with the
+primitives in :mod:`amberscope.analysis.plot`, and serializes them with
+:func:`amberscope.analysis.plot.figure_html`.  What is left here is the part
+that is genuinely report-specific: which cards exist, in what order, how each
+one degrades when its input is absent, and the HTML shell around them.
 """
 
 import base64
@@ -25,7 +32,7 @@ import html
 import logging
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Iterable, Optional
 
 import numpy as np
 import pandas as pd
@@ -46,7 +53,17 @@ from amberstudio.artifacts.analysis import (
 from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 
-from amberscope.analysis import densify_counts, frame_index, schema_for
+from amberscope.analysis import (
+    axis_title_for,
+    column_for,
+    densify_counts,
+    frame_index,
+    label_for,
+    load,
+    metric_name,
+    plot,
+    schema_for,
+)
 from amberscope.artifacts.analysis import (
     AnalysisReportHTML,
     ContactBarcodePlotPNG,
@@ -62,11 +79,6 @@ from amberscope.artifacts.analysis import (
 )
 
 __all__ = ("AnalysisHTMLReport",)
-
-#: Shared plotly layout so every card looks like part of one dashboard.
-#: Passed to ``update_layout`` only -- ``plotly.express`` constructors accept
-#: ``template`` but not ``margin``.
-_LAYOUT = dict(template="plotly_white", margin=dict(l=55, r=20, t=50, b=45))
 
 #: The three RMSD series, in the order they are drawn on the shared axis.
 _RMSD_SERIES: tuple[tuple[str, type, type], ...] = (
@@ -85,29 +97,9 @@ _INTERACTION_SERIES: tuple[tuple[str, type], ...] = (
 #: Watpocket's canonical count column, and the historical name it replaced.
 _WATPOCKET_COUNT_COLUMNS = ("water_count", "total_count")
 
-
-class _PlotlyBundle:
-    """Hands the plotly.js bundle to whichever figure renders first.
-
-    The bundle used to be hardcoded onto the ligand-RMSD figure.  When that one
-    artifact was missing -- a binder leg has no ligand RMSD chain, for instance
-    -- *every* plot in the report rendered blank, because no figure carried the
-    library.  Whichever card happens to render first now carries it.
-    """
-
-    def __init__(self) -> None:
-        self._emitted = False
-
-    def take(self) -> Union[str, bool]:
-        """Return ``"cdn"`` once, then ``False`` for every subsequent figure."""
-        if self._emitted:
-            return False
-        self._emitted = True
-        return "cdn"
-
-    @property
-    def emitted(self) -> bool:
-        return self._emitted
+#: Height, in pixels, of the stacked per-torsion panels.  Full-width cards keep
+#: the default height :mod:`amberscope.analysis.plot` gives them.
+_PANEL_HEIGHT = 300
 
 
 def _read_artifact_path(input_artifacts: ArtifactContainer, artifact_name: str) -> Optional[Path]:
@@ -138,124 +130,145 @@ def _iframe_srcdoc(path: Path, *, height: int = 700) -> str:
     )
 
 
-def _read_csv(path: Optional[Path]) -> Optional[pd.DataFrame]:
-    """Read a CSV that may not exist, returning ``None`` rather than raising."""
-    if path is None or not path.exists():
-        return None
-    try:
-        dataframe = pd.read_csv(path)
-    except (OSError, ValueError, pd.errors.ParserError):
-        return None
-    return None if dataframe.empty else dataframe
+def _read_artifact_table(path: Optional[Path], artifact_type: type) -> Optional[pd.DataFrame]:
+    """Read one analysis output through the public loader.
+
+    :func:`amberscope.analysis.load.read_table` dispatches on the artifact's
+    declared dialect rather than on the filename suffix, so the report no longer
+    needs a ``.dat`` reader and a ``.csv`` reader of its own -- the two private
+    helpers that used to disagree with :class:`ScopeTrialCollector` about how a
+    file is parsed.  It returns ``None`` (never raises) for a missing, empty or
+    unreadable file, which is exactly the degradation contract each card wants.
+    """
+    return None if path is None else load.read_table(path, artifact_type)
 
 
-def _read_dat(path: Optional[Path], value_column: str) -> Optional[pd.DataFrame]:
-    """Read a ``frame time_ps value`` series, returning ``None`` rather than raising."""
-    if path is None or not path.exists():
-        return None
-    try:
-        dataframe = pd.read_csv(path, comment="#", sep=r"\s+", names=["frame", "time_ps", value_column])
-    except (OSError, ValueError, pd.errors.ParserError):
-        return None
-    return None if dataframe.empty else dataframe
+def _shared_metric_unit(artifact_types: Iterable[type]) -> str:
+    """Return the unit every artifact's primary metric declares, or ``""``.
+
+    A card that overlays several artifacts on one y-axis needs a title none of
+    them owns alone.  Taking the *unit* from the schema -- rather than spelling
+    it out beside the card, which is how ``"RMSD (Å)"`` and ``"Å"`` came to
+    drift apart -- keeps the axis honest when the declarations agree and
+    unlabelled when they do not.
+    """
+    units = {
+        schema.metrics[0].unit
+        for artifact_type in artifact_types
+        if (schema := schema_for(artifact_type)) is not None and schema.metrics
+    }
+    return next(iter(units)) if len(units) == 1 else ""
 
 
-def _axis_title(artifact_type: type, *, default: str) -> str:
-    """Return the registry's axis title for an artifact's primary metric."""
+def _shared_column_unit(artifact_types: Iterable[type], column: str) -> str:
+    """Return the unit every artifact declares for ``column``, or ``""``."""
+    units = {
+        declared.unit for artifact_type in artifact_types if (declared := column_for(artifact_type, column)) is not None
+    }
+    return next(iter(units)) if len(units) == 1 else ""
+
+
+def _titled(text: str, unit: str) -> str:
+    """Return ``"text (unit)"``, or just ``text`` when the unit is unknown."""
+    return f"{text} ({unit})" if unit else text
+
+
+def _primary_metric_name(artifact_type: type) -> str:
+    """Return the long-format metric name of an artifact's primary metric."""
     schema = schema_for(artifact_type)
     if schema is None or not schema.metrics:
-        return default
-    return schema.metrics[0].axis_title
+        return artifact_type.__name__
+    return metric_name(getattr(artifact_type, "prefix", artifact_type.__name__), schema.metrics[0])
 
 
-def _label_for(artifact_type: type, *, default: str) -> str:
-    """Return the registry's human-readable label for an artifact's metric."""
-    schema = schema_for(artifact_type)
-    if schema is None or not schema.metrics:
-        return default
-    return schema.metrics[0].label
+def _tidy(series: dict[str, pd.DataFrame], *, value_columns: Optional[dict[str, str]] = None) -> pd.DataFrame:
+    """Stack ``{trace name: per-frame table}`` into what :func:`plot.timeseries` reads.
 
-
-def _figure_html(figure: Any, bundle: _PlotlyBundle) -> str:
-    return figure.to_html(full_html=False, include_plotlyjs=bundle.take())
+    The tidy contract is ``frame | time_ps | metric | value``; ``metric`` is the
+    trace identity, so one stacked frame draws every trace of a card.
+    """
+    pieces = []
+    for name, frame in series.items():
+        value_column = (value_columns or {}).get(name, "value")
+        pieces.append(frame.rename(columns={value_column: "value"}).assign(metric=name))
+    return pd.concat(pieces, ignore_index=True)
 
 
 # --------------------------------------------------------------------- cards
+#
+# Every card below is a thin wrapper: pick the rows, hand them to a
+# `plot.*` primitive, correct the axis titles the primitive cannot know
+# (a column several artifacts declare with different units has no
+# context-free title), and serialize with `plot.figure_html`.  None of them
+# builds a `go.Figure` by hand except `_torsion_trace_plot_html`, which is
+# documented where it is defined.
 
 
-def _rmsd_overlay_html(series: dict[str, pd.DataFrame], bundle: _PlotlyBundle) -> str:
+def _rmsd_overlay_html(series: dict[str, pd.DataFrame], bundle: plot.PlotlyBundle) -> str:
     """One plot, one trace per RMSD selection, on a shared time axis.
 
     Replaces three near-identical single-trace cards: the whole point of the
     three RMSDs is to compare them, which three separate y-scales prevent.
     """
-    import plotly.graph_objects as go
-
     if not series:
         return _missing_html("No RMSD series found.")
-    figure = go.Figure()
-    for name, dataframe in series.items():
-        figure.add_trace(go.Scatter(x=dataframe["time_ps"], y=dataframe[name], mode="lines", name=name))
-    figure.update_layout(
-        title="RMSD",
-        xaxis_title="Time (ps)",
-        yaxis_title="RMSD (Å)",
-        height=380,
-        **_LAYOUT,
+    figure = plot.timeseries(_tidy(series), title="RMSD")
+    figure.update_yaxes(
+        title_text=_titled("RMSD", _shared_metric_unit(dat_type for _name, dat_type, _block in _RMSD_SERIES))
     )
-    return _figure_html(figure, bundle)
+    return plot.figure_html(figure, bundle)
 
 
-def _block_convergence_html(blocks: dict[str, pd.DataFrame], bundle: _PlotlyBundle) -> str:
+def _block_convergence_html(blocks: dict[str, pd.DataFrame], bundle: plot.PlotlyBundle) -> str:
     """Error-bar plot of per-block means, one trace per metric.
 
-    Replaces three block-summary tables.  ``x`` is the block midpoint in frames,
-    ``y`` is ``block_mean``, and the whiskers are the half-width of the
-    Student-t interval carried in ``ci_low``/``ci_high``.  A drifting series
+    Replaces three block-summary tables.  ``x`` is the block **midpoint in
+    frames**, ``y`` is ``block_mean``, and the whiskers are the half-width of
+    the Student-t interval carried in ``ci_low``/``ci_high``.  A drifting series
     shows up here as a trend across blocks; a converged one does not.
-    """
-    import plotly.graph_objects as go
 
+    The midpoint, rather than the ordinal ``block_index``, is what puts
+    convergence on the trajectory's own scale: it answers *when* a series
+    drifted, and it keeps several metrics comparable when their block counts
+    differ.  ``plot.errorbars`` plots an existing column, so the midpoint is
+    derived here; the generic per-artifact plotter in
+    :mod:`amberscope.analysis.plot` falls back to ``block_index`` because it
+    cannot assume the frame columns are present.
+    """
     if not blocks:
         return _missing_html("No block summaries found.")
-    figure = go.Figure()
-    drew = False
-    for name, dataframe in blocks.items():
-        required = {"block_start_frame", "block_end_frame", "block_mean"}
-        if not required.issubset(dataframe.columns):
-            continue
-        midpoints = 0.5 * (dataframe["block_start_frame"].astype(float) + dataframe["block_end_frame"].astype(float))
-        if {"ci_low", "ci_high"}.issubset(dataframe.columns):
-            half_width = 0.5 * (dataframe["ci_high"].astype(float) - dataframe["ci_low"].astype(float))
-            error_y = dict(type="data", array=half_width.to_numpy(), visible=True)
-        else:
-            error_y = None
-        figure.add_trace(
-            go.Scatter(
-                x=midpoints,
-                y=dataframe["block_mean"].astype(float),
-                error_y=error_y,
-                mode="markers+lines",
-                name=name,
-            )
-        )
-        drew = True
-    if not drew:
+    required = {"block_start_frame", "block_end_frame", "block_mean"}
+    usable = {name: frame for name, frame in blocks.items() if required.issubset(frame.columns)}
+    if not usable:
         return _missing_html("Block summaries carried no per-block columns.")
-    figure.update_layout(
-        title="Block convergence",
-        xaxis_title="Block midpoint (frame)",
-        yaxis_title="Block mean (Å)",
-        height=380,
-        **_LAYOUT,
+    stacked = pd.concat(
+        [
+            frame.assign(
+                series=name,
+                block_midpoint_frame=0.5
+                * (frame["block_start_frame"].astype(float) + frame["block_end_frame"].astype(float)),
+            )
+            for name, frame in usable.items()
+        ],
+        ignore_index=True,
     )
-    return _figure_html(figure, bundle)
+    figure = plot.errorbars(
+        stacked, x="block_midpoint_frame", y="block_mean", overlay="series", title="Block convergence"
+    )
+    figure.update_xaxes(title_text="Block midpoint (frame)")
+    figure.update_yaxes(
+        title_text=_titled(
+            "Block mean",
+            _shared_column_unit((block_type for _name, _dat, block_type in _RMSD_SERIES), "block_mean"),
+        )
+    )
+    return plot.figure_html(figure, bundle)
 
 
 def _rmsf_html(
     rmsf: Optional[pd.DataFrame],
     rmsf_blocks: Optional[pd.DataFrame],
-    bundle: _PlotlyBundle,
+    bundle: plot.PlotlyBundle,
 ) -> str:
     """Per-residue RMSF bars in sequence order, with block-derived whiskers.
 
@@ -263,15 +276,16 @@ def _rmsf_html(
     scrambles the sequence, which is the axis that makes a flexible loop legible
     as a *contiguous region* rather than a set of unrelated tall bars.
     """
-    import plotly.graph_objects as go
-
-    if rmsf is None or "rmsf_angstrom" not in rmsf.columns or "resid" not in rmsf.columns:
+    if rmsf is None or not {"resid", "rmsf_angstrom"}.issubset(rmsf.columns):
         return _missing_html("Binding-site RMSF file not found.")
 
     plot_df = rmsf.sort_values("resid").copy()
-    plot_df["residue_label"] = plot_df["resname"].astype(str) + " " + plot_df["resid"].astype(str)
+    if "resname" in plot_df.columns:
+        plot_df["residue_label"] = plot_df["resname"].astype(str) + " " + plot_df["resid"].astype(str)
+    else:
+        plot_df["residue_label"] = plot_df["resid"].astype(str)
 
-    error_y = None
+    error_column: Optional[str] = None
     if rmsf_blocks is not None and {"resid", "ci_low", "ci_high"}.issubset(rmsf_blocks.columns):
         half_width = (
             rmsf_blocks.assign(_half=0.5 * (rmsf_blocks["ci_high"].astype(float) - rmsf_blocks["ci_low"].astype(float)))
@@ -280,113 +294,82 @@ def _rmsf_html(
         )
         aligned = plot_df["resid"].map(half_width)
         if aligned.notna().any():
-            error_y = dict(type="data", array=aligned.fillna(0.0).to_numpy(), visible=True)
+            plot_df["_half_width"] = aligned.fillna(0.0)
+            error_column = "_half_width"
 
-    figure = go.Figure(
-        go.Bar(
-            x=plot_df["residue_label"],
-            y=plot_df["rmsf_angstrom"].astype(float),
-            error_y=error_y,
-            name="RMSF",
-        )
+    figure = plot.bars(
+        plot_df,
+        x="residue_label",
+        y="rmsf_angstrom",
+        error=error_column,
+        orientation="v",
+        title=label_for(BindingSiteRMSFCSVFile, default="Binding-site RMSF"),
     )
-    figure.update_layout(
-        title=_label_for(BindingSiteRMSFCSVFile, default="Binding-site RMSF"),
-        xaxis_title="Residue (sequence order)",
-        yaxis_title="RMSF (Å)",
-        height=380,
-        **_LAYOUT,
-    )
-    figure.update_xaxes(type="category")
-    return _figure_html(figure, bundle)
+    # `residue_label` is built here, so no schema declares it; the sequence axis
+    # it stands for is `resid`, which does.
+    figure.update_xaxes(title_text=axis_title_for(BindingSiteRMSFCSVFile, "resid", default="Residue"))
+    return plot.figure_html(figure, bundle)
 
 
-def _interaction_counts_html(counts: dict[str, pd.DataFrame], bundle: _PlotlyBundle) -> str:
+def _interaction_counts_html(counts: dict[str, pd.DataFrame], bundle: plot.PlotlyBundle) -> str:
     """The plot issue #7 is really asking for: interaction counts over time.
 
     Every trace is densified against the trial's frame axis, so a frame with no
     interaction of a given kind plots at ``0`` rather than being skipped.  This
     is the card that replaces "a plot of hbond acceptor id".
     """
-    import plotly.graph_objects as go
-
     drawn = {name: dataframe for name, dataframe in counts.items() if dataframe is not None and not dataframe.empty}
     if not drawn:
         return _missing_html("No protein-ligand interaction tables found.")
-    figure = go.Figure()
-    for name, dataframe in drawn.items():
-        x_col = "time_ps" if "time_ps" in dataframe.columns else "frame"
-        figure.add_trace(go.Scatter(x=dataframe[x_col], y=dataframe[name], mode="lines", name=name))
-    figure.update_layout(
+    figure = plot.timeseries(
+        _tidy(drawn, value_columns={name: name for name in drawn}),
         title="Protein-ligand interaction counts",
-        xaxis_title="Time (ps)",
-        yaxis_title="Interactions (count)",
-        height=380,
-        **_LAYOUT,
     )
-    return _figure_html(figure, bundle)
+    figure.update_yaxes(
+        title_text=_titled(
+            "Interactions", _shared_metric_unit(artifact_type for _name, artifact_type in _INTERACTION_SERIES)
+        )
+    )
+    return plot.figure_html(figure, bundle)
 
 
-def _contact_occupancy_html(summary: Optional[pd.DataFrame], bundle: _PlotlyBundle, *, top_n: int) -> str:
+def _contact_occupancy_html(summary: Optional[pd.DataFrame], bundle: plot.PlotlyBundle, *, top_n: int) -> str:
     """Ranked horizontal bar of contact occupancy."""
-    import plotly.express as px
-
     if summary is None or not {"contact_label", "occupancy_percent"}.issubset(summary.columns):
         return _missing_html("Contact frequency summary file not found.")
-    plot_df = summary.head(top_n)
-    figure = px.bar(plot_df, x="occupancy_percent", y="contact_label", orientation="h")
-    figure.update_layout(
-        title="Contact occupancy",
-        xaxis_title="Occupancy (%)",
-        yaxis_title="Contact",
-        height=max(380, 28 * len(plot_df) + 120),
-        yaxis={"categoryorder": "total ascending"},
-        **_LAYOUT,
-    )
-    return _figure_html(figure, bundle)
+    # `plot.bars` preserves row order, so the ranking is expressed as a sort
+    # rather than as a plotly `categoryorder`.
+    ranked = summary.sort_values("occupancy_percent", ascending=True).tail(top_n)
+    figure = plot.bars(ranked, x="occupancy_percent", y="contact_label", orientation="h", title="Contact occupancy")
+    return plot.figure_html(figure, bundle)
 
 
-def _contact_stability_html(blocks: Optional[pd.DataFrame], bundle: _PlotlyBundle, *, top_n: int) -> str:
+def _contact_stability_html(blocks: Optional[pd.DataFrame], bundle: plot.PlotlyBundle, *, top_n: int) -> str:
     """Heatmap of per-block contact occupancy: contact x block, colored by mean.
 
     Replaces the contact block-summary table.  A contact that is present early
     and gone late reads instantly here and not at all in a table of numbers.
     """
-    import plotly.express as px
-
     required = {"contact_label", "block_index", "block_mean"}
     if blocks is None or not required.issubset(blocks.columns):
         return _missing_html("Contact frequency block summary not found.")
-
-    pivot = blocks.pivot_table(
+    ranked = blocks.groupby("contact_label")["block_mean"].mean().sort_values(ascending=False).head(top_n)
+    if ranked.empty:
+        return _missing_html("Contact frequency block summary carried no blocks.")
+    selected = blocks[blocks["contact_label"].isin(ranked.index)]
+    figure = plot.heatmap(
+        selected,
         index="contact_label",
         columns="block_index",
         values="block_mean",
-        aggfunc="mean",
-    )
-    if pivot.empty:
-        return _missing_html("Contact frequency block summary carried no blocks.")
-    pivot = pivot.loc[pivot.mean(axis=1).sort_values(ascending=False).index[:top_n]]
-    figure = px.imshow(
-        pivot,
-        aspect="auto",
-        origin="lower",
-        color_continuous_scale="Blues",
+        title="Contact occupancy stability",
         zmin=0.0,
         zmax=1.0,
     )
-    figure.update_layout(
-        title="Contact occupancy stability",
-        xaxis_title="Block index",
-        yaxis_title="Contact",
-        height=max(380, 24 * len(pivot) + 140),
-        coloraxis_colorbar=dict(title="Occupancy"),
-        **_LAYOUT,
-    )
-    return _figure_html(figure, bundle)
+    return plot.figure_html(figure, bundle)
 
 
-def _hbond_geometry_html(hbonds: Optional[pd.DataFrame], bundle: _PlotlyBundle) -> str:
+def _hbond_geometry_html(hbonds: Optional[pd.DataFrame], bundle: plot.PlotlyBundle) -> str:
     """2D histogram of H-bond distance against angle.
 
     This is the per-event "specifics" the deleted 50-row table was gesturing at,
@@ -394,47 +377,32 @@ def _hbond_geometry_html(hbonds: Optional[pd.DataFrame], bundle: _PlotlyBundle) 
     donor-acceptor pairs; see the plan's open question about splitting it
     per-interaction.
     """
-    import plotly.express as px
-
     if hbonds is None or not {"distance_angstrom", "angle_deg"}.issubset(hbonds.columns):
         return _missing_html("Protein-ligand hydrogen-bond file not found.")
-    figure = px.density_heatmap(
-        hbonds,
-        x="distance_angstrom",
-        y="angle_deg",
-        nbinsx=40,
-        nbinsy=40,
-        color_continuous_scale="Blues",
-    )
-    figure.update_layout(
-        title="Hydrogen-bond geometry",
-        xaxis_title="Donor-acceptor distance (Å)",
-        yaxis_title="Donor-H-acceptor angle (deg)",
-        height=380,
-        **_LAYOUT,
-    )
-    return _figure_html(figure, bundle)
+    figure = plot.joint_distribution(hbonds, "distance_angstrom", "angle_deg", bins=40, title="Hydrogen-bond geometry")
+    # Both column names are declared by more than one artifact with different
+    # units, so the primitive has no context-free title for them; this is the
+    # only place that knows the rows came from the H-bond table.
+    figure.update_xaxes(title_text=axis_title_for(ProteinLigandHBondCSVFile, "distance_angstrom"))
+    figure.update_yaxes(title_text=axis_title_for(ProteinLigandHBondCSVFile, "angle_deg"))
+    return plot.figure_html(figure, bundle)
 
 
-def _watpocket_html(watpocket: Optional[pd.DataFrame], bundle: _PlotlyBundle) -> str:
+def _watpocket_html(watpocket: Optional[pd.DataFrame], bundle: plot.PlotlyBundle) -> str:
     """Pocket water count over time -- against ``time_ps`` now that it exists."""
-    import plotly.graph_objects as go
-
     if watpocket is None:
         return _missing_html("WatPocket CSV not found.")
     count_col = next((name for name in _WATPOCKET_COUNT_COLUMNS if name in watpocket.columns), None)
     if count_col is None:
         return _missing_html("WatPocket CSV carried no water-count column.")
-    x_col = "time_ps" if "time_ps" in watpocket.columns else "frame"
-    figure = go.Figure(go.Scatter(x=watpocket[x_col], y=watpocket[count_col], mode="lines", name="water_count"))
-    figure.update_layout(
-        title=_label_for(WatpocketCSVFile, default="Pocket water count"),
-        xaxis_title="Time (ps)" if x_col == "time_ps" else "Frame",
-        yaxis_title=_axis_title(WatpocketCSVFile, default="Water count (count)"),
-        height=380,
-        **_LAYOUT,
+    figure = plot.timeseries(
+        _tidy(
+            {_primary_metric_name(WatpocketCSVFile): watpocket},
+            value_columns={_primary_metric_name(WatpocketCSVFile): count_col},
+        ),
+        title=label_for(WatpocketCSVFile, default="Pocket water count"),
     )
-    return _figure_html(figure, bundle)
+    return plot.figure_html(figure, bundle)
 
 
 def _torsion_density_plot_html(
@@ -442,32 +410,42 @@ def _torsion_density_plot_html(
     *,
     title: str,
     bin_width_deg: float = 5.0,
-    bundle: _PlotlyBundle,
+    bundle: Optional[plot.PlotlyBundle] = None,
 ) -> str:
     """Render a normalized torsion-density curve over the full dihedral range."""
-    import plotly.express as px
-
     nbins = max(int(np.ceil(360.0 / bin_width_deg)), 1)
-    hist, edges = np.histogram(dataframe["angle_deg"], bins=nbins, range=(-180.0, 180.0), density=True)
-    centers = 0.5 * (edges[:-1] + edges[1:])
-    plot_df = pd.DataFrame({"angle_deg": centers, "density": hist})
-    fig = px.line(plot_df, x="angle_deg", y="density", title=title, height=300)
-    fig.update_layout(showlegend=False, **_LAYOUT)
-    fig.update_xaxes(title_text="Dihedral angle (deg)", range=[-180.0, 180.0])
-    fig.update_yaxes(title_text="Normalized density")
-    return _figure_html(fig, bundle)
+    figure = plot.distribution(
+        dataframe,
+        "angle_deg",
+        bins=nbins,
+        range=(-180.0, 180.0),
+        density=True,
+        title=title,
+    )
+    figure.update_layout(height=_PANEL_HEIGHT)
+    figure.update_xaxes(title_text=axis_title_for(LigandRotatableBondDihedralsCSVFile, "angle_deg"))
+    return plot.figure_html(figure, bundle)
 
 
 def _torsion_trace_plot_html(
     dataframe: pd.DataFrame,
     *,
     title: str,
-    bundle: _PlotlyBundle,
+    bundle: Optional[plot.PlotlyBundle] = None,
 ) -> str:
     """Render the torsion angle against time.
 
     The marginal density alone cannot distinguish "the torsion hopped between
     two rotamers" from "it sat between them"; this trace can.
+
+    This is the one card that is **not** expressed through a ``plot.*``
+    primitive.  :func:`amberscope.analysis.plot.timeseries` draws
+    ``mode="lines"`` with no way to ask for markers, and a wrapped dihedral
+    drawn as a line gets a spurious full-height stroke every time it crosses the
+    +-180 discontinuity -- which is precisely the rotamer transition the panel
+    exists to show.  ``plot.py`` works around the same gap the same way, inside
+    its private ``_torsion_plots``.  Layout, axis titles and rendering still come
+    from the public layer.
     """
     import plotly.graph_objects as go
 
@@ -477,14 +455,14 @@ def _torsion_trace_plot_html(
     )
     figure.update_layout(
         title=title,
-        xaxis_title="Time (ps)" if x_col == "time_ps" else "Frame",
-        yaxis_title="Dihedral angle (deg)",
-        height=300,
+        xaxis_title=axis_title_for(LigandRotatableBondDihedralsCSVFile, x_col),
+        yaxis_title=axis_title_for(LigandRotatableBondDihedralsCSVFile, "angle_deg"),
+        height=_PANEL_HEIGHT,
         showlegend=False,
-        **_LAYOUT,
+        **plot.LAYOUT,
     )
     figure.update_yaxes(range=[-180.0, 180.0])
-    return _figure_html(figure, bundle)
+    return plot.figure_html(figure, bundle)
 
 
 @worknodehelper(
@@ -625,7 +603,7 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
         self,
         torsions: Optional[pd.DataFrame],
         diagrams: Optional[pd.DataFrame],
-        bundle: _PlotlyBundle,
+        bundle: plot.PlotlyBundle,
     ) -> str:
         """One panel per torsion: structure diagram, density, and angle vs time."""
         if torsions is None or "torsion_label" not in torsions.columns:
@@ -711,18 +689,25 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
             raise ValueError(err_msg)
 
         # ------------------------------------------------------------- load
+        # Every read goes through `amberscope.analysis.load.read_table`, which
+        # dispatches on the artifact's declared dialect: the report no longer
+        # owns a `.dat` parser and a `.csv` parser that could disagree with the
+        # collector's.
         rmsd_series = {
             name: dataframe
             for name, dat_type, _block_type in _RMSD_SERIES
-            if (dataframe := _read_dat(paths[dat_type.__name__], name)) is not None
+            if (dataframe := _read_artifact_table(paths[dat_type.__name__], dat_type)) is not None
         }
         rmsd_blocks = {
             name: dataframe
             for name, _dat_type, block_type in _RMSD_SERIES
-            if (dataframe := _read_csv(paths[block_type.__name__])) is not None
+            if (dataframe := _read_artifact_table(paths[block_type.__name__], block_type)) is not None
         }
-        interactions = {name: _read_csv(paths[artifact_type.__name__]) for name, artifact_type in _INTERACTION_SERIES}
-        watpocket_df = _read_csv(paths["WatpocketCSVFile"])
+        interactions = {
+            name: _read_artifact_table(paths[artifact_type.__name__], artifact_type)
+            for name, artifact_type in _INTERACTION_SERIES
+        }
+        watpocket_df = _read_artifact_table(paths["WatpocketCSVFile"], WatpocketCSVFile)
 
         # The frame axis: densified counts are what make a frame with no
         # interaction plot at 0 instead of disappearing from the series.
@@ -742,15 +727,23 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
         counts = {name: densify_counts(events, name=name, index=axis) for name, events in interactions.items()}
 
         # -------------------------------------------------------------- draw
-        bundle = _PlotlyBundle()
+        # `"cdn"`, deliberately: the per-system report is written beside its raw
+        # CSVs and is normally read with a network available, so it links the
+        # library rather than embedding ~3 MB of it in every one of the reports
+        # an injected run produces. `ScopeTrialReport` -- one document for a whole
+        # run, meant to travel on its own -- uses `BUNDLE_INLINE` instead. The two
+        # are not unified on purpose.
+        bundle = plot.PlotlyBundle(plot.BUNDLE_CDN)
         cards: list[tuple[str, str, bool]] = [
             ("RMSD", _rmsd_overlay_html(rmsd_series, bundle), False),
             ("RMSD Block Convergence", _block_convergence_html(rmsd_blocks, bundle), False),
             (
                 "Binding Site RMSF",
                 _rmsf_html(
-                    _read_csv(paths["BindingSiteRMSFCSVFile"]),
-                    _read_csv(paths["BindingSiteRMSFBlockSummaryCSVFile"]),
+                    _read_artifact_table(paths["BindingSiteRMSFCSVFile"], BindingSiteRMSFCSVFile),
+                    _read_artifact_table(
+                        paths["BindingSiteRMSFBlockSummaryCSVFile"], BindingSiteRMSFBlockSummaryCSVFile
+                    ),
                     bundle,
                 ),
                 True,
@@ -759,14 +752,20 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
             (
                 "Contact Occupancy",
                 _contact_occupancy_html(
-                    _read_csv(paths["ContactFrequencySummaryCSVFile"]), bundle, top_n=self.top_n_contacts
+                    _read_artifact_table(paths["ContactFrequencySummaryCSVFile"], ContactFrequencySummaryCSVFile),
+                    bundle,
+                    top_n=self.top_n_contacts,
                 ),
                 False,
             ),
             (
                 "Contact Occupancy Stability",
                 _contact_stability_html(
-                    _read_csv(paths["ContactFrequencyBlockSummaryCSVFile"]), bundle, top_n=self.top_n_contacts
+                    _read_artifact_table(
+                        paths["ContactFrequencyBlockSummaryCSVFile"], ContactFrequencyBlockSummaryCSVFile
+                    ),
+                    bundle,
+                    top_n=self.top_n_contacts,
                 ),
                 False,
             ),
@@ -794,8 +793,13 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
             (
                 "Ligand Rotatable-Bond Dihedrals",
                 self._torsion_panels_html(
-                    _read_csv(paths["LigandRotatableBondDihedralsCSVFile"]),
-                    _read_csv(paths["LigandRotatableBondDihedralDiagramsCSVFile"]),
+                    _read_artifact_table(
+                        paths["LigandRotatableBondDihedralsCSVFile"], LigandRotatableBondDihedralsCSVFile
+                    ),
+                    _read_artifact_table(
+                        paths["LigandRotatableBondDihedralDiagramsCSVFile"],
+                        LigandRotatableBondDihedralDiagramsCSVFile,
+                    ),
                     bundle,
                 ),
                 True,
