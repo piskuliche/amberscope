@@ -12,8 +12,10 @@ It has two layers you will use directly:
   figure.
 
 Both read from `amberscope.analysis.schema.SCHEMAS`, the single declaration of what each output
-contains. See the [analysis output contract](../../amberscope_codebase-docs/analysis-output-contract.md)
-for the rules producers follow.
+contains. The rules producers follow are specified in
+`amberscope_codebase-docs/analysis-output-contract.md`, which lives in the wrapper amberform
+repository rather than in this one; {doc}`extension-points` summarises the parts you need when
+adding an analysis worknode.
 
 ## The problem this solves
 

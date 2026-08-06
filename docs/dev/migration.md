@@ -259,6 +259,6 @@ pipeline.launch()  # Only basic analysis, no report
 
 ## See also
 
-- {doc}`injection` -- explain the injector and `ScopeStateSlice`
-- {doc}`quickstart` -- get started with amberscope
+- **User Guide** > `injection` -- explains the injector and `ScopeStateSlice`
+- **User Guide** > `quickstart` -- get started with amberscope
 - {doc}`worknodes` and {doc}`artifacts` -- complete reference

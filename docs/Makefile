@@ -1,20 +1,33 @@
-# Minimal makefile for Sphinx documentation
-#
+# Dispatcher makefile for the three amberscope Sphinx guides (user, admin, dev).
+# Each guide is its own Sphinx project with its own conf.py; this just fans a few
+# convenience targets out to `sphinx-build` per guide. CI calls `sphinx-build`
+# directly and does not use this file.
 
-# You can set these variables from the command line, and also
-# from the environment for the first two.
-SPHINXOPTS    ?=
-SPHINXBUILD   ?= sphinx-build
-SOURCEDIR     = source
-BUILDDIR      = build
+SPHINXOPTS  ?=
+SPHINXBUILD ?= sphinx-build
+BUILDDIR    = build
+GUIDES      = user admin dev
 
-# Put it first so that "make" without argument is like "make help".
+.PHONY: help user admin dev all clean
+
 help:
-	@$(SPHINXBUILD) -M help "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
+	@echo "Targets:"
+	@echo "  make user   - build the User Guide only (does not import amberscope)"
+	@echo "  make admin  - build the Admin Guide only (does not import amberscope)"
+	@echo "  make dev    - build the Dev Guide (imports amberscope; heavier build)"
+	@echo "  make all    - build all three guides"
+	@echo "  make clean  - remove docs/build/"
 
-.PHONY: help Makefile
+user:
+	$(SPHINXBUILD) -b html user "$(BUILDDIR)/user" $(SPHINXOPTS)
 
-# Catch-all target; route all unknown targets to Sphinx using the new
-# "make mode" option.  $(O) is meant as a shortcut for $(SPHINXOPTS).
-%: Makefile
-	@$(SPHINXBUILD) -M $@ "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
+admin:
+	$(SPHINXBUILD) -b html admin "$(BUILDDIR)/admin" $(SPHINXOPTS)
+
+dev:
+	$(SPHINXBUILD) -b html dev "$(BUILDDIR)/dev" $(SPHINXOPTS)
+
+all: user admin dev
+
+clean:
+	rm -rf "$(BUILDDIR)"

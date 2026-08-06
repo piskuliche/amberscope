@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>amberscope documentation</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 4rem auto; padding: 0 1rem;
+         line-height: 1.6; color: #222; }
+  h1 { font-size: 1.4rem; margin-bottom: .25rem; }
+  .sub { color: #555; margin-top: 0; }
+  ul { list-style: none; padding: 0; margin-top: 2rem; }
+  li { margin: 1rem 0; padding: 1rem; border: 1px solid #ddd; border-radius: 6px; }
+  a { font-size: 1.1rem; font-weight: 600; text-decoration: none; color: #0b5fff; }
+  p { margin: .3rem 0 0; color: #555; font-size: .92rem; }
+  footer { margin-top: 3rem; color: #888; font-size: .85rem; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #ddd; background: #16181d; }
+    .sub, p { color: #a0a4ad; }
+    li { border-color: #333; }
+    a { color: #6ea8ff; }
+    footer { color: #777; }
+  }
+</style>
+<h1>amberscope documentation</h1>
+<p class="sub">Trajectory analysis worknodes, artifacts, and flows built on top of amberstudio.</p>
+<ul>
+  <li><a href="user/index.html">User Guide</a>
+      <p>Quickstart, attaching analysis to a workflow with <code>inject_analysis</code>, and the preset
+         analysis flows.</p></li>
+  <li><a href="admin/index.html">Admin Guide</a>
+      <p>Installing amberscope and its extras, the test-suite environment gates, and how these
+         docs are built and published.</p></li>
+  <li><a href="dev/index.html">Developer Guide</a>
+      <p>Architecture, the analysis output contract, the <code>load</code>/<code>plot</code> API,
+         and how to add a new analysis worknode.</p></li>
+</ul>
+<footer>Each guide is a separate Sphinx project. Built from <code>docs/{user,admin,dev}</code>.</footer>

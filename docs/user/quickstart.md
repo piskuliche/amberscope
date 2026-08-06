@@ -104,6 +104,6 @@ Mind these invariants when designing your analysis:
 ## Next steps
 
 - {doc}`injection` -- deep dive into `ScopeStateSlice`, `AnalysisSpec` presets, and the wiring rules
-- {doc}`worknodes` -- all available worknodes and their input/output contracts
-- {doc}`artifacts` -- artifact class reference
+- **Dev Guide** > `worknodes` -- all available worknodes and their input/output contracts
+- **Dev Guide** > `artifacts` -- artifact class reference
 - {doc}`flows` -- preset flows and how to list them

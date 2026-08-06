@@ -58,10 +58,23 @@ pages:
   stage: deploy
   image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-$BASE_LAYER
   script:
+    # The docs are three separate Sphinx projects, one per audience. `user` and
+    # `admin` deliberately do not import amberscope, so only `dev` needs the
+    # package itself installed -- but installing the whole thing once is simpler
+    # than juggling two environments, and the `docs` extra covers all three.
     - uv venv
     - source .venv/bin/activate
-    - uv pip install -r docs/source/requirements.txt
-    - sphinx-build -b html -W --keep-going docs/source public
+    - uv pip install -e ".[docs]"
+    # automodapi regenerates docs/dev/api on every build; leftovers from a
+    # previous run become orphaned pages, which -W then treats as errors.
+    - rm -rf docs/dev/api
+    # Build `dev` first: it is the heavy guide, so a real error surfaces fastest.
+    # -W is what enforces the cross-guide rule -- a `{doc}` pointing into another
+    # guide cannot resolve in an isolated build and must be plain bold text.
+    - for guide in dev admin user; do
+        sphinx-build -b html -W --keep-going "docs/$guide" "public/$guide";
+      done
+    - cp docs/_landing/index.html public/index.html
   artifacts:
     paths:
       - public

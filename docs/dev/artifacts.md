@@ -182,4 +182,4 @@ An `amberstudio` installation that still defines `ProteinLigandContacts` et al. 
 ## See also
 
 - {doc}`worknodes` -- which worknodes produce/consume which artifacts
-- {doc}`flows` -- preset flows and how to list them
+- **User Guide** > `flows` -- preset flows and how to list them
