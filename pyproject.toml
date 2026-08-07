@@ -36,6 +36,10 @@ dependencies = [
     # contactsummary,report}.py; previously survived only transitively via
     # MDAnalysis.
     "pandas",
+    # Imported at module scope by analysis/rem.py (the vendored REMD walker-diffusion
+    # numerics). Same situation pandas was in: it only survived transitively via
+    # pandas/MDAnalysis, which is not a dependency amberscope declares.
+    "numpy",
 ]
 
 [project.optional-dependencies]

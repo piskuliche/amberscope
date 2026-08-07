@@ -21,6 +21,10 @@ layers, each built on the one above it:
     their own styling can stop at the figure.
 :mod:`~amberscope.analysis.manifest`
     Describing, for consumers that are not Python.
+:mod:`~amberscope.analysis.rem`
+    Replica-exchange walker-diffusion numerics, vendored from REMAnalysis.  Sits apart from
+    the four layers above: its axis is the *exchange attempt*, not the MD frame, so nothing
+    it produces flows through ``read_series`` or the trial collector.
 
 The internal consumers read from here rather than re-deriving:
 :class:`~amberscope.worknodes.trialcollect.ScopeTrialCollector` for metrics and
@@ -35,7 +39,7 @@ Examples
 >>> plot.timeseries(series).write_image("hbonds.png")
 """
 
-from . import load, manifest, plot
+from . import load, manifest, plot, rem
 from .frames import (
     DAT_VALUE_COLUMN,
     FRAME_COLUMNS,
@@ -111,6 +115,7 @@ __all__ = (
     "load",
     "manifest",
     "plot",
+    "rem",
     # -- schema: what an output contains
     "AnalysisSchema",
     "Column",

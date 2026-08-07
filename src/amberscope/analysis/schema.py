@@ -185,6 +185,13 @@ UNIT_VOCABULARY: frozenset[str] = frozenset(
         "fraction",
         "percent",
         "kcal_per_mol",
+        # Rate constants from the replica-exchange analyses (`analysis/rem.py`). A
+        # first-order rate is 1/time, which none of the units above can express.
+        # `per_attempt` is the default: `exchange_flux(exchange_interval=1.0)` reports
+        # per exchange attempt, and only a caller who knows the physical interval can
+        # ask for `per_ps`.
+        "per_attempt",
+        "per_ps",
     }
 )
 

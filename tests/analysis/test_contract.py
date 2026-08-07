@@ -54,6 +54,11 @@ TIME_SCOPES = frozenset({ROW_SCOPE_FRAME, ROW_SCOPE_EVENT})
 
 #: ``column_name_suffix -> required unit``.  A column that advertises its unit in
 #: its name must not contradict itself in its declaration.
+#:
+#: Matched **longest suffix first** (see :func:`_required_unit`), because the rate
+#: units added for the replica-exchange analyses are extensions of existing ones:
+#: ``k_up_per_ps`` ends in both ``_per_ps`` and ``_ps``, and only the longer one is
+#: the real claim.
 UNIT_SUFFIXES: dict[str, str] = {
     "_angstrom": "angstrom",
     "_deg": "deg",
@@ -62,7 +67,18 @@ UNIT_SUFFIXES: dict[str, str] = {
     "_count": "count",
     "_fraction": "fraction",
     "_percent": "percent",
+    "_per_attempt": "per_attempt",
+    "_per_ps": "per_ps",
 }
+
+
+def _required_unit(column_name: str) -> str | None:
+    """Return the unit ``column_name``'s suffix claims, or ``None`` if it claims none."""
+    for suffix in sorted(UNIT_SUFFIXES, key=len, reverse=True):
+        if column_name.endswith(suffix):
+            return UNIT_SUFFIXES[suffix]
+    return None
+
 
 #: Parametrization over the whole registry, named by artifact class.
 SCHEMA_CASES = sorted(SCHEMAS.items(), key=lambda item: item[0].__name__)
@@ -107,12 +123,12 @@ def test_every_declared_unit_is_in_the_vocabulary(artifact_type: type, schema: A
 def test_unit_suffixed_column_names_agree_with_their_declared_unit(artifact_type: type, schema: AnalysisSchema) -> None:
     """Contract rule 4: ``distance_angstrom`` may not declare ``deg``."""
     for column in schema.columns:
-        for suffix, unit in UNIT_SUFFIXES.items():
-            if column.name.endswith(suffix):
-                assert column.unit == unit, (
-                    f"{artifact_type.__name__}.{column.name} ends in {suffix!r} "
-                    f"but declares unit {column.unit!r} instead of {unit!r}"
-                )
+        unit = _required_unit(column.name)
+        if unit is None:
+            continue
+        assert column.unit == unit, (
+            f"{artifact_type.__name__}.{column.name} claims unit {unit!r} in its name but declares {column.unit!r}"
+        )
 
 
 @pytest.mark.parametrize(("artifact_type", "schema"), SCHEMA_CASES, ids=SCHEMA_IDS)
