@@ -56,16 +56,23 @@ jobs:
           fetch-depth: 0 # hatch-vcs derives the package version from git tags
 
       # amberscope depends on amberstudio, which is not on PyPI. Install it from
-      # source. ATTMOS/amberstudio is private, so this needs a token with read
-      # access; AMBERSTUDIO_READ_TOKEN should be a fine-grained PAT or a GitHub App
-      # token scoped to that repository.
+      # source. ATTMOS/amberstudio is private, so this needs read credentials:
+      # AMBERSTUDIO_READ_KEY is the private half of a read-only deploy key on that
+      # repository. A deploy key rather than a PAT because it never expires, is
+      # scoped to exactly one repo, and is not tied to an individual's account --
+      # the same pattern the mirror workflow already uses for its SSH keys.
+      #
+      # `ssh-key` makes checkout clone over SSH instead of HTTPS; it installs the
+      # key, sets core.sshCommand for this checkout only, and tears both down in
+      # post-job cleanup. GitHub's host keys are built into the action, so the
+      # default ssh-strict verification works with no extra known_hosts setup.
       - name: Checkout amberstudio
         uses: actions/checkout@v4
         with:
           repository: ATTMOS/amberstudio
           ref: main
           path: .amberstudio
-          token: ${{ secrets.AMBERSTUDIO_READ_TOKEN }}
+          ssh-key: ${{ secrets.AMBERSTUDIO_READ_KEY }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
