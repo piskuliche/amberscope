@@ -1,0 +1,206 @@
+name: Documentation
+
+# Build the Sphinx docs and publish them to DocHub (the shared attmos-docs-private
+# S3 bucket behind CloudFront/Cognito). Mirrors amberstudio's docs-to-s3.yml.
+#
+#   push to main / workflow_dispatch -> rolling docs at  amberscope/dev/<guide>/
+#   tag <version>                    -> release docs at  amberscope/releases/amberscope-<ver>/<guide>/
+#                                       + register the docs version with DocHub
+#   pull_request                     -> build only (no deploy)
+#
+# Guides: `dev` is the real documentation (docs/dev/, and the only guide that
+# imports the package, for its `python/` API reference); `user` and `admin` are
+# prose and never import it.
+#
+# Why this workflow checks out amberstudio: amberscope depends on it, and it is
+# published only to a private GitLab package registry -- it is not on PyPI, so
+# `pip install amberscope` cannot resolve it here. Checking out the sibling repo
+# and installing it from source mirrors how the amberform worktrees already work
+# locally, and avoids putting registry credentials in a second CI system.
+#
+# GitLab Pages publishes the same guides minus the API reference (see
+# .gitlab-ci.yml); that job has no amberstudio and skips it deliberately.
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+*"
+  # Build-only on PRs that touch the docs or anything the dev guide autodocs, so
+  # PRs unrelated to docs don't pay for the heavy build. Pushes to main always
+  # republish, since a src change can alter the autodoc output.
+  pull_request:
+    paths:
+      - "docs/**"
+      - "src/**"
+      - "pyproject.toml"
+      - ".github/workflows/docs-to-s3.yml"
+  workflow_dispatch:
+
+# Serialize deploys so two close-together merges don't race the S3 sync; never cancel.
+concurrency:
+  group: docs-to-s3-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write # OIDC to assume the shared docs deploy role
+  contents: read
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout amberscope
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # hatch-vcs derives the package version from git tags
+
+      # amberscope depends on amberstudio, which is not on PyPI. Install it from
+      # source. ATTMOS/amberstudio is private, so this needs read credentials:
+      # AMBERSTUDIO_READ_KEY is the private half of a read-only deploy key on that
+      # repository. A deploy key rather than a PAT because it never expires, is
+      # scoped to exactly one repo, and is not tied to an individual's account --
+      # the same pattern the mirror workflow already uses for its SSH keys.
+      #
+      # `ssh-key` makes checkout clone over SSH instead of HTTPS; it installs the
+      # key, sets core.sshCommand for this checkout only, and tears both down in
+      # post-job cleanup. GitHub's host keys are built into the action, so the
+      # default ssh-strict verification works with no extra known_hosts setup.
+      #
+      # `dev`, not `main`: the analysis stack (ProteinLigandContacts and its
+      # artifacts) moved out of amberstudio into amberscope, and that removal has
+      # only landed on dev. An amberstudio that still defines those classes crashes
+      # at import next to amberscope, because ArtifactRegistry and
+      # WorkNodeRegistryMeta reject duplicate class names -- see the TODO on the
+      # amberstudio dependency in pyproject.toml. Move this back to a tag once
+      # amberstudio cuts a release containing the removal.
+      - name: Checkout amberstudio
+        uses: actions/checkout@v4
+        with:
+          repository: ATTMOS/amberstudio
+          ref: dev
+          path: .amberstudio
+          ssh-key: ${{ secrets.AMBERSTUDIO_READ_KEY }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # The dev guide autodocs the whole package (sphinx_automodapi), so the entire
+      # runtime stack must import: amberstudio first (it is the unresolvable
+      # dependency), then amberscope itself. `watpocket` stays out -- it is a
+      # genuinely optional extra and worknodes/watpocket.py guards its import.
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -e ./.amberstudio
+          pip install -e ".[docs]"
+
+      - name: Build guides
+        run: |
+          set -euo pipefail
+          # -W (warnings-as-errors) guards every guide against dangling
+          # cross-references, orphaned pages and malformed docstring markup. It is
+          # also what enforces the cross-guide rule: each guide is an independent
+          # Sphinx project, so a `{doc}` pointing into another one cannot resolve
+          # and must be written as plain bold text instead.
+          #
+          # `dev` needs its stale autosummary output removed first: automodapi
+          # regenerates docs/dev/api on each build, and leftovers from a previous
+          # run become orphaned-page warnings that -W would then treat as errors.
+          rm -rf docs/dev/api
+          for guide in dev admin user; do
+            sphinx-build -W -b html "docs/${guide}" "docs/build/${guide}"
+          done
+
+      - name: Configure AWS credentials via OIDC
+        if: github.event_name != 'pull_request' && github.repository == 'ATTMOS/amberscope'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DOCS_DEPLOY_ROLE }}
+          aws-region: us-east-1
+
+      - name: Compute deploy prefix
+        id: paths
+        if: github.event_name != 'pull_request' && github.repository == 'ATTMOS/amberscope'
+        env:
+          # Bind the ref name through env rather than interpolating it into the script.
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Only a real tag *push* publishes a release. A workflow_dispatch run --
+          # even on a tag ref -- publishes rolling dev docs, matching the documented
+          # behavior. amberscope tags are bare versions (`0.2.0`), matching the
+          # publish job in .gitlab-ci.yml which asserts the tag equals `hatch version`.
+          if [[ "${{ github.ref_type }}" == "tag" && "${{ github.event_name }}" == "push" ]]; then
+            VERSION_ID="$REF_NAME"
+            if [[ ! "$VERSION_ID" =~ ^[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
+              echo "::error::Unexpected tag '$VERSION_ID'; expected a bare version like '0.2.0'."
+              exit 1
+            fi
+            echo "prefix=amberscope/releases/amberscope-${VERSION_ID}" >> "$GITHUB_OUTPUT"
+          else
+            echo "prefix=amberscope/dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy docs to S3
+        id: s3-deploy
+        if: github.event_name != 'pull_request' && github.repository == 'ATTMOS/amberscope'
+        run: |
+          set -euo pipefail
+          BUCKET="${{ secrets.AWS_DOCS_PRIVATE_S3_BUCKET }}"
+          PREFIX="${{ steps.paths.outputs.prefix }}"
+          for guide in dev admin user; do
+            aws s3 sync "docs/build/${guide}" "s3://${BUCKET}/${PREFIX}/${guide}/" \
+              --delete --cache-control "max-age=300"
+          done
+
+      # Register the release with DocHub (tags only). Rolling dev docs are picked up
+      # by DocHub's rolling-version config and don't need registration.
+      - name: Register docs version with DocHub
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ATTMOS/amberscope' && steps.s3-deploy.outcome == 'success'
+        env:
+          DOCHUB_BASE_URL: ${{ vars.DOCHUB_BASE_URL }}
+          DOCHUB_DEPLOY_TOKEN: ${{ secrets.DOCHUB_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ github.ref_name }}"
+          VERSION_ID="${VERSION#*-}"
+          if [[ -z "${DOCHUB_BASE_URL:-}" || -z "${DOCHUB_DEPLOY_TOKEN:-}" ]]; then
+            echo "::error::DOCHUB_BASE_URL variable and DOCHUB_DEPLOY_TOKEN secret must be set"
+            exit 1
+          fi
+          curl -sf -X POST \
+            "${DOCHUB_BASE_URL}/api/deploy/register-version" \
+            -H "x-api-key: ${DOCHUB_DEPLOY_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "projectId": "amberscope",
+              "versionId": "'"${VERSION_ID}"'",
+              "label": "'"${VERSION_ID}"'",
+              "basePath": "/amberscope/releases/amberscope-'"${VERSION_ID}"'/",
+              "guides": [
+                { "guideId": "user",  "label": "User Guide",  "pathSuffix": "user/" },
+                { "guideId": "dev",   "label": "Dev Guide",   "pathSuffix": "dev/" },
+                { "guideId": "admin", "label": "Admin Guide", "pathSuffix": "admin/" }
+              ],
+              "markStable": false
+            }'
+
+      - name: Invalidate CloudFront
+        if: github.event_name != 'pull_request' && github.repository == 'ATTMOS/amberscope' && steps.s3-deploy.outcome == 'success'
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ secrets.AWS_CLOUDFRONT_DOCS_DISTRIBUTION_ID }}" \
+            --paths "/${{ steps.paths.outputs.prefix }}/*"
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Docs build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Trigger: ${{ github.event_name }} (${{ github.ref_name }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Guides: dev, admin, user" >> "$GITHUB_STEP_SUMMARY"

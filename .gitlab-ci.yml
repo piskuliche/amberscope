@@ -45,11 +45,14 @@ publish:
 
 # GitLab Pages docs site, served from the mirror at RutgersLBSR/amberscope.
 #
-# The docs are hand-written prose: conf.py loads autodoc/automodapi but no page
-# uses an autodoc directive, so Sphinx never imports amberscope. That means this
-# job needs neither amberstudio nor the private package registry -- only the
-# Sphinx toolchain. Keep it that way; adding an autodoc directive would force
-# this job to install amberstudio and its full scientific dependency stack.
+# This job needs neither amberstudio nor the private package registry -- only the
+# Sphinx toolchain from docs/requirements.txt. Keep it that way.
+#
+# The `user` and `admin` guides are prose and never import amberscope. The `dev`
+# guide imports it only for the `python/` API reference, which this job skips via
+# AMBERSCOPE_DOCS_SKIP_API=1; adding an autodoc directive to any *other* page
+# would break that and force this job to install the full scientific stack.
+# The complete dev guide, API reference included, goes to DocHub instead.
 #
 # NOTE: a Pages site is not private just because the project is. Enable
 # Settings -> General -> Visibility -> Pages access control to restrict the
@@ -58,10 +61,21 @@ pages:
   stage: deploy
   image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-$BASE_LAYER
   script:
+    # Install the Sphinx toolchain ONLY -- never `amberscope[docs]`, which would
+    # drag in amberstudio from a private registry this job has no credentials for.
     - uv venv
     - source .venv/bin/activate
-    - uv pip install -r docs/source/requirements.txt
-    - sphinx-build -b html -W --keep-going docs/source public
+    - uv pip install -r docs/requirements.txt
+    # AMBERSCOPE_DOCS_SKIP_API drops the dev guide's `python/` API reference, the
+    # only part that imports amberscope. Everything else is prose. The complete
+    # dev guide is published to DocHub by .github/workflows/docs-to-s3.yml.
+    - export AMBERSCOPE_DOCS_SKIP_API=1
+    # -W is what enforces the cross-guide rule: a `{doc}` pointing into another
+    # guide cannot resolve in an isolated build and must be plain bold text.
+    - for guide in dev admin user; do
+        sphinx-build -b html -W --keep-going "docs/$guide" "public/$guide";
+      done
+    - cp docs/_landing/index.html public/index.html
   artifacts:
     paths:
       - public

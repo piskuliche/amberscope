@@ -6,3 +6,6 @@ __pycache__/
 dist/
 docs/build/
 public/
+# sphinx_automodapi regenerates these stubs on every dev-guide build; leftovers
+# from a previous run become orphaned pages, which -W then treats as errors.
+docs/dev/api/

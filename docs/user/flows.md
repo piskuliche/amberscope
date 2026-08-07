@@ -226,5 +226,5 @@ pipeline.append_flow(ScopeMDAnalysisFlow(
 ## See also
 
 - {doc}`injection` -- detailed explanation of `inject_analysis()` and selectors
-- {doc}`worknodes` -- all available worknodes
-- {doc}`artifacts` -- artifact reference
+- **Dev Guide** > `worknodes` -- all available worknodes
+- **Dev Guide** > `artifacts` -- artifact reference

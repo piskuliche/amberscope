@@ -57,7 +57,7 @@ node = ScopeStateSlice(wnid="slice_node_id", state="last", link_trajectory="neve
    `ScopeStateSlice` output must treat the trajectory as **read-only**; every current analysis node
    only reads it via `mda.Universe`.
 
-**See also:** {doc}`injection` for detailed explanation.
+**See also:** `injection` in the **User Guide** for a detailed explanation.
 
 ## Aggregation: trial collection
 
@@ -269,7 +269,7 @@ Analyzes water penetration into protein pockets using the `watpocket` library.
 
 ## Trajectory analysis flows: migrated from ideayacustom
 
-The following flows were moved from `ideayacustom` to `amberscope`. See {doc}`flows` for details.
+The following flows were moved from `ideayacustom` to `amberscope`. See `flows` in the **User Guide** for details.
 
 - `TrajectoryAnalysisFlow` -- legacy single-trajectory flow with S3/tar runners
 - `ApoProteinRMSDFlow` -- RMSD analysis of apoprotein trajectories
