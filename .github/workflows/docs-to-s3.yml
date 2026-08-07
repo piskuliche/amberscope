@@ -66,11 +66,19 @@ jobs:
       # key, sets core.sshCommand for this checkout only, and tears both down in
       # post-job cleanup. GitHub's host keys are built into the action, so the
       # default ssh-strict verification works with no extra known_hosts setup.
+      #
+      # `dev`, not `main`: the analysis stack (ProteinLigandContacts and its
+      # artifacts) moved out of amberstudio into amberscope, and that removal has
+      # only landed on dev. An amberstudio that still defines those classes crashes
+      # at import next to amberscope, because ArtifactRegistry and
+      # WorkNodeRegistryMeta reject duplicate class names -- see the TODO on the
+      # amberstudio dependency in pyproject.toml. Move this back to a tag once
+      # amberstudio cuts a release containing the removal.
       - name: Checkout amberstudio
         uses: actions/checkout@v4
         with:
           repository: ATTMOS/amberstudio
-          ref: main
+          ref: dev
           path: .amberstudio
           ssh-key: ${{ secrets.AMBERSTUDIO_READ_KEY }}
 
