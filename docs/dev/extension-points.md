@@ -368,6 +368,44 @@ Also note the one-chain invariant: an injected analysis node must have **exactly
 Two `ScopeStateSlice` nodes feeding one analysis node both emit the same trajectory artifact type
 and trip the same `get_output_from_ancestors` guard described above.
 
+### Attachment is a marker, not a tier
+
+The ceiling above is about *derivation depth* — how many nodes deep a chain runs. **Attachment
+level is a separate axis**, and it is expressed as a marker on the factory rather than as another
+tuple, which is exactly what the note above recommends doing instead of adding tiers.
+
+```python
+from amberscope.injection import attaches_to_target
+
+@attaches_to_target
+def _my_factory(spec, wnid, target):
+    ...
+```
+
+Use it when your node's input is something the **target itself** emits that `ScopeStateSlice` does
+not forward. The replica-exchange family is the motivating case: it reads `Remlog`, and the slice
+carries only topology, trajectory and structure reference.
+
+Three consequences, all of which the injector handles for you:
+
+- The node is wired after the target node, not after a slice. The single-predecessor invariant still
+  holds — what changes is *which* node the predecessor is.
+- It is built **once per target**, outside the window loop. A remlog is per run, so building one per
+  window would run identical work `len(states)` times.
+- If a target's only kept factories are target-attached, **no `ScopeStateSlice` is created** for it.
+  An orphan slice would sit in the graph as a leaf, copying a trajectory for nothing.
+
+**A derived factory inherits its parent's attachment.** Mark only the head of a chain; its children
+follow. `__post_init__` rejects a child marked `@attaches_to_target` whose parent is not — a child
+hanging off a slice while its parent hangs off the target would be unschedulable.
+
+Like `@requires` and `@derives_from`, the marker is set on the **unwrapped** function: `__or__`
+de-duplicates by identity, and module-level factories pickle by reference for checkpointing.
+
+Target-attached nodes reach the terminal fan-in and `ScopeS3AnalysisBackup`, but **not**
+`ScopeTrialCollector` — the same exclusion, for the same reason, as the derived contact-frequency
+tables. See the collector-exclusion invariant in {doc}`worknodes`.
+
 ## See also
 
 - {doc}`development` — the validation sequence, code style, and testing gates.

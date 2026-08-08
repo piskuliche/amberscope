@@ -36,6 +36,7 @@ __all__ = (
     "select_md_nodes",
     "select_lambda_nodes",
     "production_trials",
+    "exchange_trials",
 )
 
 #: Environments emitted by ``FlowABFEProduction`` / ``FlowRBFEOptProduction``.
@@ -222,6 +223,50 @@ def select_lambda_nodes(
         _describe(node, "lambda")
         for node in _dag_nodes(dag)
         if _matches(node.id, include, exclude) and isinstance(node, base)
+    ]
+
+
+def exchange_trials(
+    dag: nx.DiGraph,
+    *,
+    env: Optional[str] = None,
+    stage: Optional[str] = None,
+) -> list[TargetNode]:
+    """Select production trials that ran with Hamiltonian exchange on.
+
+    :func:`production_trials` narrowed to the targets that actually emit a ``Remlog``.
+    ``LambdaMDRun`` writes one only when ``exchange=True``
+    (``mdalchemical.py`` builds the path as ``... if self.exchange else None``), so a
+    replica-exchange spec pointed at a non-exchange trial would create nodes whose only
+    input never arrives.
+
+    The flag is read off the **live work node instance**, consistent with how
+    ``_describe`` already reads ``trial`` / ``env`` / ``stage`` / ``reverse``.  There is no
+    wnid convention encoding it, so there is no fallback: a node that does not expose
+    ``exchange`` is treated as not exchanging.
+
+    This is a *selector*, not a capability.  ``ENV_CAPABILITIES`` is a vocabulary of
+    physical components -- protein, ligand, water -- and "the run wrote a remlog" is not
+    one of those; expressing it there would also mean editing a mapping whose contents are
+    hard-asserted by the test suite.
+
+    Parameters
+    ----------
+    dag : nx.DiGraph
+        The flow or pipeline graph.
+    env : str, optional
+        Keep only this environment.
+    stage : str, optional
+        Keep only this stage.
+
+    Returns
+    -------
+    list of TargetNode
+    """
+    return [
+        target
+        for target in production_trials(dag, env=env, stage=stage)
+        if bool(getattr(target.node, "exchange", False))
     ]
 
 
