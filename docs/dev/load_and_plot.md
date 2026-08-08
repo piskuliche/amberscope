@@ -141,10 +141,45 @@ plot.bars(frame, *, x, y, error=None, orientation="h", title=None)
 plot.heatmap(frame, *, index, columns, values, title=None, colorscale="Blues", zmin=None, zmax=None)
 plot.errorbars(blocks, *, x, y, ci=("ci_low", "ci_high"), overlay=None, title=None)
 plot.barcode(contacts, *, top_n=None)
+plot.ridgeline(frame, *, group, x, y, title=None, overlap=0.7)
 ```
 
 `overlay=` names a column whose distinct values become one trace each — that is how the report
 draws three RMSD selections on a shared axis.
+
+`ridgeline` stacks one filled curve per distinct value of `group`, offset vertically, on a shared
+`x` axis — the replica-exchange occupancy profiles use it. It is built as offset traces on a single
+axis rather than as subplots, because this module has no subplot machinery: multi-panel output is a
+`list[Figure]` everywhere else. A ridgeline is deliberately *one* figure, since the comparison it
+exists to make is between curves, which separate panels would break. `overlap` is the fraction of a
+row's height a curve may intrude into the row above; `0` stacks without overlap.
+
+## Replica-exchange outputs
+
+The `ScopeREM*` family reads an Amber remlog and replays its accepted swaps (see
+`amberscope.analysis.rem`). Reading and drawing them works exactly like anything else:
+
+```python
+from amberscope.analysis import load, plot
+
+flow = load.read_table(".../scope-rem-replica-flow_sysA.csv")
+figures = plot.for_artifact(".../scope-rem-replica-flow_sysA.csv")   # [f(lambda), density]
+```
+
+Two things differ from every other family, and both are deliberate:
+
+**Their axis is the exchange attempt, not the MD frame.** A remlog has no trajectory frames, so
+every REM table is `row_scope="reduction"` and carries no `frame`/`time_ps` pair. `read_series`
+therefore returns `None` for them — it is defined only for frame- and event-scoped outputs — and
+they never reach `ScopeTrialCollector`, whose frame axis is built from frame-dense MD sources.
+Densifying an exchange-indexed count against MD frames would produce a number that means nothing.
+
+**The raw replay uses a new dialect.** `ScopeREMWalkerTrajectoryCSV` and
+`ScopeREMAcceptanceMatrixCSV` are wide matrices with one header row and a leading index column, so
+they declare `DIALECT_WIDE_MATRIX`. That is *not* `DIALECT_PROLIF_WIDE`, which hardcodes four header
+levels — read that way a single-header matrix parses into a MultiIndex of nonsense and `read_table`
+swallows the failure into `None`. Neither declares metrics, so neither has a plotter: every REM
+chart is derived from them by a work node.
 
 ### Plotting by artifact, without choosing a primitive
 

@@ -71,6 +71,7 @@ from .schema import (
     DIALECT_OPAQUE,
     DIALECT_PROLIF_WIDE,
     DIALECT_WHITESPACE_DAT,
+    DIALECT_WIDE_MATRIX,
     PER_FRAME_COUNT,
     ROLE_METRIC,
     ROW_SCOPE_EVENT,
@@ -390,6 +391,12 @@ def read_table(path: Union[str, Path], artifact: Optional[object] = None) -> Opt
             dataframe = pd.read_csv(file_path, comment="#", sep=r"\s+", names=_dat_column_names(schema))
         elif schema.dialect == DIALECT_PROLIF_WIDE:
             dataframe = pd.read_csv(file_path, header=[0, 1, 2, 3], index_col=0)
+        elif schema.dialect == DIALECT_WIDE_MATRIX:
+            # One header row and a leading index column. Distinct from the ProLIF branch
+            # above, which hardcodes four header levels -- reading a single-header matrix
+            # that way yields a MultiIndex of nonsense, and the failure lands in the
+            # `except` below as a silent `None`.
+            dataframe = pd.read_csv(file_path, header=0, index_col=0)
         else:
             dataframe = pd.read_csv(file_path)
     except (OSError, ValueError, pd.errors.ParserError) as exc:

@@ -77,6 +77,7 @@ from .plot import (
     heatmap,
     joint_distribution,
     plotter_for,
+    ridgeline,
     timeseries,
 )
 from .schema import (
@@ -84,6 +85,7 @@ from .schema import (
     DIALECT_OPAQUE,
     DIALECT_PROLIF_WIDE,
     DIALECT_WHITESPACE_DAT,
+    DIALECT_WIDE_MATRIX,
     DIALECTS,
     PER_FRAME_COUNT,
     PER_FRAME_MEAN,
@@ -123,6 +125,7 @@ __all__ = (
     "DIALECT_OPAQUE",
     "DIALECT_PROLIF_WIDE",
     "DIALECT_WHITESPACE_DAT",
+    "DIALECT_WIDE_MATRIX",
     "DIALECTS",
     "FRAME_COLUMNS",
     "Metric",
@@ -179,6 +182,7 @@ __all__ = (
     "heatmap",
     "joint_distribution",
     "plotter_for",
+    "ridgeline",
     "timeseries",
     # -- manifest: describing outputs for non-Python consumers
     "MANIFEST_VERSION",

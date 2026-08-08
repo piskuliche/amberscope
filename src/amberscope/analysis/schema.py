@@ -95,6 +95,19 @@ from amberscope.artifacts.analysis import (
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
     ScopeAnalysisManifestJSON,
+    ScopeREMAcceptanceMatrixCSV,
+    ScopeREMConvergenceCSV,
+    ScopeREMDiffusionCSV,
+    ScopeREMExchangeAcceptanceCSV,
+    ScopeREMExchangeFluxCSV,
+    ScopeREMOccupancyCSV,
+    ScopeREMReplicaFlowCSV,
+    ScopeREMReportHTML,
+    ScopeREMRoundTripCSV,
+    ScopeREMSummaryJSON,
+    ScopeREMTraversalTimeCSV,
+    ScopeREMWalkerDriftCSV,
+    ScopeREMWalkerTrajectoryCSV,
     ScopeTrialReportHTML,
     ScopeTrialStatsCSV,
     ScopeTrialSummaryCSV,
@@ -109,6 +122,7 @@ __all__ = (
     "DIALECT_OPAQUE",
     "DIALECT_PROLIF_WIDE",
     "DIALECT_WHITESPACE_DAT",
+    "DIALECT_WIDE_MATRIX",
     "DIALECTS",
     "Metric",
     "PER_FRAME_COUNT",
@@ -141,11 +155,22 @@ DIALECT_CSV = "csv"
 DIALECT_WHITESPACE_DAT = "dat"
 #: ProLIF's wide boolean matrix: ``pd.read_csv(header=[0, 1, 2, 3], index_col=0)``.
 DIALECT_PROLIF_WIDE = "prolif-wide"
+#: A wide matrix with **one** header row and a leading index column:
+#: ``pd.read_csv(header=0, index_col=0)``.  The replica-exchange walker trajectory and
+#: acceptance matrix, whose columns are the walkers/windows of that particular run.
+#:
+#: Deliberately distinct from :data:`DIALECT_PROLIF_WIDE`, which hardcodes four header
+#: levels: read this way a single-header matrix parses into a MultiIndex of nonsense, and
+#: ``load.read_table`` swallows the failure into ``None``.  Two wide formats are not one
+#: dialect just because both are wide.
+DIALECT_WIDE_MATRIX = "wide-matrix"
 #: Not tabular at all -- an image, an HTML document, a PDB.  See ``content_type``.
 DIALECT_OPAQUE = "opaque"
 
 #: Every dialect a schema may declare.
-DIALECTS: frozenset[str] = frozenset({DIALECT_CSV, DIALECT_WHITESPACE_DAT, DIALECT_PROLIF_WIDE, DIALECT_OPAQUE})
+DIALECTS: frozenset[str] = frozenset(
+    {DIALECT_CSV, DIALECT_WHITESPACE_DAT, DIALECT_PROLIF_WIDE, DIALECT_WIDE_MATRIX, DIALECT_OPAQUE}
+)
 
 # ------------------------------------------------------------------ row scopes
 
@@ -192,6 +217,10 @@ UNIT_VOCABULARY: frozenset[str] = frozenset(
         # ask for `per_ps`.
         "per_attempt",
         "per_ps",
+        # A *duration* on the exchange axis, as opposed to a rate. A traversal time is
+        # counted in exchange attempts unless the caller supplied a physical interval,
+        # and `ps` would be a false claim about which of those happened.
+        "attempt",
     }
 )
 
@@ -663,6 +692,178 @@ SCHEMAS: dict[type, AnalysisSchema] = {
         row_scope=ROW_SCOPE_OPAQUE,
         dialect=DIALECT_OPAQUE,
         content_type="chemical/x-pdb",
+    ),
+    # -- replica-exchange walker diffusion ------------------------------------------
+    #
+    # Every one of these is ROW_SCOPE_REDUCTION, and none carries `frame`/`time_ps`.
+    # A remlog has no trajectory frames: its axis is the *exchange attempt*. Declaring
+    # them frame-scoped would be a lie the contract cannot catch (rule 2 would demand a
+    # frame axis they cannot supply) and would invite `ScopeTrialCollector` to densify
+    # exchange-indexed counts against an MD frame axis, which means nothing.
+    ScopeREMWalkerTrajectoryCSV: AnalysisSchema(
+        # Columns are `walker_1 .. walker_n` for *this* run's ladder size, so there is no
+        # fixed column set to declare -- the dialect carries the meaning, exactly as it
+        # does for the ProLIF matrix.
+        row_scope=ROW_SCOPE_REDUCTION,
+        dialect=DIALECT_WIDE_MATRIX,
+    ),
+    ScopeREMAcceptanceMatrixCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        dialect=DIALECT_WIDE_MATRIX,
+    ),
+    ScopeREMDiffusionCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(
+            Metric(
+                column="squared_displacement",
+                name="squared_displacement",
+                label="Squared displacement",
+                unit="",
+            ),
+        ),
+        columns=(
+            Column("exchange", unit="", label="Exchange", role=ROLE_IDENTIFIER),
+            Column("start_window", unit="", label="Starting window", role=ROLE_IDENTIFIER),
+            # Windows squared: a ladder index has no physical unit, so neither does its
+            # squared displacement.
+            Column("squared_displacement", unit="", label="Squared displacement", role=ROLE_METRIC),
+        ),
+    ),
+    ScopeREMOccupancyCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(
+            Metric(
+                column="occupancy_fraction",
+                name="occupancy",
+                label="Occupancy",
+                unit="fraction",
+            ),
+        ),
+        columns=(
+            Column("start_window", unit="", label="Starting window", role=ROLE_IDENTIFIER),
+            Column("window", unit="", label="Window", role=ROLE_IDENTIFIER),
+            Column("occupancy_fraction", unit="fraction", label="Occupancy", role=ROLE_METRIC),
+        ),
+    ),
+    ScopeREMExchangeAcceptanceCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(
+            Metric(
+                column="acceptance_fraction",
+                name="acceptance",
+                label="Exchange acceptance",
+                unit="fraction",
+            ),
+        ),
+        columns=(
+            Column("walker", unit="", label="Walker", role=ROLE_IDENTIFIER),
+            Column("window", unit="", label="Window", role=ROLE_IDENTIFIER),
+            # Evidence behind the probability, not an observable in its own right: a cell
+            # backed by two attempts and one backed by two thousand are not comparable,
+            # and the plot greys out the under-sampled ones on this column.
+            Column("attempts_count", unit="count", label="Attempts", role=ROLE_DETAIL),
+            Column("acceptance_fraction", unit="fraction", label="Exchange acceptance", role=ROLE_METRIC),
+        ),
+    ),
+    ScopeREMExchangeFluxCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(
+            Metric(column="k_up_per_attempt", name="k_up", label="Upward rate", unit="per_attempt"),
+            Metric(column="k_down_per_attempt", name="k_down", label="Downward rate", unit="per_attempt"),
+            Metric(
+                column="gross_flux_per_attempt",
+                name="gross_flux",
+                label="Gross walker flux",
+                unit="per_attempt",
+            ),
+        ),
+        columns=(
+            Column("window", unit="", label="Window", role=ROLE_IDENTIFIER),
+            Column("residence_count", unit="count", label="Residence", role=ROLE_DETAIL),
+            Column("k_up_per_attempt", unit="per_attempt", label="Upward rate", role=ROLE_METRIC),
+            Column("k_down_per_attempt", unit="per_attempt", label="Downward rate", role=ROLE_METRIC),
+            Column("up_crossings_count", unit="count", label="Upward crossings", role=ROLE_DETAIL),
+            Column("down_crossings_count", unit="count", label="Downward crossings", role=ROLE_DETAIL),
+            # Identically zero across every boundary, because the walkers are a permutation
+            # of the windows at every step. Kept as a detail column precisely because it is
+            # a consistency check rather than a result.
+            Column("net_flux_per_attempt", unit="per_attempt", label="Net walker flux", role=ROLE_DETAIL),
+            Column("gross_flux_per_attempt", unit="per_attempt", label="Gross walker flux", role=ROLE_METRIC),
+        ),
+    ),
+    ScopeREMReplicaFlowCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(
+            Metric(column="f_up_fraction", name="f_up", label="Up-moving fraction", unit="fraction"),
+            Metric(column="optimal_density", name="optimal_density", label="Suggested window density", unit=""),
+        ),
+        columns=(
+            Column("window", unit="", label="Window", role=ROLE_IDENTIFIER),
+            Column("f_up_fraction", unit="fraction", label="Up-moving fraction", role=ROLE_METRIC),
+            Column("n_up_count", unit="count", label="Up-labeled frames", role=ROLE_DETAIL),
+            Column("n_down_count", unit="count", label="Down-labeled frames", role=ROLE_DETAIL),
+            Column("f_drop_fraction", unit="fraction", label="Flow drop", role=ROLE_DETAIL),
+            Column("up_current_per_attempt", unit="per_attempt", label="Up current", role=ROLE_DETAIL),
+            # Both are normalized to mean 1 across boundaries, so they are relative and
+            # carry no unit.
+            Column("diffusivity", unit="", label="Relative diffusivity", role=ROLE_DETAIL),
+            Column("optimal_density", unit="", label="Suggested window density", role=ROLE_METRIC),
+        ),
+    ),
+    ScopeREMRoundTripCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(Metric(column="round_trips_count", name="round_trips", label="Round trips", unit="count"),),
+        columns=(
+            Column("window", unit="", label="Starting window", role=ROLE_IDENTIFIER),
+            Column("round_trips_count", unit="count", label="Round trips", role=ROLE_METRIC),
+        ),
+    ),
+    ScopeREMTraversalTimeCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(
+            Metric(
+                column="traversal_time_attempt",
+                name="traversal_time",
+                label="Traversal time",
+                unit="attempt",
+            ),
+        ),
+        columns=(
+            Column("traversal_index", unit="", label="Traversal", role=ROLE_IDENTIFIER),
+            Column("traversal_time_attempt", unit="attempt", label="Traversal time", role=ROLE_METRIC),
+        ),
+    ),
+    ScopeREMConvergenceCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(Metric(column="f_up_fraction", name="f_up", label="Up-moving fraction", unit="fraction"),),
+        columns=(
+            Column("block_index", unit="", label="Block", role=ROLE_IDENTIFIER),
+            Column("window", unit="", label="Window", role=ROLE_IDENTIFIER),
+            Column("f_up_fraction", unit="fraction", label="Up-moving fraction", role=ROLE_METRIC),
+            Column("round_trips_count", unit="count", label="Round trips", role=ROLE_DETAIL),
+        ),
+    ),
+    ScopeREMWalkerDriftCSV: AnalysisSchema(
+        row_scope=ROW_SCOPE_REDUCTION,
+        metrics=(Metric(column="drift_per_attempt", name="drift", label="Net drift", unit="per_attempt"),),
+        columns=(
+            Column("walker", unit="", label="Walker", role=ROLE_IDENTIFIER),
+            Column("window", unit="", label="Window", role=ROLE_IDENTIFIER),
+            Column("k_up_per_attempt", unit="per_attempt", label="Upward rate", role=ROLE_DETAIL),
+            Column("k_down_per_attempt", unit="per_attempt", label="Downward rate", role=ROLE_DETAIL),
+            Column("drift_per_attempt", unit="per_attempt", label="Net drift", role=ROLE_METRIC),
+            Column("residence_count", unit="count", label="Residence", role=ROLE_DETAIL),
+        ),
+    ),
+    ScopeREMSummaryJSON: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="application/json",
+    ),
+    ScopeREMReportHTML: AnalysisSchema(
+        row_scope=ROW_SCOPE_OPAQUE,
+        dialect=DIALECT_OPAQUE,
+        content_type="text/html",
     ),
 }
 
