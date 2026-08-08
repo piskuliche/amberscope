@@ -277,6 +277,81 @@ The following flows were moved from `ideayacustom` to `amberscope`. See `flows` 
 
 These are re-exported from `amberscope.flows`.
 
+## Replica-exchange analysis
+
+Eleven nodes in `src/amberscope/worknodes/rem.py`, over one Amber `Remlog`. They answer a
+question the trajectory analyses cannot: **is the H-REMD ladder actually mixing?** A run can
+produce clean RMSD, contact and H-bond analysis while the lambda ladder has a diffusion
+bottleneck that quietly invalidates the free energy.
+
+The numerics are in `amberscope.analysis.rem`, vendored from
+[REMAnalysis](https://github.com/piskuliche/REMAnalysis); the nodes are I/O and provenance only.
+
+### ScopeREMWalkerTrajectory
+
+The root. Parses the remlog once and replays its accepted swaps.
+
+- **Inputs**: `Remlog` (emitted by `LambdaMDRun` only when `exchange=True`)
+- **Outputs**: `ScopeREMWalkerTrajectoryCSV`, `ScopeREMAcceptanceMatrixCSV`
+
+Every other `ScopeREM*` node consumes *these*, not the log. Otherwise nine nodes would each
+decompress the same `.tar.zst`, and the replay — the one intermediate a human might want to
+inspect — would exist only inside each node's memory. Same shape as
+`ProteinLigandContacts → ContactFrequencySummary`.
+
+### The eight analyses
+
+All take `ScopeREMWalkerTrajectoryCSV`; the two marked also take `ScopeREMAcceptanceMatrixCSV`,
+which arrives from the same single predecessor — two artifact types, one parent, so the
+one-predecessor invariant holds.
+
+| Node | Output | Reports |
+|---|---|---|
+| `ScopeREMWalkerDiffusion` | `ScopeREMDiffusionCSV` | squared displacement from each walker's start |
+| `ScopeREMOccupancy` | `ScopeREMOccupancyCSV` | occupancy profile per starting window |
+| `ScopeREMExchangeAcceptance` † | `ScopeREMExchangeAcceptanceCSV` | `P(accept \| walker, window)` and its attempt counts |
+| `ScopeREMExchangeFlux` | `ScopeREMExchangeFluxCSV` | per-window rate constants, per-boundary flux |
+| `ScopeREMReplicaFlow` | `ScopeREMReplicaFlowCSV` | Trebst–Troyer `f(lambda)` and suggested window density |
+| `ScopeREMRoundTrips` | `ScopeREMRoundTripCSV`, `ScopeREMTraversalTimeCSV` | round trips per window; pooled traversal durations |
+| `ScopeREMConvergence` | `ScopeREMConvergenceCSV` | replica flow per block, as a stationarity check |
+| `ScopeREMWalkerDrift` | `ScopeREMWalkerDriftCSV` | per-`(walker, window)` net drift `k_up - k_down` |
+
+† also takes `ScopeREMAcceptanceMatrixCSV`.
+
+`ScopeREMRoundTrips` emits two artifacts rather than one because they are indexed differently —
+per window and per traversal — so merging them would mean padding one with blanks.
+
+Nodes that report a rate take `exchange_interval` (default `1.0`, i.e. per exchange attempt).
+The physical interval is derivable from the mdin `numexchg`/`nstlim`, which `LambdaMDRun` knows
+but does not stamp on the `Remlog`, so it is a parameter rather than something a node can
+discover. `ScopeREMConvergence` also takes `n_blocks` (default 2, minimum 2).
+
+### ScopeREMSummary and ScopeREMReport
+
+`ScopeREMSummary` takes both replay outputs and writes `ScopeREMSummaryJSON` — the headline
+metrics. `NaN` becomes `null`: `json.dumps` would otherwise emit the bare token `NaN`, which is
+not JSON and which a strict reader rejects.
+
+`ScopeREMReport` fans in over the nine analysis CSVs and writes `ScopeREMReportHTML`. Like
+`AnalysisHTMLReport` it sets `need_all_input_artifacts=False` so each card degrades on its own,
+and like it `_run` still raises when *nothing* usable arrives — relaxing the input gate must not
+make the node vacuous.
+
+**It is a separate node rather than extra cards on `AnalysisHTMLReport`.** That report is built
+per `(target, window)`; a remlog describes one whole `LambdaMDRun`. Feeding one REM node into
+every window's report would give it N successors and print the same diagnostic on N pages.
+
+### The invariant: REM outputs never reach ScopeTrialCollector
+
+**Their axis is the exchange attempt, not the MD frame.** `ScopeTrialCollector` builds a frame
+axis from frame-dense MD sources and left-merges counts onto it; doing that to an
+exchange-indexed count yields a number that means nothing.
+
+Enforced two ways, both tested in `tests/worknodes/test_rem.py`: no REM class is a declared
+collector input, so `filter_input_artifacts` drops them before `_run` is entered; and every REM
+table is `row_scope="reduction"` with no `frame`/`time_ps` column, so nothing could pick one up
+even if the input gate changed. Do not "fix" the apparent gap by adding them.
+
 ## Worknode implementation guide
 
 ### New worknodes
