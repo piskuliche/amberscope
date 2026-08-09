@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -74,6 +75,9 @@ __all__ = (
 #: Index name of the wide replay matrices.  Not ``frame``: a remlog has no MD frames.
 EXCHANGE_INDEX = "exchange"
 
+#: What a system name may contain to be safe in an artifact filename.
+_SAFE_SYSNAME = re.compile(r"[A-Za-z0-9._-]+")
+
 #: Every REM CSV the report fans in over, in the order its cards are drawn.
 REPORT_INPUT_TYPES: tuple[type, ...] = (
     ScopeREMExchangeAcceptanceCSV,
@@ -98,7 +102,14 @@ def _output_path(work_dir: dirpath_t, artifact_type: type, sysname: str) -> Path
     ``flow.leaf``, whose ``WorkNodeDummy`` copies every input into one directory --
     contract rule 7.  ``(prefix, suffix)`` is unchanged by it, so
     ``ArtifactRegistry.create_instance_by_filename`` still resolves the class.
+
+    ``sysname`` is validated here because this is the single choke point for all eleven
+    nodes: a separator or ``..`` would write the artifact outside ``work_dir``, and a
+    fragment resembling a prefix or suffix would make filename-driven class resolution
+    pick the wrong artifact.
     """
+    if not _SAFE_SYSNAME.fullmatch(sysname):
+        raise ValueError(f"sysname must match {_SAFE_SYSNAME.pattern} to be safe in a filename. Got: {sysname!r}")
     prefix = getattr(artifact_type, "prefix")
     suffix = getattr(artifact_type, "suffix")
     return Path(work_dir) / f"{prefix}_{sysname}{suffix}"

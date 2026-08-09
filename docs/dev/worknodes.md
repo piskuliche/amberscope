@@ -301,7 +301,7 @@ inspect — would exist only inside each node's memory. Same shape as
 
 ### The eight analyses
 
-All take `ScopeREMWalkerTrajectoryCSV`; the two marked also take `ScopeREMAcceptanceMatrixCSV`,
+All take `ScopeREMWalkerTrajectoryCSV`; the one marked † also takes `ScopeREMAcceptanceMatrixCSV`,
 which arrives from the same single predecessor — two artifact types, one parent, so the
 one-predecessor invariant holds.
 
@@ -316,7 +316,7 @@ one-predecessor invariant holds.
 | `ScopeREMConvergence` | `ScopeREMConvergenceCSV` | replica flow per block, as a stationarity check |
 | `ScopeREMWalkerDrift` | `ScopeREMWalkerDriftCSV` | per-`(walker, window)` net drift `k_up - k_down` |
 
-† also takes `ScopeREMAcceptanceMatrixCSV`.
+† also takes `ScopeREMAcceptanceMatrixCSV`. (`ScopeREMSummary`, below, takes it too.)
 
 `ScopeREMRoundTrips` emits two artifacts rather than one because they are indexed differently —
 per window and per traversal — so merging them would mean padding one with blanks.
