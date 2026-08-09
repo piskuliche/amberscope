@@ -989,13 +989,29 @@ def ridgeline(
     for position, key in enumerate(groups):
         rows = frame[frame[group] == key].sort_values(x)
         baseline = position * step
+        # Each ridge is drawn as an invisible baseline trace followed by the curve filling
+        # `tonexty` down to it. Filling `tonexty` against the *previous ridge* -- the obvious
+        # implementation -- shades the region between two curves, so the visible area under
+        # row k renders the difference between profiles k and k-1 rather than profile k.
+        # That is exactly the "inviting the reader to see structure that is not there" this
+        # module refuses elsewhere (ATTMOS/amberscope#18 review).
+        figure.add_trace(
+            go.Scatter(
+                x=rows[x],
+                y=[baseline] * len(rows),
+                mode="lines",
+                line=dict(width=0),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
         figure.add_trace(
             go.Scatter(
                 x=rows[x],
                 y=baseline + rows[y].astype(float),
                 mode="lines",
                 name=str(key),
-                fill="tonexty" if position else "tozeroy",
+                fill="tonexty",
                 hovertemplate=f"{group}={key}<br>{x}=%{{x}}<br>{y}=%{{customdata:.4f}}<extra></extra>",
                 customdata=rows[y].astype(float),
             )
@@ -1398,9 +1414,23 @@ def _rem_walker_drift_plot(frame: pd.DataFrame, *, min_residence: int = 10, titl
         working.loc[working["residence_count"] < min_residence, "drift_per_attempt"] = float("nan")
 
     windows = working["window"]
-    interior = working[(windows > windows.min()) & (windows < windows.max())]
-    scale_source = interior if not interior.empty else working
-    extreme = float(scale_source["drift_per_attempt"].abs().max()) if not scale_source.empty else 0.0
+    edges = (windows == windows.min()) | (windows == windows.max())
+    interior = working[~edges]
+    # Blank the reflecting endpoints rather than merely excluding them from the colour
+    # range. Window 1 has nowhere to fall to and the top window nowhere to climb to, so
+    # their drift is one-way by construction and carries no information. Scaling to the
+    # interior while still *drawing* them leaves them saturated at the extreme colour, which
+    # reads as "maximally drifting" rather than "out of range" -- the same mislead the
+    # min_attempts blanking exists to avoid (ATTMOS/amberscope#18 review).
+    if interior.empty:
+        return _empty_figure("REM drift table has no interior windows to compare.")
+    # Drop the endpoints outright rather than drawing them clipped. Doing it explicitly
+    # here, instead of blanking them and letting `pivot_table` discard all-NaN columns,
+    # keeps the omission a decision rather than a side effect -- and the title says so, so
+    # a missing first/last column cannot be read as missing data.
+    working = interior
+
+    extreme = float(interior["drift_per_attempt"].abs().max())
     extreme = extreme if extreme > 0 else 1.0
 
     return heatmap(
@@ -1408,7 +1438,7 @@ def _rem_walker_drift_plot(frame: pd.DataFrame, *, min_residence: int = 10, titl
         index="walker",
         columns="window",
         values="drift_per_attempt",
-        title=title or "Per-walker net drift",
+        title=title or "Per-walker net drift (reflecting endpoints excluded)",
         colorscale="RdBu",
         zmin=-extreme,
         zmax=extreme,

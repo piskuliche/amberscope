@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import numpy as np
+import zstandard
 
 from amberstudio.primitives import filepath_t
 
@@ -58,6 +59,7 @@ __all__ = (
     # -- parsing
     "PAT_EXCHANGE",
     "PAT_ROW",
+    "MAX_DECOMPRESSED_BYTES",
     "read_log_text",
     "parse_exchanges",
     "build_trajectory",
@@ -101,6 +103,10 @@ PAT_EXCHANGE = re.compile(r"^# exchange\s+(\d+)")
 #: whatever lies between.  This also matches rows written by amberstudio's own
 #: ``openmm.worknodes.io_amber.format_remlog_row``.
 PAT_ROW = re.compile(r"^\s*(\d+)\s+(-?\d+)\b.*\s([TF])\s+[-0-9.]+\s*$")
+
+#: Ceiling on a single decompressed remlog, so an operator-supplied archive cannot
+#: exhaust memory on a shared compute host. 2 GiB is far past any real remlog.
+MAX_DECOMPRESSED_BYTES = 2 * 1024**3
 
 #: One ``(replica, neighbor, success)`` row of an exchange block.
 _ExchangeRow = tuple[int, int, bool]
@@ -163,47 +169,91 @@ class ReplicaFlow:
 # ---------------------------------------------------------------------------------------
 
 
-def _decompress_zst(path: Path) -> bytes:
-    """Return the decompressed bytes of a zstd-compressed file."""
-    import zstandard
+def _decompress_zst(path: Path, *, max_output_bytes: int = MAX_DECOMPRESSED_BYTES) -> bytes:
+    """Return the decompressed bytes of a zstd-compressed file, bounded.
 
+    The bound matters because a remlog is an operator-supplied artifact on a shared compute
+    host: an unbounded ``read()`` on a hostile or merely pathological archive is an
+    availability problem for every other job on the node.
+    """
     with path.open("rb") as handle:
-        return zstandard.ZstdDecompressor().stream_reader(handle).read()
+        reader = zstandard.ZstdDecompressor().stream_reader(handle)
+        payload = reader.read(max_output_bytes + 1)
+    if len(payload) > max_output_bytes:
+        raise ValueError(
+            f"'{path.name}' decompresses to more than {max_output_bytes} bytes; "
+            "refusing to buffer it. Raise `max_output_bytes` if this log is genuinely that large."
+        )
+    return payload
 
 
-def read_log_text(path: filepath_t) -> str:
+def _is_log_member(name: str) -> bool:
+    """Whether a tar member looks like a remlog rather than something bundled beside it."""
+    stem = Path(name).name
+    return ".log" in stem and not stem.startswith(".")
+
+
+def read_log_text(path: filepath_t, *, member_filter: Optional[Callable[[str], bool]] = None) -> str:
     """Return the text of a remlog, transparently decompressing ``.zst`` and ``.tar.zst``.
 
-    A plain log file is read directly.  A ``.tar.zst`` archive is decompressed and every
-    regular member is concatenated, matching what upstream's
-    ``tar --use-compress-program=unzstd -xOf`` produced -- but without requiring a ``tar``
-    binary built with zstd support, which is why this diverges from upstream.
+    A plain log file is read directly.  A ``.tar.zst`` archive is decompressed and its
+    **log-like** members are concatenated in **name order**, separated by newlines.
+
+    Upstream piped the archive through ``tar -xOf``, which concatenates every member in
+    archive order.  Three deliberate divergences, because vendoring is the opportunity to
+    fix them (ATTMOS/amberscope#17 review):
+
+    * **Members are filtered.**  A bundle that also carries an ``mdout``, a second system's
+      log or a ``nohup`` capture would otherwise feed those lines to
+      :func:`parse_exchanges`, and any line matching :data:`PAT_ROW` -- two leading integers
+      and a trailing ``T``/``F`` plus a float is not an implausible shape for an Amber
+      table -- would be appended to whichever exchange block happened to be open.
+    * **Members are sorted by name**, not left in archive order, so a multi-segment bundle
+      replays deterministically rather than in whatever order the packer chose.
+    * **Members are joined with a newline.**  A truncated member may lack a trailing
+      newline, and a bare ``"".join`` would fuse its last line onto the next member's first,
+      hiding a ``# exchange`` marker.
 
     Parameters
     ----------
     path : filepath_t
         Path to a ``.log``, ``.log.zst`` or ``.log.tar.zst`` file.
+    member_filter : Callable[[str], bool], optional
+        Predicate on the member name, for archives whose logs are named unusually.  Defaults
+        to "the name contains ``.log``".
 
     Returns
     -------
     str
         The log text.  Undecodable bytes are ignored rather than raising, because a
         truncated log from an interrupted run is still worth analyzing.
+
+    Raises
+    ------
+    ValueError
+        If the archive decompresses past the size bound, or contains no log-like member.
     """
     file_path = Path(path)
-    name = file_path.name
-    if name.endswith(".tar.zst"):
+    keep = member_filter if member_filter is not None else _is_log_member
+    if file_path.name.endswith(".tar.zst"):
         payload = _decompress_zst(file_path)
         chunks: list[str] = []
         with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
-            for member in archive.getmembers():
-                if not member.isfile():
-                    continue
+            members = sorted(
+                (m for m in archive.getmembers() if m.isfile() and keep(m.name)),
+                key=lambda m: m.name,
+            )
+            if not members:
+                raise ValueError(
+                    f"'{file_path.name}' contains no log-like member. "
+                    "Pass `member_filter=` if the remlog is named unusually."
+                )
+            for member in members:
                 extracted = archive.extractfile(member)
                 if extracted is None:
                     continue
                 chunks.append(extracted.read().decode("utf-8", errors="ignore"))
-        return "".join(chunks)
+        return "\n".join(chunks)
     if file_path.suffix == ".zst":
         return _decompress_zst(file_path).decode("utf-8", errors="ignore")
     return file_path.read_text(errors="ignore")
@@ -230,6 +280,23 @@ def parse_exchanges(text: str) -> list[list[_ExchangeRow]]:
     return exchanges
 
 
+def _window_count(exchanges: list[list[_ExchangeRow]]) -> int:
+    """Infer the ladder size from the highest replica index seen.
+
+    Raises a domain-specific error when blocks exist but none of their rows parsed, which
+    is exactly what happens if Amber changes its row format and :data:`PAT_ROW` stops
+    matching while :data:`PAT_EXCHANGE` still does.  That is the most likely real-world
+    failure of this module, and bare ``max() arg is an empty sequence`` names none of it.
+    """
+    replicas = [rep for block in exchanges for rep, _, _ in block]
+    if not replicas:
+        raise ValueError(
+            "exchange blocks contain no parseable replica rows; PAT_ROW may not match this "
+            "remlog dialect (Amber's row format may have changed)"
+        )
+    return max(replicas)
+
+
 def build_trajectory(exchanges: list[list[_ExchangeRow]]) -> np.ndarray:
     """Replay accepted swaps to produce a walker-position trajectory.
 
@@ -244,7 +311,7 @@ def build_trajectory(exchanges: list[list[_ExchangeRow]]) -> np.ndarray:
     if not exchanges:
         raise ValueError("no exchange blocks found in log")
 
-    window_count = max(rep for block in exchanges for rep, _, _ in block)
+    window_count = _window_count(exchanges)
     walker_at_pos = list(range(1, window_count + 1))
     pos_of_walker = list(range(1, window_count + 1))
     traj = np.zeros((len(exchanges) + 1, window_count), dtype=int)
@@ -270,11 +337,26 @@ def build_acceptance(exchanges: list[list[_ExchangeRow]]) -> np.ndarray:
     ``1.0``/``0.0`` for an accepted/rejected attempt at window ``w + 1`` in block ``i``, and
     ``nan`` when that window made no attempt (neighbor ``-1``).  Row ``i`` aligns with the
     **pre-swap** occupancy ``trajectory[i]``.
+
+    .. warning::
+       **This array is indexed by WINDOW.  The trajectory is indexed by WALKER.**  The two
+       have the same shape and different column meaning, which is the single easiest way to
+       produce a plausible-looking but wrong acceptance number (ATTMOS/amberscope#17
+       review).  To ask "did *walker* ``k`` succeed at time ``t``", the window that walker
+       occupied must be looked up first::
+
+           accept[t, trajectory[t, k] - 1]     # correct
+           accept[t, k]                        # WRONG unless t == 0
+
+       At ``t == 0`` the walker permutation is the identity, so the two agree and a test
+       that only checks the first step cannot tell them apart.
+       :func:`exchange_probability_by_walker` does this translation via its ``walker_at``
+       table; anything else consuming ``accept`` must do the same.
     """
     if not exchanges:
         raise ValueError("no exchange blocks found in log")
 
-    window_count = max(rep for block in exchanges for rep, _, _ in block)
+    window_count = _window_count(exchanges)
     accept = np.full((len(exchanges), window_count), np.nan)
     for i, block in enumerate(exchanges):
         for rep, neigh, success in block:
@@ -294,6 +376,10 @@ def parse_log_with_acceptance(path: filepath_t) -> tuple[np.ndarray, np.ndarray]
     ``trajectory`` has shape ``(n_exchanges + 1, n_windows)`` and ``acceptance`` has shape
     ``(n_exchanges, n_windows)``; ``acceptance[i]`` is aligned with the pre-swap occupancy
     ``trajectory[i]``.
+
+    **The two arrays use different column conventions**: the trajectory is keyed by
+    *walker*, the acceptance by *window*.  See :func:`build_acceptance` for why that matters
+    and how to translate between them.
     """
     exchanges = parse_exchanges(read_log_text(path))
     return build_trajectory(exchanges), build_acceptance(exchanges)
