@@ -51,6 +51,8 @@ __all__ = (
     "missing_capabilities",
     "derives_from",
     "derived_parent",
+    "attaches_to_target",
+    "is_target_attached",
 )
 
 #: Factory as stored on a spec.
@@ -199,6 +201,59 @@ def derived_parent(factory: Callable[..., object]) -> Optional[SpecFactory]:
         ``None`` means the factory hangs directly off the analysis source.
     """
     return getattr(factory, "derives_from", None)
+
+
+def attaches_to_target(factory: SpecFactory) -> SpecFactory:
+    """Mark ``factory`` as hanging off the *target node*, not the analysis source.
+
+    Almost every factory consumes a trajectory, so for a lambda target it is wired after
+    the :class:`~amberscope.worknodes.stateslice.ScopeStateSlice` that resolves one window.
+    A few consume something the target itself emits and the slice does not forward -- the
+    replica-exchange family reads ``Remlog``, which ``ScopeStateSlice`` does not carry.
+
+    Such a factory is also *per target*, not per ``(target, window)``: one ``LambdaMDRun``
+    writes one remlog regardless of how many windows are sliced out of it, so building one
+    node per window would run identical work ``len(states)`` times.
+
+    This is a **marker, not a fourth tuple.**  ``AnalysisSpec``'s own notes warn against
+    adding tiers, and a tuple would mean touching ``__or__``, ``__len__``,
+    ``bound_factories`` and all three ``*_factories_for`` splitters; attachment level is a
+    property of a factory, not a new level of the graph.
+
+    Like :func:`requires` and :func:`derives_from`, the marker is set as an attribute on
+    the **unwrapped** function: ``__or__`` de-duplicates by identity, and module-level
+    factories pickle by reference for checkpointing.
+
+    Examples
+    --------
+    >>> @attaches_to_target
+    ... def _remlog(spec, wnid, target):
+    ...     ...
+    >>> is_target_attached(_remlog)
+    True
+    """
+    factory.attaches_to_target = True  # type: ignore[attr-defined]
+    return factory
+
+
+def is_target_attached(factory: Callable[..., object]) -> bool:
+    """Whether ``factory`` -- or the factory it derives from -- hangs off the target node.
+
+    **A derived factory inherits its parent's attachment level.**  Only the head of a
+    derived chain is marked; its children follow.  This mirrors the existing rule that a
+    derived factory carries its parent's ``requires`` set, and it is what keeps the two
+    from ever being wired to different sources -- a child hanging off a slice while its
+    parent hangs off the target would be unschedulable.
+    """
+    if getattr(factory, "attaches_to_target", False):
+        return True
+    parent = derived_parent(factory)
+    # Recurse rather than reading the parent's attribute directly. Today `__post_init__`
+    # caps chains at two levels so the difference is unreachable, but the class notes
+    # propose collapsing to a single `factories` tuple with per-entry markers -- under which
+    # a grandchild would report False, be partitioned into the slice-attached set, fail to
+    # find a parent that was built in the target chain, and be dropped silently.
+    return bool(parent is not None and is_target_attached(parent))
 
 
 def _split_by_env(
@@ -412,6 +467,104 @@ def _dihedrals(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkN
     )
 
 
+# ------------------------------------------------- replica-exchange factories
+#
+# None of these carries a `@requires` marker, deliberately. The capability vocabulary is
+# physical components -- protein, ligand, water -- and "the run wrote a remlog" is not one
+# of those. An unmarked factory reports `frozenset()` and so passes every environment,
+# which is correct: a REMD ladder is worth diagnosing on a binder leg exactly as much as
+# on a complex leg. The gate that *does* apply is a selector one: only an exchange-enabled
+# `LambdaMDRun` emits a `Remlog` at all. See `selectors.exchange_trials`.
+
+
+@attaches_to_target
+def _rem_replay(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del spec, target
+    from amberscope.worknodes.rem import ScopeREMWalkerTrajectory
+
+    return ScopeREMWalkerTrajectory(wnid)
+
+
+@derives_from(_rem_replay)
+def _rem_diffusion(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del spec, target
+    from amberscope.worknodes.rem import ScopeREMWalkerDiffusion
+
+    return ScopeREMWalkerDiffusion(wnid)
+
+
+@derives_from(_rem_replay)
+def _rem_occupancy(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del spec, target
+    from amberscope.worknodes.rem import ScopeREMOccupancy
+
+    return ScopeREMOccupancy(wnid)
+
+
+@derives_from(_rem_replay)
+def _rem_acceptance(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del spec, target
+    from amberscope.worknodes.rem import ScopeREMExchangeAcceptance
+
+    return ScopeREMExchangeAcceptance(wnid)
+
+
+@derives_from(_rem_replay)
+def _rem_flux(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.rem import ScopeREMExchangeFlux
+
+    return ScopeREMExchangeFlux(wnid, exchange_interval=spec.rem_exchange_interval)
+
+
+@derives_from(_rem_replay)
+def _rem_replica_flow(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.rem import ScopeREMReplicaFlow
+
+    return ScopeREMReplicaFlow(wnid, exchange_interval=spec.rem_exchange_interval)
+
+
+@derives_from(_rem_replay)
+def _rem_round_trips(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.rem import ScopeREMRoundTrips
+
+    return ScopeREMRoundTrips(wnid, exchange_interval=spec.rem_exchange_interval)
+
+
+@derives_from(_rem_replay)
+def _rem_convergence(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.rem import ScopeREMConvergence
+
+    return ScopeREMConvergence(wnid, n_blocks=spec.rem_blocks, exchange_interval=spec.rem_exchange_interval)
+
+
+@derives_from(_rem_replay)
+def _rem_drift(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.rem import ScopeREMWalkerDrift
+
+    return ScopeREMWalkerDrift(wnid, exchange_interval=spec.rem_exchange_interval)
+
+
+@derives_from(_rem_replay)
+def _rem_summary(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.rem import ScopeREMSummary
+
+    return ScopeREMSummary(wnid, exchange_interval=spec.rem_exchange_interval)
+
+
+@attaches_to_target
+def _rem_report(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.rem import ScopeREMReport
+
+    return ScopeREMReport(wnid, label=spec.window_label)
+
+
 @requires("protein", "ligand")
 def _report(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
@@ -506,6 +659,16 @@ class AnalysisSpec:
     contacts_barcode_top_n: int = 20
 
     torsion_bin_width_deg: float = 20.0
+
+    #: Time between exchange attempts, for the replica-exchange factories. Left at 1.0,
+    #: rates are reported per exchange attempt. The physical interval is derivable from the
+    #: mdin `numexchg`/`nstlim`, which `LambdaMDRun` knows but does not stamp on the
+    #: `Remlog`, so it cannot be discovered downstream.
+    rem_exchange_interval: float = 1.0
+    #: Contiguous blocks for the replica-exchange convergence check. Direction labels reset
+    #: at each block boundary, so more blocks means noisier per-block profiles.
+    rem_blocks: int = 2
+
     logger: Union[str, bool] = "file"
 
     #: Set by `inject_analysis` per (target, window) via `dataclasses.replace`, never
@@ -523,6 +686,10 @@ class AnalysisSpec:
             raise ValueError(f"contacts_min_occupancy must be within [0, 1]. Got: {self.contacts_min_occupancy}")
         if self.contacts_barcode_top_n < 1:
             raise ValueError(f"contacts_barcode_top_n must be >= 1. Got: {self.contacts_barcode_top_n}")
+        if self.rem_exchange_interval <= 0:
+            raise ValueError(f"rem_exchange_interval must be > 0. Got: {self.rem_exchange_interval}")
+        if self.rem_blocks < 2:
+            raise ValueError(f"rem_blocks must be >= 2. Got: {self.rem_blocks}")
         # A derived factory whose parent is missing would silently build nothing at
         # injection time. Catching it here points at the spec that is actually wrong.
         for factory in self.derived_factories:
@@ -536,6 +703,16 @@ class AnalysisSpec:
                 raise ValueError(
                     f"`derived_factories` entry {getattr(factory, '__name__', factory)!r} derives from "
                     f"{getattr(parent, '__name__', parent)!r}, which is absent from `factories`."
+                )
+            # A child hanging off a slice while its parent hangs off the target would be
+            # unschedulable, so the two must agree. `is_target_attached` already makes a
+            # child inherit its parent, which means this can only fail if a child is marked
+            # explicitly and its parent is not -- i.e. someone marked the wrong end.
+            if getattr(factory, "attaches_to_target", False) and not is_target_attached(parent):
+                raise ValueError(
+                    f"`derived_factories` entry {getattr(factory, '__name__', factory)!r} is marked "
+                    "`@attaches_to_target` but its parent is not. Mark the head of the chain; "
+                    "children inherit their parent's attachment."
                 )
 
     # ------------------------------------------------------------- composition
@@ -727,6 +904,45 @@ class AnalysisSpec:
         hard requirement of the default path.
         """
         return cls(terminal_factories=(_report,), **kwargs)
+
+    @classmethod
+    def rem(cls, **kwargs) -> "AnalysisSpec":
+        """Replica-exchange walker diffusion: 1 node plus 9 derived, plus 1 terminal.
+
+        Diagnoses whether the H-REMD ladder is mixing -- a run can produce clean RMSD,
+        contact and H-bond analysis while the ladder has a diffusion bottleneck that
+        quietly invalidates the free energy.
+
+        Every factory here hangs off the **target node**, not off a
+        :class:`~amberscope.worknodes.stateslice.ScopeStateSlice`: the input is ``Remlog``,
+        which the slice does not forward, and one ``LambdaMDRun`` writes one remlog no
+        matter how many windows are sliced out of it.  So this preset builds ``1 + 9 + 1``
+        nodes per *target*, not per ``(target, window)``.
+
+        Deliberately **not** part of :meth:`default`.  It only applies to exchange-enabled
+        runs, and a default ABFE production run already injects 72 nodes.  Compose it:
+
+        >>> spec = AnalysisSpec.default() | AnalysisSpec.rem()   # doctest: +SKIP
+
+        Pair it with :func:`~amberscope.injection.selectors.exchange_trials`, which drops
+        targets that ran without exchange and therefore emit no remlog at all.
+        """
+        return cls(
+            factories=(_rem_replay,),
+            derived_factories=(
+                _rem_diffusion,
+                _rem_occupancy,
+                _rem_acceptance,
+                _rem_flux,
+                _rem_replica_flow,
+                _rem_round_trips,
+                _rem_convergence,
+                _rem_drift,
+                _rem_summary,
+            ),
+            terminal_factories=(_rem_report,),
+            **kwargs,
+        )
 
     @classmethod
     def default(cls, **kwargs) -> "AnalysisSpec":

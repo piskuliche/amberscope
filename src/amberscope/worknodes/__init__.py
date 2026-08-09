@@ -1,5 +1,6 @@
 from .analysis import *  # noqa: F401,F403
 from .analysis import __all__ as _analysis_all
+from .rem import *  # noqa: F401,F403
 from .s3analysis import *  # noqa: F401,F403
 from .stateslice import *  # noqa: F401,F403
 from .trialcollect import *  # noqa: F401,F403
@@ -16,4 +17,16 @@ __all__ = tuple(_analysis_all) + (
     "ScopeTrialCollector",
     "ScopeTrialReport",
     "Watpocket",
+    # -- replica-exchange walker diffusion
+    "ScopeREMWalkerTrajectory",
+    "ScopeREMWalkerDiffusion",
+    "ScopeREMOccupancy",
+    "ScopeREMExchangeAcceptance",
+    "ScopeREMExchangeFlux",
+    "ScopeREMReplicaFlow",
+    "ScopeREMRoundTrips",
+    "ScopeREMConvergence",
+    "ScopeREMWalkerDrift",
+    "ScopeREMSummary",
+    "ScopeREMReport",
 )

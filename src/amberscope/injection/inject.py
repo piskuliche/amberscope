@@ -61,7 +61,13 @@ from amberstudio.flows import BaseFlow
 from amberstudio.worknodes import BaseWorkNode
 
 from amberscope.injection.selectors import TargetNode, production_trials
-from amberscope.injection.spec import AnalysisSpec, SpecFactory, derived_parent, missing_capabilities
+from amberscope.injection.spec import (
+    AnalysisSpec,
+    SpecFactory,
+    derived_parent,
+    is_target_attached,
+    missing_capabilities,
+)
 from amberscope.worknodes.s3analysis import build_s3_analysis_node
 from amberscope.worknodes.stateslice import ScopeStateSlice, lambda_tag
 from amberscope.worknodes.trialcollect import ScopeTrialCollector
@@ -337,9 +343,82 @@ def inject_analysis(
         for factory, missing in (*gated, *gated_derived, *gated_terminals):
             result.skipped.append((target_node.id, _factory_name(factory), missing))
 
+        # Split by attachment. A target-attached factory reads something the target itself
+        # emits and a `ScopeStateSlice` does not forward -- the replica-exchange family
+        # reads `Remlog` -- and is per *target*, not per (target, window): one LambdaMDRun
+        # writes one remlog no matter how many windows are sliced out of it.
+        target_factories = tuple(f for f in factories if is_target_attached(f))
+        source_factories = tuple(f for f in factories if not is_target_attached(f))
+        target_derived = tuple(f for f in derived_factories if is_target_attached(f))
+        source_derived = tuple(f for f in derived_factories if not is_target_attached(f))
+        target_terminals = tuple(f for f in terminal_factories if is_target_attached(f))
+        source_terminals = tuple(f for f in terminal_factories if not is_target_attached(f))
+
         # A fully gated target gets nothing at all -- not even a slice, which would
         # otherwise sit in the graph as a leaf and copy a trajectory for no consumer.
+        # Tested against *both* partitions: a REM-only spec has no slice-attached factory
+        # and must still be injected, and a target whose only kept factories are
+        # target-attached must still get no slice.
         if not factories:
+            continue
+
+        # A terminal has nothing to fan in over when its own partition built no heads.
+        # Both directions are reachable and both used to discard the node in silence:
+        # `AnalysisSpec.rem() | AnalysisSpec.report()` builds the full REM chain and then
+        # drops `_report`, and the docs actively encourage that composition. `skipped` is
+        # the mechanism the injector already uses to make a missing node visible, so use it
+        # rather than leaving the user with a successful injection short of what they asked
+        # for (ATTMOS/amberscope#20 review).
+        if not target_factories:
+            for factory in target_terminals:
+                result.skipped.append(
+                    (target_node.id, _factory_name(factory), frozenset({"no target-attached factory to fan in over"}))
+                )
+        if not source_factories:
+            for factory in source_terminals:
+                result.skipped.append(
+                    (target_node.id, _factory_name(factory), frozenset({"no slice-attached factory to fan in over"}))
+                )
+
+        # ---- target-attached chain: built once per target, before the window loop.
+        if target_factories:
+            target_provenance = _window_provenance(target_node, None)
+            target_suffix = f"_{target_node.node.id}"
+            # `window_label` does not exist out here; a target-attached terminal still
+            # needs a filename-safe discriminator, and the target id is the natural one.
+            target_spec = replace(spec, window_label=target_suffix.lstrip("_"))
+            built_on_target: dict[SpecFactory, BaseWorkNode] = {}
+            target_chain: list[BaseWorkNode] = []
+            for factory in target_factories:
+                node = factory(target_spec, f"{wnid_prefix}_{_factory_name(factory)}{target_suffix}", target_node)
+                writer.connect(target_node.node, node)
+                built_on_target[factory] = node
+                target_chain.append(node)
+                result.analysis_nodes.append(node)
+                result.provenance[node.id] = dict(target_provenance)
+            for factory in target_derived:
+                parent = built_on_target.get(derived_parent(factory))  # type: ignore[arg-type]
+                if parent is None:
+                    continue
+                node = factory(target_spec, f"{wnid_prefix}_{_factory_name(factory)}{target_suffix}", target_node)
+                writer.connect(parent, node)
+                target_chain.append(node)
+                result.analysis_nodes.append(node)
+                result.provenance[node.id] = dict(target_provenance)
+            for factory in target_terminals:
+                terminal = factory(target_spec, f"{wnid_prefix}_{_factory_name(factory)}{target_suffix}", target_node)
+                for chain_node in target_chain:
+                    writer.connect(chain_node, terminal)
+                result.analysis_nodes.append(terminal)
+                result.provenance[terminal.id] = dict(target_provenance)
+                writer.link_to_leaf(terminal)
+            # Deliberately NOT added to `collector_parents`: the collector's axis is the MD
+            # frame, and these are indexed by exchange attempt. Same exclusion, and the
+            # same reason, as the derived contact-frequency tables.
+
+        if not source_factories:
+            # Everything this target kept is target-attached, so there is nothing for a
+            # slice to feed. Creating one would leave an orphan leaf copying a trajectory.
             continue
 
         windows: list[Optional[Union[str, float]]]
@@ -378,7 +457,7 @@ def inject_analysis(
             direct_nodes: list[BaseWorkNode] = []
             derived_nodes: list[BaseWorkNode] = []
             node_by_factory: dict[SpecFactory, BaseWorkNode] = {}
-            for factory in factories:
+            for factory in source_factories:
                 node = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
                 writer.connect(source, node)
                 direct_nodes.append(node)
@@ -391,7 +470,7 @@ def inject_analysis(
             # but not `ScopeTrialCollector`, which excludes the contact-frequency
             # tables on purpose -- they are already reduced over frames and carry no
             # frame axis (see `trialcollect._CSV_TYPES`).
-            for factory in derived_factories:
+            for factory in source_derived:
                 parent_factory = derived_parent(factory)
                 parent = node_by_factory.get(parent_factory)  # type: ignore[arg-type]
                 if parent is None:
@@ -411,7 +490,7 @@ def inject_analysis(
 
             collector_parents.extend(direct_nodes)
 
-            for factory in terminal_factories:
+            for factory in source_terminals:
                 terminal = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
                 for chain_node in (*direct_nodes, *derived_nodes):
                     writer.connect(chain_node, terminal)
