@@ -245,6 +245,88 @@ def test_read_log_text_decompresses_zst_and_tar_zst(tmp_path: Path) -> None:
     assert rem.read_log_text(tar_zst) == text
 
 
+def test_tar_archive_ignores_non_log_members(tmp_path: Path) -> None:
+    """A bundled mdout must not inject swaps into the replay.
+
+    Upstream's ``tar -xOf`` concatenated every member. Any line matching PAT_ROW -- two
+    leading integers and a trailing T/F plus a float, not an implausible Amber table shape --
+    would be appended to whichever exchange block was open.
+    """
+    zstandard = pytest.importorskip("zstandard")
+    text = _log_text([[(1, 2, True), (2, 1, True)]])
+    decoy = "     9     9    300.00 -1.00 -1.00 -0.00 -0.00    T        0.99\n"
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, payload in (("remd_sysA.log", text.encode()), ("mdout", decoy.encode())):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    path = tmp_path / "bundle.tar.zst"
+    path.write_bytes(zstandard.ZstdCompressor().compress(buffer.getvalue()))
+
+    # Replica 9 would imply a 9-window ladder if the decoy leaked in.
+    traj = rem.parse_log(path)
+    assert traj.shape[1] == 2
+
+
+def test_tar_members_are_joined_with_a_newline(tmp_path: Path) -> None:
+    """A member lacking a trailing newline must not fuse onto the next member's first line."""
+    zstandard = pytest.importorskip("zstandard")
+    first = _log_text([[(1, 2, True), (2, 1, True)]]).rstrip("\n")  # no trailing newline
+    second = "# exchange        2\n" + _row(1, 2, True) + "\n" + _row(2, 1, True) + "\n"
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, payload in (("a_remd.log", first.encode()), ("b_remd.log", second.encode())):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    path = tmp_path / "bundle.tar.zst"
+    path.write_bytes(zstandard.ZstdCompressor().compress(buffer.getvalue()))
+
+    # Both exchange markers survive, so both blocks replay: 2 exchanges -> 3 rows.
+    assert rem.parse_log(path).shape[0] == 3
+
+
+def test_tar_archive_with_no_log_member_raises(tmp_path: Path) -> None:
+    zstandard = pytest.importorskip("zstandard")
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        info = tarfile.TarInfo("mdout")
+        payload = b"nothing useful\n"
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+    path = tmp_path / "bundle.tar.zst"
+    path.write_bytes(zstandard.ZstdCompressor().compress(buffer.getvalue()))
+
+    with pytest.raises(ValueError, match="no log-like member"):
+        rem.read_log_text(path)
+
+
+def test_decompression_is_bounded(tmp_path: Path) -> None:
+    """An operator-supplied archive must not be able to exhaust memory on a shared host."""
+    zstandard = pytest.importorskip("zstandard")
+    path = tmp_path / "big.log.zst"
+    path.write_bytes(zstandard.ZstdCompressor().compress(b"x" * 4096))
+
+    with pytest.raises(ValueError, match="decompresses to more than"):
+        rem._decompress_zst(path, max_output_bytes=64)
+
+
+def test_blocks_with_no_parseable_rows_raise_a_domain_error() -> None:
+    """The most likely real-world failure: Amber changes its row format.
+
+    PAT_EXCHANGE still matches, PAT_ROW stops, and the bare stdlib
+    "max() arg is an empty sequence" names nothing about remlog parsing.
+    """
+    text = "# exchange        1\nsome unrecognised row format\n"
+    exchanges = rem.parse_exchanges(text)
+    assert exchanges == [[]], "the block is found but empty"
+    with pytest.raises(ValueError, match="PAT_ROW may not match"):
+        rem.build_trajectory(exchanges)
+
+
 def test_parse_log_with_acceptance_round_trips_from_disk(tmp_path: Path) -> None:
     blocks = [[(1, 2, True), (2, 1, True)], [(1, 2, False), (2, 1, False)]]
     path = tmp_path / "remd_sysA.log"
@@ -430,3 +512,63 @@ def test_sample_windows_spans_the_ladder(mixing_trajectory: np.ndarray) -> None:
     assert rem.sample_windows(mixing_trajectory, n=3) == [1, 3, 6]
     # Fewer windows than requested returns every one of them.
     assert rem.sample_windows(np.zeros((2, 2), dtype=int), n=5) == [1, 2]
+
+
+def test_acceptance_is_window_indexed_while_the_trajectory_is_walker_indexed() -> None:
+    """The two arrays have the same shape and different column meaning.
+
+    This is the easiest way to produce a plausible-but-wrong acceptance number
+    (ATTMOS/amberscope#17 review), and it is invisible at ``t == 0`` because the walker
+    permutation is the identity there. So this pins it at a step where it is *not*.
+    """
+    blocks = [
+        # Step 0: swap (1,2) and (3,4), so the permutation is non-identity from step 1 on.
+        [(1, 2, True), (2, 1, True), (3, 4, True), (4, 3, True)],
+        # Step 1: only window 1 and window 2 attempt; windows 3 and 4 sit out.
+        [(1, 2, False), (2, 1, False), (3, -1, False), (4, -1, False)],
+    ]
+    exchanges = rem.parse_exchanges(_log_text(blocks))
+    traj = rem.build_trajectory(exchanges)
+    accept = rem.build_acceptance(exchanges)
+
+    # After step 0 the walkers are permuted: walker 0 sits in window 2, walker 2 in window 4.
+    np.testing.assert_array_equal(traj[1], [2, 1, 4, 3])
+
+    # `accept` is keyed by WINDOW: windows 1 and 2 attempted, windows 3 and 4 did not.
+    np.testing.assert_array_equal(accept[1][:2], [0.0, 0.0])
+    assert np.isnan(accept[1][2]) and np.isnan(accept[1][3])
+
+    # Walker 2 sits in window 4, which made no attempt. Reading `accept[1, 2]` -- the
+    # walker index -- would say "window 3", also nan here, so use walker 3 to separate them:
+    # walker 3 sits in window 3 (no attempt) while `accept[1, 3]` is window 4 (no attempt).
+    # The unambiguous case is walker 1, which sits in window 1 and DID attempt.
+    walker = 1
+    window_of_walker = traj[1, walker]
+    assert window_of_walker == 1
+    assert accept[1, window_of_walker - 1] == 0.0, "correct: translate walker -> window"
+
+    # And the naive read lands on a different column entirely.
+    assert window_of_walker - 1 != walker, "the two conventions genuinely disagree here"
+
+
+def test_exchange_probability_by_walker_does_the_translation() -> None:
+    """The public consumer credits an outcome to the walker that made it, not to the window.
+
+    Hand-computed: walker 0 starts in window 1 and both windows accept at step 0, so its
+    single attempt at window 1 succeeded.
+    """
+    blocks = [
+        [(1, 2, True), (2, 1, True)],
+        [(1, 2, False), (2, 1, False)],
+    ]
+    exchanges = rem.parse_exchanges(_log_text(blocks))
+    traj = rem.build_trajectory(exchanges)
+    accept = rem.build_acceptance(exchanges)
+
+    prob, attempts, marginal = rem.exchange_probability_by_walker(traj, accept)
+
+    # Walker 0: window 1 at t=0 (accepted), window 2 at t=1 (rejected).
+    assert attempts[0, 0] == 1.0 and prob[0, 0] == 1.0
+    assert attempts[0, 1] == 1.0 and prob[0, 1] == 0.0
+    # Pooled over walkers, each window saw one accept and one reject.
+    np.testing.assert_allclose(marginal, [0.5, 0.5])
