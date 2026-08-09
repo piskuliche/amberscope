@@ -160,9 +160,11 @@ DIALECT_PROLIF_WIDE = "prolif-wide"
 #: acceptance matrix, whose columns are the walkers/windows of that particular run.
 #:
 #: Deliberately distinct from :data:`DIALECT_PROLIF_WIDE`, which hardcodes four header
-#: levels: read this way a single-header matrix parses into a MultiIndex of nonsense, and
-#: ``load.read_table`` swallows the failure into ``None``.  Two wide formats are not one
-#: dialect just because both are wide.
+#: levels.  Read that way a single-header matrix does **not** raise: it parses, consuming
+#: the leading data rows as extra header levels, and returns a MultiIndex frame of nonsense
+#: with those rows gone.  The hazard is therefore silently wrong data reaching a caller,
+#: not a ``None`` the caller could check for.  Two wide formats are not one dialect just
+#: because both are wide.
 DIALECT_WIDE_MATRIX = "wide-matrix"
 #: Not tabular at all -- an image, an HTML document, a PDB.  See ``content_type``.
 DIALECT_OPAQUE = "opaque"

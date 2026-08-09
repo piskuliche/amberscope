@@ -74,8 +74,19 @@ def _row(replica: int, neighbor: int, success: bool) -> str:
     )
 
 
-def _write_remlog(directory: Path, n_exchanges: int = 60) -> Path:
-    """A four-window ladder that mixes, so round trips and traversals actually occur."""
+def _write_remlog(directory: Path, n_exchanges: int = 60, *, reject_modulus: int = 3) -> Path:
+    """A four-window ladder that mixes, so round trips and traversals actually occur.
+
+    **Not every attempt succeeds.** A deterministic share is rejected (with the default
+    modulus, 30 of 90 attempts over 60 exchanges), so acceptance and the flux/rate numerics
+    are exercised somewhere other than the degenerate 1.0 -- an all-accepting log makes
+    every acceptance probability exactly 1 and leaves every rejected-swap path unreached
+    (ATTMOS/amberscope#19 review).
+
+    The modulus must be coprime with the 2-step pairing cycle, or ``step`` and ``low``
+    share a parity that makes the test never fire: with a modulus of 4 this fixture rejects
+    nothing at all, which is how the original all-accepting version looked correct.
+    """
     lines = ["# Replica Exchange log file", f"# numexchg is {n_exchanges:10d}"]
     for step in range(n_exchanges):
         lines.append(f"# exchange {step + 1:8d}")
@@ -86,7 +97,12 @@ def _write_remlog(directory: Path, n_exchanges: int = 60) -> Path:
             paired[low + 1] = low
         for window in range(1, N_WINDOWS + 1):
             partner = paired.get(window, -1)
-            lines.append(_row(window, partner, partner != -1))
+            if partner == -1:
+                lines.append(_row(window, -1, False))
+                continue
+            low = min(window, partner)
+            success = ((step + low) % reject_modulus) != 0
+            lines.append(_row(window, partner, success))
     path = directory / f"remd_{SYSNAME}.log"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -385,3 +401,44 @@ def test_sibling_rem_nodes_do_not_collide_at_the_report(replay) -> None:
     second.run(outputs, cwd=workdir, sysname=SYSNAME)
 
     assert manifest_name(SYSNAME, first.id) != manifest_name(SYSNAME, second.id)
+
+
+def test_fixture_exercises_rejected_swaps(replay) -> None:
+    """Guard on the fixture itself.
+
+    An all-accepting log makes every acceptance probability exactly 1.0 and leaves the
+    rejected-swap paths unreached, so the acceptance and flux numerics would only ever be
+    tested at a degenerate value.
+    """
+    outputs, _ = replay
+    import pandas as pd
+
+    accept = pd.read_csv(Path(outputs[ScopeREMAcceptanceMatrixCSV.__name__].filepath), index_col=0)
+    values = accept.to_numpy()
+    assert (values == 0.0).any(), "no rejected swap in the fixture"
+    assert (values == 1.0).any(), "no accepted swap in the fixture"
+
+
+def test_acceptance_csv_reports_a_non_degenerate_probability(replay) -> None:
+    """With rejections present, the acceptance table must not be all-ones."""
+    outputs, workdir = replay
+    node = ScopeREMExchangeAcceptance(wnid="scope_rem_acceptance")
+    result = node.run(outputs, cwd=workdir, sysname=SYSNAME)
+
+    import pandas as pd
+
+    frame = pd.read_csv(Path(result[ScopeREMExchangeAcceptanceCSV.__name__].filepath))
+    observed = frame["acceptance_fraction"].dropna()
+    assert not observed.empty
+    assert (observed < 1.0).any(), "every cell accepted; the fixture is degenerate"
+    assert ((observed >= 0.0) & (observed <= 1.0)).all()
+
+
+def test_output_path_rejects_an_unsafe_sysname(tmp_path: Path) -> None:
+    """The single choke point for all eleven nodes, so the check is cheap and localised."""
+    from amberscope.worknodes.rem import _output_path
+
+    _output_path(tmp_path, ScopeREMOccupancyCSV, "sysA-1_ok.v2")
+    for bad in ("../escape", "a/b", "with space", ""):
+        with pytest.raises(ValueError, match="sysname must match"):
+            _output_path(tmp_path, ScopeREMOccupancyCSV, bad)
