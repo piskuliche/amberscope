@@ -184,8 +184,44 @@ spec = AnalysisSpec.rmsd(
 | `.dihedrals()` | Ligand rotatable-bond dihedrals | 1 | From amberscope |
 | `.report()` | Analysis HTML report | 1 | Terminal; requires all inputs |
 | `.default()` | RMSD, RMSF, HBonds, Contacts, Bridges | 5 | Excludes `.report()` |
+| `.rem()` | Replica-exchange walker diffusion | 11 | Attaches to the **target**, not a slice |
 
 **Note:** `.report()` is excluded from `.default()` because `AnalysisHTMLReport` declares every analysis artifact as a *required* input; it is only usable with a spec that produces all of them. `.contacts()` builds only `ProteinLigandContacts`; `ContactFrequencySummary` and `ContactBarcodePlot` consume its output and would need a second wiring level, which the injector does not support.
+
+### `.rem()`: replica-exchange diagnostics
+
+Answers a question the trajectory analyses cannot: **is the H-REMD ladder actually mixing?** A run
+can produce clean RMSD, contact and H-bond analysis while the lambda ladder has a diffusion
+bottleneck that quietly invalidates the free energy.
+
+```python
+from amberscope import AnalysisSpec, inject_analysis
+from amberscope.injection import exchange_trials
+
+inject_analysis(flow, AnalysisSpec.default() | AnalysisSpec.rem(), select=exchange_trials)
+```
+
+Two things make it behave differently from every other preset:
+
+**It attaches to the target node, not to a `ScopeStateSlice`.** Its input is `Remlog`, which the
+slice does not forward. And a remlog is *per run*: one `LambdaMDRun` writes one remlog no matter how
+many windows are sliced out of it, so `.rem()` builds `1 + 9 + 1` nodes **per target**, not per
+`(target, window)`. Changing `states=` does not change the REM node count.
+
+**Pair it with `exchange_trials`.** `LambdaMDRun` only writes a remlog when `exchange=True`, so
+pointing `.rem()` at a non-exchange trial would create nodes whose only input never arrives.
+`exchange_trials` is `production_trials` narrowed to the targets that actually exchange. (The
+shipped `FlowABFEProduction` builds its production trials with exchange on, so in practice this
+selects all of them.)
+
+REM factories carry **no capability requirements**, so no environment gates them out — a ladder is
+worth diagnosing on a binder leg exactly as much as on a complex leg.
+
+Its shared parameters are `rem_exchange_interval` (default `1.0`, i.e. rates per exchange attempt)
+and `rem_blocks` (default `2`, the convergence-check block count).
+
+`.rem()` is deliberately **not** part of `.default()`: a default ABFE production run already injects
+72 nodes, and this adds 11 per target on top.
 
 ### Shared parameters
 

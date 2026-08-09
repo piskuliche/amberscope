@@ -52,6 +52,15 @@ from amberscope.artifacts.analysis import (  # noqa: E402
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
     ScopeTrialReportHTML,
+    ScopeREMConvergenceCSV,
+    ScopeREMDiffusionCSV,
+    ScopeREMExchangeAcceptanceCSV,
+    ScopeREMExchangeFluxCSV,
+    ScopeREMOccupancyCSV,
+    ScopeREMReplicaFlowCSV,
+    ScopeREMRoundTripCSV,
+    ScopeREMTraversalTimeCSV,
+    ScopeREMWalkerDriftCSV,
     ScopeTrialStatsCSV,
     ScopeTrialSummaryCSV,
     WatpocketCSVFile,
@@ -340,6 +349,122 @@ def _write_all(directory: Path) -> dict[type, Path]:
                 "trial_spread_range": 0.0,
             }
             for metric in ("ligand-rmsd", "protein-ligand-hbonds:count")
+        ],
+    )
+    paths.update(_write_rem(directory))
+    return paths
+
+
+def _write_rem(directory: Path) -> dict[type, Path]:
+    """Fixtures for the replica-exchange plotters.
+
+    A four-window ladder, which is the smallest size that still has interior windows --
+    the drift plot scales its colours off the interior only, so a two-window fixture would
+    exercise the fallback rather than the real path.
+    """
+    windows = (1, 2, 3, 4)
+    paths: dict[type, Path] = {}
+
+    paths[ScopeREMDiffusionCSV] = _write_csv(
+        directory,
+        ScopeREMDiffusionCSV,
+        [
+            {"exchange": exchange, "start_window": window, "squared_displacement": float((exchange % 3) ** 2)}
+            for exchange in range(4)
+            for window in windows
+        ],
+    )
+    paths[ScopeREMOccupancyCSV] = _write_csv(
+        directory,
+        ScopeREMOccupancyCSV,
+        [
+            {"start_window": start, "window": window, "occupancy_fraction": 0.25}
+            for start in windows
+            for window in windows
+        ],
+    )
+    paths[ScopeREMExchangeAcceptanceCSV] = _write_csv(
+        directory,
+        ScopeREMExchangeAcceptanceCSV,
+        [
+            {"walker": walker, "window": window, "attempts_count": 40, "acceptance_fraction": 0.6}
+            for walker in windows
+            for window in windows
+        ],
+    )
+    paths[ScopeREMExchangeFluxCSV] = _write_csv(
+        directory,
+        ScopeREMExchangeFluxCSV,
+        [
+            {
+                "window": window,
+                "residence_count": 100,
+                # Blank at the reflecting endpoints, exactly as the work node writes them.
+                "k_up_per_attempt": "" if window == windows[-1] else 0.3,
+                "k_down_per_attempt": "" if window == windows[0] else 0.25,
+                "up_crossings_count": 30,
+                "down_crossings_count": 30,
+                "net_flux_per_attempt": 0.0,
+                "gross_flux_per_attempt": 0.6,
+            }
+            for window in windows
+        ],
+    )
+    paths[ScopeREMReplicaFlowCSV] = _write_csv(
+        directory,
+        ScopeREMReplicaFlowCSV,
+        [
+            {
+                "window": window,
+                "f_up_fraction": 1.0 - (index / (len(windows) - 1)),
+                "n_up_count": 50,
+                "n_down_count": 50,
+                "f_drop_fraction": 0.33,
+                "up_current_per_attempt": 0.01,
+                "diffusivity": 1.0,
+                "optimal_density": 1.0,
+            }
+            for index, window in enumerate(windows)
+        ],
+    )
+    paths[ScopeREMRoundTripCSV] = _write_csv(
+        directory,
+        ScopeREMRoundTripCSV,
+        [{"window": window, "round_trips_count": 3} for window in windows],
+    )
+    paths[ScopeREMTraversalTimeCSV] = _write_csv(
+        directory,
+        ScopeREMTraversalTimeCSV,
+        [{"traversal_index": index, "traversal_time_attempt": float(10 + index)} for index in range(6)],
+    )
+    paths[ScopeREMConvergenceCSV] = _write_csv(
+        directory,
+        ScopeREMConvergenceCSV,
+        [
+            {
+                "block_index": block,
+                "window": window,
+                "f_up_fraction": 1.0 - (index / (len(windows) - 1)),
+                "round_trips_count": 2,
+            }
+            for block in (0, 1)
+            for index, window in enumerate(windows)
+        ],
+    )
+    paths[ScopeREMWalkerDriftCSV] = _write_csv(
+        directory,
+        ScopeREMWalkerDriftCSV,
+        [
+            {
+                "walker": walker,
+                "window": window,
+                "k_up_per_attempt": 0.3,
+                "k_down_per_attempt": 0.25,
+                "drift_per_attempt": 0.05 * (1 if walker % 2 else -1),
+                "residence_count": 100,
+            }
+            for walker in windows
+            for window in windows
         ],
     )
     return paths

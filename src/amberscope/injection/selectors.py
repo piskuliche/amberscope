@@ -16,6 +16,7 @@ absent -- notably ``env``, which no work node carries as an attribute.
 from __future__ import annotations
 
 import fnmatch
+import logging
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -27,6 +28,8 @@ from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.md import MDRun
 from amberstudio.worknodes.mdalchemical import BaseLambdaMDWorkNode, LambdaMDRun
 
+logger = logging.getLogger(__name__)
+
 __all__ = (
     "TargetNode",
     "TRIAL_WNID_RE",
@@ -36,6 +39,7 @@ __all__ = (
     "select_md_nodes",
     "select_lambda_nodes",
     "production_trials",
+    "exchange_trials",
 )
 
 #: Environments emitted by ``FlowABFEProduction`` / ``FlowRBFEOptProduction``.
@@ -223,6 +227,57 @@ def select_lambda_nodes(
         for node in _dag_nodes(dag)
         if _matches(node.id, include, exclude) and isinstance(node, base)
     ]
+
+
+def exchange_trials(
+    dag: nx.DiGraph,
+    *,
+    env: Optional[str] = None,
+    stage: Optional[str] = None,
+) -> list[TargetNode]:
+    """Select production trials that ran with Hamiltonian exchange on.
+
+    :func:`production_trials` narrowed to the targets that actually emit a ``Remlog``.
+    ``LambdaMDRun`` writes one only when ``exchange=True``
+    (``mdalchemical.py`` builds the path as ``... if self.exchange else None``), so a
+    replica-exchange spec pointed at a non-exchange trial would create nodes whose only
+    input never arrives.
+
+    The flag is read off the **live work node instance**, consistent with how
+    ``_describe`` already reads ``trial`` / ``env`` / ``stage`` / ``reverse``.  There is no
+    wnid convention encoding it, so there is no fallback: a node that does not expose
+    ``exchange`` is treated as not exchanging.
+
+    This is a *selector*, not a capability.  ``ENV_CAPABILITIES`` is a vocabulary of
+    physical components -- protein, ligand, water -- and "the run wrote a remlog" is not
+    one of those; expressing it there would also mean editing a mapping whose contents are
+    hard-asserted by the test suite.
+
+    Parameters
+    ----------
+    dag : nx.DiGraph
+        The flow or pipeline graph.
+    env : str, optional
+        Keep only this environment.
+    stage : str, optional
+        Keep only this stage.
+
+    Returns
+    -------
+    list of TargetNode
+    """
+    candidates = production_trials(dag, env=env, stage=stage)
+    selected = [target for target in candidates if bool(getattr(target.node, "exchange", False))]
+    if candidates and not selected:
+        # Distinguish "this run genuinely had no exchange" from "the attribute moved and
+        # this selector now matches nothing". Both produce an empty injection, and without
+        # a log the second is indistinguishable from success.
+        logger.info(
+            "exchange_trials selected 0 of %d production trials: none reports exchange=True. "
+            "If this run used H-REMD, check that LambdaMDRun still exposes an `exchange` attribute.",
+            len(candidates),
+        )
+    return selected
 
 
 def production_trials(

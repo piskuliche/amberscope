@@ -11,6 +11,9 @@ Public API
 that lets ``inject_analysis`` skip factories a target's environment cannot satisfy.
 ``derives_from``, ``derived_parent`` -- the second-level marker, for analysis nodes
 that consume another node's output instead of the trajectory.
+``attaches_to_target``, ``is_target_attached`` -- the attachment marker, for factories
+whose input the target emits but a ``ScopeStateSlice`` does not forward.
+``exchange_trials`` -- production trials that ran with Hamiltonian exchange on.
 """
 
 from .selectors import (
@@ -18,6 +21,7 @@ from .selectors import (
     KNOWN_ENVIRONMENTS,
     TRIAL_WNID_RE,
     TargetNode,
+    exchange_trials,
     parse_trial_wnid,
     production_trials,
     select_lambda_nodes,
@@ -27,8 +31,10 @@ from .spec import (
     AnalysisSpec,
     BoundFactory,
     SpecFactory,
+    attaches_to_target,
     derived_parent,
     derives_from,
+    is_target_attached,
     factory_requirements,
     missing_capabilities,
     requires,
@@ -50,8 +56,11 @@ __all__ = (
     "missing_capabilities",
     "derives_from",
     "derived_parent",
+    "attaches_to_target",
+    "is_target_attached",
     "parse_trial_wnid",
     "production_trials",
+    "exchange_trials",
     "select_lambda_nodes",
     "select_md_nodes",
 )

@@ -36,6 +36,16 @@ dependencies = [
     # contactsummary,report}.py; previously survived only transitively via
     # MDAnalysis.
     "pandas",
+    # Imported at module scope by analysis/rem.py (the vendored REMD walker-diffusion
+    # numerics). Same situation pandas was in: it only survived transitively via
+    # pandas/MDAnalysis, which is not a dependency amberscope declares.
+    "numpy",
+    # Imported at module scope by analysis/rem.py to decompress .zst / .tar.zst remlogs,
+    # and already hard-imported by flows/trajectoryanalysis.py. Declared for the same
+    # reason as numpy above: "already transitively present" is not a declaration, and
+    # read_log_text is a public entry point that would otherwise raise ModuleNotFoundError
+    # from inside a helper.
+    "zstandard",
 ]
 
 [project.optional-dependencies]

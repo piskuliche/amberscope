@@ -86,6 +86,15 @@ from amberscope.artifacts.analysis import (
     ProLIFContactsCSVFile,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
+    ScopeREMConvergenceCSV,
+    ScopeREMDiffusionCSV,
+    ScopeREMExchangeAcceptanceCSV,
+    ScopeREMExchangeFluxCSV,
+    ScopeREMOccupancyCSV,
+    ScopeREMReplicaFlowCSV,
+    ScopeREMRoundTripCSV,
+    ScopeREMTraversalTimeCSV,
+    ScopeREMWalkerDriftCSV,
     ScopeTrialStatsCSV,
     ScopeTrialSummaryCSV,
     WatpocketCSVFile,
@@ -112,6 +121,7 @@ __all__ = (
     "heatmap",
     "joint_distribution",
     "plotter_for",
+    "ridgeline",
     "timeseries",
 )
 
@@ -923,6 +933,105 @@ def _contacts_to_long(contacts: Optional[pd.DataFrame]) -> Optional[pd.DataFrame
     return long_df
 
 
+def ridgeline(
+    frame: pd.DataFrame,
+    *,
+    group: str,
+    x: str,
+    y: str,
+    title: Optional[str] = None,
+    overlap: float = 0.7,
+) -> Figure:
+    """Stacked, vertically offset filled curves -- one per value of ``group``.
+
+    Built as offset traces on a single axis rather than as subplots, because this module
+    has no subplot machinery and multi-panel output is expressed as a ``list[Figure]``
+    everywhere else.  A ridgeline is one figure: the comparison it exists to make is
+    between curves, which separate panels would break.
+
+    Parameters
+    ----------
+    frame : pd.DataFrame
+        Long table carrying ``group``, ``x`` and ``y``.
+    group : str
+        Column whose distinct values become the stacked rows, drawn bottom to top in
+        sorted order.
+    x, y : str
+        The shared horizontal axis, and the curve height.
+    title : str, optional
+        Figure title.
+    overlap : float, default 0.7
+        Fraction of a row's height a curve may intrude into the row above.  ``0`` stacks
+        without overlap; larger values pack more curves into the same height.
+
+    Returns
+    -------
+    Figure
+        Empty-with-a-message when a required column is absent, matching every other
+        primitive here: a missing input is a gap in the report, not an exception.
+    """
+    import plotly.graph_objects as go
+
+    missing = [name for name in (group, x, y) if name not in frame.columns]
+    if missing:
+        return _empty_figure(f"Ridgeline needs columns {missing}, which the table does not carry.")
+
+    groups = sorted(frame[group].dropna().unique())
+    if not groups:
+        return _empty_figure("Ridgeline table carried no groups.")
+
+    heights = frame[y].astype(float)
+    span = float(heights.max()) if len(heights) else 0.0
+    # Normalize so `overlap` means the same thing regardless of the data's magnitude.
+    step = (span / (1.0 + max(overlap, 0.0))) if span > 0 else 1.0
+
+    figure = go.Figure()
+    for position, key in enumerate(groups):
+        rows = frame[frame[group] == key].sort_values(x)
+        baseline = position * step
+        # Each ridge is drawn as an invisible baseline trace followed by the curve filling
+        # `tonexty` down to it. Filling `tonexty` against the *previous ridge* -- the obvious
+        # implementation -- shades the region between two curves, so the visible area under
+        # row k renders the difference between profiles k and k-1 rather than profile k.
+        # That is exactly the "inviting the reader to see structure that is not there" this
+        # module refuses elsewhere (ATTMOS/amberscope#18 review).
+        figure.add_trace(
+            go.Scatter(
+                x=rows[x],
+                y=[baseline] * len(rows),
+                mode="lines",
+                line=dict(width=0),
+                hoverinfo="skip",
+                showlegend=False,
+            )
+        )
+        figure.add_trace(
+            go.Scatter(
+                x=rows[x],
+                y=baseline + rows[y].astype(float),
+                mode="lines",
+                name=str(key),
+                fill="tonexty",
+                hovertemplate=f"{group}={key}<br>{x}=%{{x}}<br>{y}=%{{customdata:.4f}}<extra></extra>",
+                customdata=rows[y].astype(float),
+            )
+        )
+
+    figure.update_layout(
+        title=title,
+        xaxis_title=x,
+        yaxis=dict(
+            title=str(group),
+            tickmode="array",
+            tickvals=[position * step for position in range(len(groups))],
+            ticktext=[str(key) for key in groups],
+        ),
+        height=max(_HEIGHT, 46 * len(groups) + 140),
+        **LAYOUT,
+    )
+    return figure
+
+
 # -------------------------------------------------------------------- plotters
 
 
@@ -1135,6 +1244,207 @@ def _trial_stats_plot(frame: pd.DataFrame) -> Figure:
     return figure
 
 
+# ------------------------------------------------- replica-exchange plotters
+
+
+def _rem_diffusion_plot(frame: pd.DataFrame, *, title: Optional[str] = None) -> Figure:
+    """Squared displacement over exchanges, one trace per starting window.
+
+    Routed through :func:`timeseries` by renaming the exchange axis to ``frame``: the
+    primitive's x-axis choice is ``time_ps`` if present else ``frame``, and a remlog has
+    no ``time_ps``, so the exchange index lands on the x-axis by the ordinary rule rather
+    than by a special case.
+    """
+    if not {"exchange", "start_window", "squared_displacement"} <= set(frame.columns):
+        return _empty_figure("REM diffusion table carried no squared-displacement series.")
+    tidy = pd.DataFrame(
+        {
+            "frame": frame["exchange"],
+            "metric": "window " + frame["start_window"].astype(str),
+            "value": frame["squared_displacement"],
+        }
+    )
+    figure = timeseries(tidy, title=title or "Walker squared displacement")
+    figure.update_layout(xaxis_title="Exchange", yaxis_title="Squared displacement")
+    return figure
+
+
+def _rem_occupancy_plot(frame: pd.DataFrame, *, title: Optional[str] = None) -> Figure:
+    """Per-starting-window occupancy profiles, stacked as a ridgeline."""
+    return ridgeline(
+        frame,
+        group="start_window",
+        x="window",
+        y="occupancy_fraction",
+        title=title or "Window occupancy by starting window",
+    )
+
+
+def _rem_acceptance_plot(frame: pd.DataFrame, *, min_attempts: int = 10, title: Optional[str] = None) -> Figure:
+    """``P(accept | walker, window)`` as a walker x window heatmap.
+
+    Cells with fewer than ``min_attempts`` attempts are blanked rather than drawn: a
+    probability off two attempts is noise, and drawing it at full saturation next to one
+    off two thousand invites reading structure that is not there.
+    """
+    if not {"walker", "window", "acceptance_fraction"} <= set(frame.columns):
+        return _empty_figure("REM acceptance table carried no acceptance column.")
+    working = frame
+    if "attempts_count" in working.columns:
+        working = working.copy()
+        under = working["attempts_count"] < min_attempts
+        working.loc[under, "acceptance_fraction"] = float("nan")
+    return heatmap(
+        working,
+        index="walker",
+        columns="window",
+        values="acceptance_fraction",
+        title=title or "Exchange acceptance by walker and window",
+        zmin=0.0,
+        zmax=1.0,
+    )
+
+
+def _rem_flux_plots(frame: pd.DataFrame) -> list[Figure]:
+    """Nearest-neighbor rate constants, then the gross walker flux per boundary.
+
+    Net flux is deliberately not drawn: the walkers are a permutation of the windows at
+    every step, so it is identically zero across every boundary.  It stays a detail column
+    as a consistency check, not a chart.
+    """
+    figures: list[Figure] = []
+    for column, label in (("k_up_per_attempt", "Upward"), ("k_down_per_attempt", "Downward")):
+        if column in frame.columns:
+            figure = bars(frame, x="window", y=column, orientation="v", title=f"{label} exchange rate constant")
+            figures.append(_apply_titles(figure, artifact=ScopeREMExchangeFluxCSV, x="window", y=column))
+    if "gross_flux_per_attempt" in frame.columns:
+        figure = bars(
+            frame,
+            x="window",
+            y="gross_flux_per_attempt",
+            orientation="v",
+            title="Gross walker flux (dips at a bottleneck)",
+        )
+        figures.append(_apply_titles(figure, artifact=ScopeREMExchangeFluxCSV, x="window", y="gross_flux_per_attempt"))
+    return figures or [_empty_figure("REM flux table carried nothing plottable.")]
+
+
+def _rem_replica_flow_plots(frame: pd.DataFrame) -> list[Figure]:
+    """The replica-flow profile, then the window density it suggests.
+
+    ``f_up`` is drawn against the ideal linear profile: the largest gap to linearity is
+    the diffusion bottleneck, and without the reference line the curve alone does not say
+    where that is.
+    """
+    figures: list[Figure] = []
+    if "f_up_fraction" in frame.columns and "window" in frame.columns:
+        figure = bars(frame, x="window", y="f_up_fraction", orientation="v", title="Replica flow f(lambda)")
+        ordered = frame.sort_values("window")
+        count = len(ordered)
+        if count > 1:
+            import plotly.graph_objects as go
+
+            figure.add_trace(
+                go.Scatter(
+                    x=ordered["window"],
+                    y=[1.0 - index / (count - 1) for index in range(count)],
+                    mode="lines",
+                    name="ideal (linear)",
+                    line=dict(dash="dash"),
+                )
+            )
+        figures.append(_apply_titles(figure, artifact=ScopeREMReplicaFlowCSV, x="window", y="f_up_fraction"))
+    if "optimal_density" in frame.columns:
+        figure = bars(
+            frame,
+            x="window",
+            y="optimal_density",
+            orientation="v",
+            title="Suggested relative window density",
+        )
+        figures.append(_apply_titles(figure, artifact=ScopeREMReplicaFlowCSV, x="window", y="optimal_density"))
+    return figures or [_empty_figure("REM replica-flow table carried nothing plottable.")]
+
+
+def _rem_round_trip_plot(frame: pd.DataFrame, *, title: Optional[str] = None) -> Figure:
+    """Completed round trips per starting window."""
+    if "round_trips_count" not in frame.columns:
+        return _empty_figure("REM round-trip table carried no count column.")
+    figure = bars(frame, x="window", y="round_trips_count", orientation="v", title=title or "Round trips by window")
+    return _apply_titles(figure, artifact=ScopeREMRoundTripCSV, x="window", y="round_trips_count")
+
+
+def _rem_traversal_time_plot(frame: pd.DataFrame, *, title: Optional[str] = None) -> Figure:
+    """Distribution of endpoint-to-endpoint traversal durations."""
+    if "traversal_time_attempt" not in frame.columns:
+        return _empty_figure("REM traversal table carried no duration column.")
+    figure = distribution(frame, "traversal_time_attempt", title=title or "Traversal time distribution")
+    return _apply_titles(figure, artifact=ScopeREMTraversalTimeCSV, x="traversal_time_attempt")
+
+
+def _rem_convergence_plot(frame: pd.DataFrame, *, title: Optional[str] = None) -> Figure:
+    """``f_up`` per block, overlaid.  Overlapping curves mean a converged run."""
+    if not {"block_index", "window", "f_up_fraction"} <= set(frame.columns):
+        return _empty_figure("REM convergence table carried no per-block flow profile.")
+    tidy = pd.DataFrame(
+        {
+            "frame": frame["window"],
+            "metric": "block " + frame["block_index"].astype(str),
+            "value": frame["f_up_fraction"],
+        }
+    )
+    figure = timeseries(tidy, title=title or "Replica flow by block (overlap means converged)")
+    figure.update_layout(xaxis_title="Window", yaxis_title="Up-moving fraction (fraction)")
+    return figure
+
+
+def _rem_walker_drift_plot(frame: pd.DataFrame, *, min_residence: int = 10, title: Optional[str] = None) -> Figure:
+    """Per-walker net drift as a diverging walker x window heatmap.
+
+    The colour scale is symmetric about zero and set from the **interior** windows only.
+    The reflecting endpoints can only drift one way -- window 1 has nowhere to fall to --
+    so letting them set the range flattens every interior cell to white, which is exactly
+    the structure the plot exists to show.
+    """
+    if not {"walker", "window", "drift_per_attempt"} <= set(frame.columns):
+        return _empty_figure("REM drift table carried no drift column.")
+    working = frame
+    if "residence_count" in working.columns:
+        working = working.copy()
+        working.loc[working["residence_count"] < min_residence, "drift_per_attempt"] = float("nan")
+
+    windows = working["window"]
+    edges = (windows == windows.min()) | (windows == windows.max())
+    interior = working[~edges]
+    # Blank the reflecting endpoints rather than merely excluding them from the colour
+    # range. Window 1 has nowhere to fall to and the top window nowhere to climb to, so
+    # their drift is one-way by construction and carries no information. Scaling to the
+    # interior while still *drawing* them leaves them saturated at the extreme colour, which
+    # reads as "maximally drifting" rather than "out of range" -- the same mislead the
+    # min_attempts blanking exists to avoid (ATTMOS/amberscope#18 review).
+    if interior.empty:
+        return _empty_figure("REM drift table has no interior windows to compare.")
+    # Drop the endpoints outright rather than drawing them clipped. Doing it explicitly
+    # here, instead of blanking them and letting `pivot_table` discard all-NaN columns,
+    # keeps the omission a decision rather than a side effect -- and the title says so, so
+    # a missing first/last column cannot be read as missing data.
+    working = interior
+
+    extreme = float(interior["drift_per_attempt"].abs().max())
+    extreme = extreme if extreme > 0 else 1.0
+
+    return heatmap(
+        working,
+        index="walker",
+        columns="window",
+        values="drift_per_attempt",
+        title=title or "Per-walker net drift (reflecting endpoints excluded)",
+        colorscale="RdBu",
+        zmin=-extreme,
+        zmax=extreme,
+    )
+
+
 def _bind(function: Callable[..., Any], **bound: Any) -> Callable[..., Any]:
     """Return ``function`` with ``bound`` applied, keeping its name and docstring.
 
@@ -1181,6 +1491,18 @@ PLOTTERS: dict[type, Callable[..., Union[Figure, list[Figure]]]] = {
     # ------------------------------------------------------ collected outputs
     ScopeTrialSummaryCSV: _trial_summary_plots,
     ScopeTrialStatsCSV: _trial_stats_plot,
+    # --------------------------------------------- replica-exchange diffusion
+    # The two wide matrices carry no declared metrics and so need no plotter: they are
+    # the raw replay, and every chart below is derived from them by a work node.
+    ScopeREMDiffusionCSV: _rem_diffusion_plot,
+    ScopeREMOccupancyCSV: _rem_occupancy_plot,
+    ScopeREMExchangeAcceptanceCSV: _rem_acceptance_plot,
+    ScopeREMExchangeFluxCSV: _rem_flux_plots,
+    ScopeREMReplicaFlowCSV: _rem_replica_flow_plots,
+    ScopeREMRoundTripCSV: _rem_round_trip_plot,
+    ScopeREMTraversalTimeCSV: _rem_traversal_time_plot,
+    ScopeREMConvergenceCSV: _rem_convergence_plot,
+    ScopeREMWalkerDriftCSV: _rem_walker_drift_plot,
 }
 
 

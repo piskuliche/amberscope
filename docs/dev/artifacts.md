@@ -139,6 +139,47 @@ These are referenced by `ScopeTrialCollector` so they are aggregated correctly i
 
 These are referenced by `ScopeTrialCollector` and are required inputs to `AnalysisHTMLReport`.
 
+## Replica-exchange artifacts
+
+Outputs of the `ScopeREM*` work nodes, which read an Amber `Remlog` and replay its accepted swaps.
+**Every one is `row_scope="reduction"`**: a remlog has no trajectory frames, so these tables carry
+no `frame`/`time_ps` pair and never reach `ScopeTrialCollector`. See
+[Replica-exchange outputs](load_and_plot.md) for why.
+
+The raw replay, in `DIALECT_WIDE_MATRIX` (one header row, leading index column — not the four-level
+ProLIF format):
+
+- `ScopeREMWalkerTrajectoryCSV` (`scope-rem-walker-trajectory`, `.csv`) -- window occupied at each
+  exchange by each walker
+- `ScopeREMAcceptanceMatrixCSV` (`scope-rem-acceptance-matrix`, `.csv`) -- per-window accept/reject,
+  aligned with the **pre-swap** occupancy of the trajectory's matching row
+
+The derived diagnostics, all plain CSV:
+
+| Artifact | Prefix | Reports |
+|---|---|---|
+| `ScopeREMDiffusionCSV` | `scope-rem-diffusion` | squared displacement from each walker's start |
+| `ScopeREMOccupancyCSV` | `scope-rem-occupancy` | occupancy profile per starting window |
+| `ScopeREMExchangeAcceptanceCSV` | `scope-rem-exchange-acceptance` | `P(accept \| walker, window)` and its attempt counts |
+| `ScopeREMExchangeFluxCSV` | `scope-rem-exchange-flux` | per-window rate constants, per-boundary walker flux |
+| `ScopeREMReplicaFlowCSV` | `scope-rem-replica-flow` | Trebst–Troyer `f(lambda)` and the suggested window density |
+| `ScopeREMRoundTripCSV` | `scope-rem-round-trip` | completed round trips per starting window |
+| `ScopeREMTraversalTimeCSV` | `scope-rem-traversal-time` | endpoint-to-endpoint durations, one row per traversal |
+| `ScopeREMConvergenceCSV` | `scope-rem-convergence` | replica flow recomputed per block, as a stationarity check |
+| `ScopeREMWalkerDriftCSV` | `scope-rem-walker-drift` | per-`(walker, window)` net drift `k_up - k_down` |
+
+And two opaque outputs:
+
+- `ScopeREMSummaryJSON` (`scope-rem-summary`, `.json`) -- headline metrics. Opaque by declaration,
+  so it carries no columns or metrics: the tabular content lives in the CSVs above.
+- `ScopeREMReportHTML` (`scope-rem-report`, `.html`) -- the dashboard, per *target* rather than per
+  `(target, window)`, because a remlog describes one whole `LambdaMDRun`.
+
+Three units were added to the vocabulary for this family: `per_attempt` and `per_ps` for rate
+constants (a first-order rate is 1/time, which nothing in the original eight could express) and
+`attempt` for a duration on the exchange axis. `ScopeREMExchangeFluxCSV` leaves `k_up` blank at the
+top window and `k_down` at the bottom: there is no boundary beyond either end.
+
 ## Artifact registration and naming rules
 
 ### New artifacts (Scope*)
