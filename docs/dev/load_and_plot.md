@@ -177,9 +177,11 @@ Densifying an exchange-indexed count against MD frames would produce a number th
 **The raw replay uses a new dialect.** `ScopeREMWalkerTrajectoryCSV` and
 `ScopeREMAcceptanceMatrixCSV` are wide matrices with one header row and a leading index column, so
 they declare `DIALECT_WIDE_MATRIX`. That is *not* `DIALECT_PROLIF_WIDE`, which hardcodes four header
-levels — read that way a single-header matrix parses into a MultiIndex of nonsense and `read_table`
-swallows the failure into `None`. Neither declares metrics, so neither has a plotter: every REM
-chart is derived from them by a work node.
+levels — read that way a single-header matrix does **not** raise. It parses, consuming the leading
+data rows as extra header levels, and returns a MultiIndex frame of nonsense with those rows gone.
+The hazard is silently wrong data reaching you, not a `None` you could check for, which is why this
+needs its own dialect. Neither declares metrics, so neither has a plotter: every REM chart is
+derived from them by a work node.
 
 ### Plotting by artifact, without choosing a primitive
 

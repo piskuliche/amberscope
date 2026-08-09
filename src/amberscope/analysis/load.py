@@ -393,9 +393,11 @@ def read_table(path: Union[str, Path], artifact: Optional[object] = None) -> Opt
             dataframe = pd.read_csv(file_path, header=[0, 1, 2, 3], index_col=0)
         elif schema.dialect == DIALECT_WIDE_MATRIX:
             # One header row and a leading index column. Distinct from the ProLIF branch
-            # above, which hardcodes four header levels -- reading a single-header matrix
-            # that way yields a MultiIndex of nonsense, and the failure lands in the
-            # `except` below as a silent `None`.
+            # above, which hardcodes four header levels: reading a single-header matrix that
+            # way does NOT raise -- it succeeds and consumes the leading data rows as extra
+            # header levels, returning a MultiIndex frame of nonsense with rows missing. So
+            # the hazard is silently wrong data reaching a caller, not a `None` it can
+            # check for, which is why this needs its own dialect rather than a fallback.
             dataframe = pd.read_csv(file_path, header=0, index_col=0)
         else:
             dataframe = pd.read_csv(file_path)

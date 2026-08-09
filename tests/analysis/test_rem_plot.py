@@ -14,7 +14,9 @@ quietly reverse:
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -26,6 +28,7 @@ from _workspace_harness import require_plotly  # noqa: E402
 from amberscope.analysis import load, plot  # noqa: E402
 from amberscope.analysis.schema import (  # noqa: E402
     DIALECT_PROLIF_WIDE,
+    SCHEMAS,
     DIALECT_WIDE_MATRIX,
     ROW_SCOPE_REDUCTION,
     schema_for,
@@ -87,17 +90,35 @@ def test_read_table_parses_a_single_header_wide_matrix(tmp_path: Path) -> None:
     assert frame.iloc[2].tolist() == [3, 1, 4, 2]
 
 
-def test_reading_a_wide_matrix_the_prolif_way_would_have_failed_silently(tmp_path: Path) -> None:
-    """Why the new dialect exists, asserted rather than asserted-in-a-comment.
+def test_reading_a_wide_matrix_the_prolif_way_returns_silently_wrong_data(tmp_path: Path) -> None:
+    """Why the new dialect exists, asserted rather than left in a comment.
 
-    ``read_table`` swallows a parse failure into ``None``, so reusing the four-header
-    ProLIF reader here would not raise -- the table would simply never be drawn.
+    The ProLIF reader does **not** raise on a single-header matrix, so the surrounding
+    ``except`` never fires and no ``None`` is returned. It succeeds, consuming the leading
+    data rows as extra header levels, and hands back a MultiIndex frame with those rows
+    gone. Silently wrong data is a worse failure than ``None``, and it is what a shared
+    dialect would have produced.
     """
     path = _write_walker_trajectory(tmp_path)
+
+    # The raw pandas behaviour: parses, does not raise, loses rows.
     prolif_style = pd.read_csv(path, header=[0, 1, 2, 3], index_col=0)
-    # Four header levels over a one-header file consume the data rows as headers.
     assert isinstance(prolif_style.columns, pd.MultiIndex)
     assert len(prolif_style) < 3
+
+    # And the real path through `read_table`, with the schema forced to the ProLIF dialect,
+    # so a future change to that branch or to the `except` is caught here.
+    with patch.dict(
+        SCHEMAS,
+        {ScopeREMWalkerTrajectoryCSV: replace(SCHEMAS[ScopeREMWalkerTrajectoryCSV], dialect=DIALECT_PROLIF_WIDE)},
+    ):
+        wrong = load.read_table(path, ScopeREMWalkerTrajectoryCSV)
+    # Either a garbage frame or None -- what must NOT happen is a correct 3-row read.
+    assert wrong is None or len(wrong) < 3
+
+    # The declared dialect gets it right.
+    correct = load.read_table(path, ScopeREMWalkerTrajectoryCSV)
+    assert correct is not None and len(correct) == 3
 
 
 def test_the_raw_replay_matrices_have_no_plotter() -> None:
@@ -124,12 +145,35 @@ def test_ridgeline_stacks_one_trace_per_group() -> None:
     )
     figure = plot.ridgeline(frame, group="start_window", x="window", y="occupancy_fraction")
 
-    assert len(figure.data) == 3
-    assert [trace.name for trace in figure.data] == ["1", "2", "3"]
+    # Two traces per group: an invisible baseline, then the curve filling down to it.
+    ridges = [t for t in figure.data if t.name]
+    assert len(ridges) == 3
+    assert [t.name for t in ridges] == ["1", "2", "3"]
     # Offset, not overplotted: each row sits above the previous one.
-    baselines = [min(trace.y) for trace in figure.data]
+    baselines = [min(t.y) for t in ridges]
     assert baselines == sorted(baselines)
     assert baselines[0] < baselines[-1]
+
+
+def test_ridgeline_fills_each_curve_to_its_own_baseline() -> None:
+    """Not to the previous ridge, which would shade the difference between two profiles.
+
+    With `fill="tonexty"` against the preceding *ridge*, the visible area under row k is
+    profile k minus profile k-1. Every ridge therefore gets its own flat baseline trace
+    immediately before it.
+    """
+    require_plotly()
+    frame = pd.DataFrame([{"g": g, "x": x, "y": 0.1 * g} for g in (1, 2, 3) for x in (1, 2, 3)])
+    figure = plot.ridgeline(frame, group="g", x="x", y="y")
+
+    assert len(figure.data) == 6, "one baseline + one curve per group"
+    for index in range(0, 6, 2):
+        baseline, curve = figure.data[index], figure.data[index + 1]
+        assert baseline.showlegend is False and baseline.name is None
+        assert len(set(baseline.y)) == 1, "the baseline is flat"
+        assert curve.fill == "tonexty"
+        # The curve fills down to its *own* flat baseline, not to the previous curve.
+        assert min(curve.y) >= baseline.y[0]
 
 
 def test_ridgeline_reports_a_missing_column_instead_of_raising() -> None:
@@ -185,20 +229,33 @@ def test_drift_colour_scale_ignores_the_reflecting_endpoints() -> None:
     assert figure.data[0].zmax == pytest.approx(0.2)
     assert figure.data[0].zmin == pytest.approx(-0.2)
 
+    # And the endpoints are excluded outright, not drawn clipped: a cell rendered at the
+    # extreme colour reads as "maximally drifting" rather than "out of range". The title
+    # says so, so the narrower x-axis cannot be mistaken for missing data.
+    assert [str(w) for w in figure.data[0].x] == ["2"], "only interior windows are drawn"
+    assert "endpoints excluded" in figure.layout.title.text
+
 
 def test_drift_plot_blanks_cells_below_the_residence_floor() -> None:
     require_plotly()
+    # Four windows, so two survive the endpoint exclusion. Walker 1 must keep at least one
+    # real value alongside its sub-threshold cell, or `pivot_table` drops the whole row as
+    # all-NaN and there is no blanked cell left to assert on.
     frame = pd.DataFrame(
         [
-            {"walker": 1, "window": 1, "drift_per_attempt": 9.0, "residence_count": 1},
-            {"walker": 1, "window": 2, "drift_per_attempt": 0.1, "residence_count": 100},
-            {"walker": 2, "window": 1, "drift_per_attempt": 0.2, "residence_count": 100},
-            {"walker": 2, "window": 2, "drift_per_attempt": -0.1, "residence_count": 100},
+            {
+                "walker": walker,
+                "window": window,
+                "drift_per_attempt": 0.1,
+                "residence_count": 1 if (walker, window) == (1, 2) else 100,
+            }
+            for walker in (1, 2, 3)
+            for window in (1, 2, 3, 4)
         ]
     )
     figure = plot._rem_walker_drift_plot(frame, min_residence=10)
     values = [value for row in figure.data[0].z for value in row]
-    assert any(value != value for value in values)
+    assert any(value != value for value in values), "the 1-residence cell should be NaN"
 
 
 def test_replica_flow_plot_draws_the_ideal_linear_reference() -> None:
