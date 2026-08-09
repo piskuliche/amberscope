@@ -248,7 +248,12 @@ def is_target_attached(factory: Callable[..., object]) -> bool:
     if getattr(factory, "attaches_to_target", False):
         return True
     parent = derived_parent(factory)
-    return bool(parent is not None and getattr(parent, "attaches_to_target", False))
+    # Recurse rather than reading the parent's attribute directly. Today `__post_init__`
+    # caps chains at two levels so the difference is unreachable, but the class notes
+    # propose collapsing to a single `factories` tuple with per-entry markers -- under which
+    # a grandchild would report False, be partitioned into the slice-attached set, fail to
+    # find a parent that was built in the target chain, and be dropped silently.
+    return bool(parent is not None and is_target_attached(parent))
 
 
 def _split_by_env(
@@ -703,7 +708,7 @@ class AnalysisSpec:
             # unschedulable, so the two must agree. `is_target_attached` already makes a
             # child inherit its parent, which means this can only fail if a child is marked
             # explicitly and its parent is not -- i.e. someone marked the wrong end.
-            if getattr(factory, "attaches_to_target", False) and not getattr(parent, "attaches_to_target", False):
+            if getattr(factory, "attaches_to_target", False) and not is_target_attached(parent):
                 raise ValueError(
                     f"`derived_factories` entry {getattr(factory, '__name__', factory)!r} is marked "
                     "`@attaches_to_target` but its parent is not. Mark the head of the chain; "

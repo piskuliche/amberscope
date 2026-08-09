@@ -345,3 +345,77 @@ def test_rem_provenance_carries_no_lambda() -> None:
 
     for node in result.analysis_nodes:
         assert result.provenance[node.id]["lambda"] == ""
+
+
+def test_an_orphaned_terminal_is_recorded_in_skipped_not_dropped_silently() -> None:
+    """`rem() | report()` is a composition the docs encourage, and it used to lose `_report`.
+
+    The REM chain is target-attached, so `source_factories` is empty and the window loop is
+    short-circuited -- taking the slice-attached terminal with it. `skipped` is the
+    mechanism the injector already uses to make a missing node visible; without an entry the
+    user gets a successful injection short of the node they asked for.
+    """
+    flow = _abfe_flow()
+    _enable_exchange(flow)
+    complex_only = lambda dag: [t for t in exchange_trials(dag) if t.env == "complex"]  # noqa: E731
+
+    result = inject_analysis(
+        flow, AnalysisSpec.rem() | AnalysisSpec.report(), select=complex_only, collect=False, report=False
+    )
+
+    names = {name for _, name, _ in result.skipped}
+    assert "report" in names, "the dropped slice-attached terminal must be reported"
+    reasons = {r for _, name, missing in result.skipped if name == "report" for r in missing}
+    assert any("slice-attached" in r for r in reasons)
+    # The REM chain itself still built.
+    assert any(isinstance(n, ScopeREMWalkerTrajectory) for n in result.analysis_nodes)
+
+
+def test_a_target_attached_terminal_without_a_target_head_is_also_recorded() -> None:
+    """The mirror case: a target-attached terminal with only slice-attached factories."""
+    from amberscope.injection.spec import _ligand_rmsd, _rem_report
+
+    flow = _abfe_flow()
+    _enable_exchange(flow)
+    spec = AnalysisSpec(factories=(_ligand_rmsd,), terminal_factories=(_rem_report,))
+
+    result = inject_analysis(flow, spec, select=exchange_trials, states=("first",), collect=False, report=False)
+
+    reasons = {r for _, name, missing in result.skipped if name == "rem_report" for r in missing}
+    assert any("target-attached" in r for r in reasons)
+
+
+def test_is_target_attached_recurses_through_a_chain() -> None:
+    """Guards the single-tuple collapse the spec notes propose as the future direction.
+
+    A grandchild reading only its parent's raw attribute would report False, be partitioned
+    into the slice-attached set, and be dropped when its parent turned out to be in the
+    target chain.
+    """
+    from amberscope.injection.spec import derives_from
+
+    @attaches_to_target
+    def _root(spec, wnid, target):  # pragma: no cover - never called
+        ...
+
+    @derives_from(_root)
+    def _child(spec, wnid, target):  # pragma: no cover - never called
+        ...
+
+    @derives_from(_child)
+    def _grandchild(spec, wnid, target):  # pragma: no cover - never called
+        ...
+
+    assert is_target_attached(_child) is True
+    assert is_target_attached(_grandchild) is True
+
+
+def test_exchange_trials_logs_when_it_selects_nothing(caplog) -> None:
+    """An empty selection from a renamed attribute is indistinguishable from success."""
+    import logging
+
+    flow = _abfe_flow()
+    _disable_exchange(flow)
+    with caplog.at_level(logging.INFO, logger="amberscope.injection.selectors"):
+        assert exchange_trials(flow.dag) == []
+    assert any("selected 0 of" in record.message for record in caplog.records)

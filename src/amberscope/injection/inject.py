@@ -362,6 +362,24 @@ def inject_analysis(
         if not factories:
             continue
 
+        # A terminal has nothing to fan in over when its own partition built no heads.
+        # Both directions are reachable and both used to discard the node in silence:
+        # `AnalysisSpec.rem() | AnalysisSpec.report()` builds the full REM chain and then
+        # drops `_report`, and the docs actively encourage that composition. `skipped` is
+        # the mechanism the injector already uses to make a missing node visible, so use it
+        # rather than leaving the user with a successful injection short of what they asked
+        # for (ATTMOS/amberscope#20 review).
+        if not target_factories:
+            for factory in target_terminals:
+                result.skipped.append(
+                    (target_node.id, _factory_name(factory), frozenset({"no target-attached factory to fan in over"}))
+                )
+        if not source_factories:
+            for factory in source_terminals:
+                result.skipped.append(
+                    (target_node.id, _factory_name(factory), frozenset({"no slice-attached factory to fan in over"}))
+                )
+
         # ---- target-attached chain: built once per target, before the window loop.
         if target_factories:
             target_provenance = _window_provenance(target_node, None)

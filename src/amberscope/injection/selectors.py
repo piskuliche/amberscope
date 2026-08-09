@@ -16,6 +16,7 @@ absent -- notably ``env``, which no work node carries as an attribute.
 from __future__ import annotations
 
 import fnmatch
+import logging
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -26,6 +27,8 @@ import networkx as nx
 from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.md import MDRun
 from amberstudio.worknodes.mdalchemical import BaseLambdaMDWorkNode, LambdaMDRun
+
+logger = logging.getLogger(__name__)
 
 __all__ = (
     "TargetNode",
@@ -263,11 +266,18 @@ def exchange_trials(
     -------
     list of TargetNode
     """
-    return [
-        target
-        for target in production_trials(dag, env=env, stage=stage)
-        if bool(getattr(target.node, "exchange", False))
-    ]
+    candidates = production_trials(dag, env=env, stage=stage)
+    selected = [target for target in candidates if bool(getattr(target.node, "exchange", False))]
+    if candidates and not selected:
+        # Distinguish "this run genuinely had no exchange" from "the attribute moved and
+        # this selector now matches nothing". Both produce an empty injection, and without
+        # a log the second is indistinguishable from success.
+        logger.info(
+            "exchange_trials selected 0 of %d production trials: none reports exchange=True. "
+            "If this run used H-REMD, check that LambdaMDRun still exposes an `exchange` attribute.",
+            len(candidates),
+        )
+    return selected
 
 
 def production_trials(
