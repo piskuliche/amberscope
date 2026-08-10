@@ -79,6 +79,8 @@ from .schema import (
     AnalysisSchema,
     Column,
     Metric,
+    analysis_label_for,
+    labeled_prefix,
     metric_name,
     schema_for,
 )
@@ -135,6 +137,8 @@ class OutputRef:
     >>> ref = OutputRef(Path("ligand-rmsd_sys.dat"), LigandRMSDDataFile, schema)
     >>> ref.prefix
     'ligand-rmsd'
+    >>> OutputRef(Path("ligand-rmsd@lig1.dat"), LigandRMSDDataFile, schema).prefix
+    'ligand-rmsd@lig1'
     """
 
     path: Path
@@ -142,9 +146,26 @@ class OutputRef:
     schema: AnalysisSchema
 
     @property
-    def prefix(self) -> str:
-        """The artifact's filename prefix, which names its metrics."""
+    def base_prefix(self) -> str:
+        """The artifact **class**'s filename prefix, with no per-instance label."""
         return str(getattr(self.artifact_type, "prefix", self.artifact_type.__name__))
+
+    @property
+    def label(self) -> str:
+        """The per-instance analysis label this file carries, or ``""``."""
+        return analysis_label_for(self.path, self.base_prefix)
+
+    @property
+    def prefix(self) -> str:
+        """The name under which this file's metrics are published.
+
+        Labeled when the filename carries a label, so two sibling nodes -- the two
+        ligands of a dual-topology edge -- publish distinct metrics instead of one
+        pooled series.  Everything downstream (``read_series``, ``read_directory``,
+        ``_select_metric``) names metrics off this property, so this is the only
+        place the label has to be applied.
+        """
+        return labeled_prefix(self.base_prefix, self.label)
 
     def __str__(self) -> str:
         return f"{self.artifact_type.__name__}({self.path.name})"

@@ -29,17 +29,25 @@ from amberstudio.artifacts import ArtifactContainer, BatchArtifacts
 from amberstudio.primitives import dirpath_t
 from amberstudio.worknodes import BaseBatchWorkNode, worknodehelper
 
-from amberscope.analysis import SCHEMAS, metric_name, plot
+from amberscope.analysis import SCHEMAS, metric_name, plot, split_labeled_metric
 from amberscope.artifacts.analysis import ScopeTrialReportHTML, ScopeTrialSummaryCSV
 
 __all__ = ("ScopeTrialReport",)
 
 
-def _trace_label(env: str, trial: str, stage: str, lambda_value: str) -> str:
-    """Build a legend label from the four provenance columns."""
+def _trace_label(env: str, trial: str, stage: str, lambda_value: str, ligand: str = "") -> str:
+    """Build a legend label from the four provenance columns, plus any analysis label.
+
+    ``ligand`` is the per-instance analysis label carried in the metric name rather
+    than in the trial key -- the two ligands of a dual-topology edge share all four
+    provenance columns, so without it their traces would be indistinguishable in
+    the legend (and, worse, would land in the same ``_group_traces`` bucket).
+    """
     parts = [part for part in (env, f"t{trial}" if trial else "", stage) if part]
     if lambda_value:
         parts.append(f"λ={lambda_value}")
+    if ligand:
+        parts.append(ligand)
     return " / ".join(parts) if parts else "unlabeled"
 
 
@@ -143,17 +151,26 @@ class ScopeTrialReport(BaseBatchWorkNode):
         return xs[::stride], ys[::stride]
 
     def _group_traces(self, rows: list[dict[str, str]]) -> dict[str, dict[str, tuple[list[float], list[float]]]]:
-        """Group long-format rows into ``{metric: {label: (x, y)}}``."""
+        """Group long-format rows into ``{metric: {label: (x, y)}}``.
+
+        Grouping is on the metric's **base** name, with any analysis label moved
+        into the trace label instead.  Two ligands then share one card -- which is
+        the comparison a dual-topology run is asking for -- while keeping distinct
+        legend entries, and ``_METRIC_TITLES`` still resolves, since it is keyed by
+        declared (unlabeled) names.
+        """
         grouped: dict[str, dict[str, tuple[list[float], list[float]]]] = {}
         for row in rows:
-            metric = row.get("metric", "")
-            if not metric:
+            raw_metric = row.get("metric", "")
+            if not raw_metric:
                 continue
+            metric, ligand = split_labeled_metric(raw_metric)
             label = _trace_label(
                 row.get("env", ""),
                 row.get("trial", ""),
                 row.get("stage", ""),
                 row.get("lambda", ""),
+                ligand,
             )
             try:
                 value = float(row["value"])

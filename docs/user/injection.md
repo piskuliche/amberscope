@@ -271,6 +271,68 @@ The injector enforces this by creating one complete analysis chain per `(target,
 
 Keep `AnalysisSpec.default()` lean, and narrow `select=` / `states=` when the graph gets uncomfortable.
 
+## Two ligands: dual-topology RBFE
+
+`FlowRBFEOptProduction` is dual-topology — both transforming ligands live in one trajectory, at
+the Amber masks `:1` and `:2`. Every ligand-scoped analysis therefore describes *one* of them and
+needs to run twice:
+
+```python
+from amberscope import inject_dual_topology_analysis
+
+result = inject_dual_topology_analysis(
+    flow,
+    ligand1="resid 1",
+    ligand2="resid 2",
+    labels=("lig1", "lig2"),
+    states=("first", "last"),
+)
+```
+
+```{warning}
+These are **MDAnalysis selections, not Amber masks.** The flow's `:1` / `:2` become `"resid 1"` /
+`"resid 2"` here. Passing `":1"` fails at run time with `ValueError: Ligand selection matched 0
+atoms`, not at injection time.
+```
+
+What you get:
+
+- `ligand-rmsd@lig1.dat` / `ligand-rmsd@lig2.dat` per (trial, window) — the label goes in the
+  filename, between the artifact prefix and its suffix
+- metrics `ligand-rmsd@lig1` / `ligand-rmsd@lig2` in **one** `scope-trial-summary_<sysname>.csv`,
+  so the two ligands are directly comparable and their statistics do not pool
+- one `AnalysisHTMLReport` per (trial, window, ligand)
+- one `scope-trial-report.html`, with one "Ligand RMSD" card carrying one trace per (trial, ligand)
+
+For finer control, pass `LigandTarget` objects to `inject_analysis` directly — one per ligand, with
+an optional per-ligand `binding_site_selection`:
+
+```python
+from amberscope import LigandTarget, inject_analysis
+
+inject_analysis(flow, spec, ligands=(
+    LigandTarget(label="lig1", selection="resid 1"),
+    LigandTarget(label="lig2", selection="resid 2", binding_site_selection="protein and around 8 (resid 2)"),
+))
+```
+
+### What is shared, and what is duplicated
+
+Duplicated per ligand: everything marked `@per_ligand` — ligand RMSD, binding-site RMSD/RMSF,
+H-bonds, contacts (and the contact-frequency and barcode nodes derived from them), salt and water
+bridges, dihedrals — plus one `AnalysisHTMLReport` each.
+
+Shared across ligands: the `ScopeStateSlice`, the ligand-free analyses (`ProteinRMSD`), the
+`ScopeTrialCollector` and the `ScopeTrialReport`.
+
+```{note}
+Do **not** reach for two `inject_analysis()` calls with different `wnid_prefix` values. That
+produces two collectors (so no single table comparing the ligands) and two reporters that both
+write `scope-trial-report.html` and collide when copied to the flow leaf — plus a duplicated
+trajectory slice and a duplicated protein RMSD. One injection with `ligands=` is both cheaper and
+correct: 16 nodes per (target, window) against 18, without the collisions.
+```
+
 ### Acyclicity
 
 `inject_analysis()` asserts that the flow remains acyclic after injection. If this assertion fails, your selector or state configuration is invalid.

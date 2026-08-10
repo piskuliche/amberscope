@@ -9,11 +9,19 @@ import networkx as nx
 import pytest
 
 from amberstudio import Pipeline
-from amberstudio.flows import BaseFlow, FlowABFEProduction
+from amberstudio.flows import BaseFlow, FlowABFEProduction, FlowRBFEOptProduction
 from amberstudio.schedulers import ReferenceScheduler
 from amberstudio.worknodes.md import MDRun
 
-from amberscope.injection import AnalysisSpec, InjectionResult, inject_analysis
+from tests._workspace_harness import require_plotly, require_prolif
+
+from amberscope.injection import (
+    AnalysisSpec,
+    InjectionResult,
+    LigandTarget,
+    inject_analysis,
+    inject_dual_topology_analysis,
+)
 from amberscope.injection.selectors import select_md_nodes
 from amberscope.worknodes import ScopeStateSlice, ScopeTrialCollector, ScopeTrialReport
 
@@ -593,3 +601,208 @@ def test_pipeline_leaves_contain_only_true_leaves_after_injection(abfe_pipeline:
     expected = {n.id for n in abfe_pipeline.flow.nodes if abfe_pipeline.flow.out_degree(n) == 0}
     assert {n.id for n in abfe_pipeline.leaves} == expected
     assert len(abfe_pipeline.leaves) == len(set(id(n) for n in abfe_pipeline.leaves))
+
+
+# --------------------------------------------------------------- per-ligand injection
+
+
+LIGANDS = (
+    LigandTarget(label="lig1", selection="resid 1"),
+    LigandTarget(label="lig2", selection="resid 2"),
+)
+
+
+def _rbfeopt_flow(name: str = "rbfeopt") -> FlowRBFEOptProduction:
+    return FlowRBFEOptProduction(name=name, end_trial_complex=1, end_trial_binder=1, **ABFE_KWARGS)
+
+
+def test_no_ligands_reproduces_the_existing_graph() -> None:
+    """The whole change must be invisible to every caller who passes no ligands.
+
+    Node-for-node and wnid-for-wnid, not merely "the same count": the per-ligand
+    loop runs once with ``spec.ligand`` unset, and the suffix it builds must be the
+    ligand-free one. Anything else silently renames every existing analysis node.
+    """
+    spec = AnalysisSpec.default() | AnalysisSpec.report()
+
+    baseline = _abfe_flow("abfe_baseline")
+    explicit = _abfe_flow("abfe_baseline")
+
+    without = inject_analysis(baseline, spec, states=("first", "last"))
+    with_empty = inject_analysis(explicit, spec, states=("first", "last"), ligands=())
+
+    assert [node.id for node in without.created_nodes] == [node.id for node in with_empty.created_nodes]
+    assert without.provenance == with_empty.provenance
+    assert len(baseline.dag.nodes) == len(explicit.dag.nodes)
+
+
+def test_two_ligands_build_one_chain_each() -> None:
+    flow = _rbfeopt_flow()
+    result = inject_analysis(flow, AnalysisSpec.ligand_rmsd(), states=("last",), ligands=LIGANDS)
+
+    rmsd_ids = sorted(node.id for node in result.analysis_nodes)
+    assert rmsd_ids == [
+        "scope_ligand_rmsd_t1_binder_rbfeopt_last_lig1",
+        "scope_ligand_rmsd_t1_binder_rbfeopt_last_lig2",
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1",
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2",
+    ]
+    assert nx.is_directed_acyclic_graph(flow.dag)
+
+
+def test_two_ligands_share_one_state_slice() -> None:
+    """The slice is per (target, window). Duplicating it per ligand would copy the
+    trajectory twice for two analyses of the same frames -- the concrete cost that
+    makes one injection better than two."""
+    flow = _rbfeopt_flow()
+    result = inject_analysis(flow, AnalysisSpec.ligand_rmsd(), states=("first", "last"), ligands=LIGANDS)
+
+    slice_ids = sorted(node.id for node in result.slices)
+    assert slice_ids == [
+        "scope_slice_t1_binder_rbfeopt_first",
+        "scope_slice_t1_binder_rbfeopt_last",
+        "scope_slice_t1_complex_rbfeopt_first",
+        "scope_slice_t1_complex_rbfeopt_last",
+    ]
+    # Both ligands' nodes hang off the same slice.
+    for slice_node in result.slices:
+        successors = list(flow.dag.successors(slice_node))
+        assert len(successors) == 2, "one node per ligand, off one slice"
+
+
+def test_two_ligands_share_one_collector_and_one_reporter() -> None:
+    """Two ``inject_analysis`` calls would give two of each; the second reporter's
+    ``scope-trial-report.html`` would then clobber the first at ``leaf``."""
+    flow = _rbfeopt_flow()
+    result = inject_analysis(flow, AnalysisSpec.default() | AnalysisSpec.report(), ligands=LIGANDS)
+
+    assert result.collector is not None
+    assert result.reporter is not None
+    assert len([n for n in flow.dag.nodes if isinstance(n, ScopeTrialCollector)]) == 1
+    assert len([n for n in flow.dag.nodes if isinstance(n, ScopeTrialReport)]) == 1
+
+    # Both ligands' direct nodes, and the shared one, reach that single collector --
+    # so the two ligands are comparable in one table. Derived nodes stay out, as they
+    # always have: they are already reduced over frames and carry no frame axis.
+    collected = set(result.collector.provenance)
+    assert {
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1",
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2",
+        "scope_protein_rmsd_t1_complex_rbfeopt_last",
+    } <= collected
+    assert not any("contact_frequency" in node_id or "contact_barcode" in node_id for node_id in collected)
+
+
+def test_ligand_free_factories_are_built_once() -> None:
+    """``_protein_rmsd`` describes the system, not a ligand.
+
+    Building it per ligand would double the compute *and* emit two nodes carrying the
+    same unlabeled ``protein-rmsd`` metric under the same provenance -- recreating the
+    stats pooling the label exists to prevent, one factory over.
+    """
+    flow = _rbfeopt_flow()
+    result = inject_analysis(
+        flow, AnalysisSpec.ligand_rmsd() | AnalysisSpec.protein_rmsd(), states=("last",), ligands=LIGANDS
+    )
+
+    protein = [node for node in result.analysis_nodes if "protein_rmsd" in node.id]
+    complex_protein = [node for node in protein if "complex" in node.id]
+    assert len(complex_protein) == 1, "one shared protein RMSD per (target, window)"
+    assert not complex_protein[0].id.endswith(("_lig1", "_lig2"))
+
+
+def test_derived_nodes_hang_off_their_own_ligands_parent() -> None:
+    """The subtle one: ``node_by_factory`` is per ligand.
+
+    ``ContactFrequencySummary`` derives from ``ProteinLigandContacts``. Sharing one
+    ``node_by_factory`` across the ligand loop would bind both summaries to whichever
+    contacts node was built last, so one ligand's summary would silently describe the
+    other ligand's contacts.
+    """
+    require_prolif()
+    flow = _rbfeopt_flow()
+    result = inject_analysis(flow, AnalysisSpec.contacts(), states=("last",), ligands=LIGANDS)
+
+    summaries = {
+        node.id: node for node in result.analysis_nodes if node.id.startswith("scope_contact_frequency_t1_complex")
+    }
+    assert set(summaries) == {
+        "scope_contact_frequency_t1_complex_rbfeopt_last_lig1",
+        "scope_contact_frequency_t1_complex_rbfeopt_last_lig2",
+    }
+    for label in ("lig1", "lig2"):
+        summary = summaries[f"scope_contact_frequency_t1_complex_rbfeopt_last_{label}"]
+        parents = [parent.id for parent in flow.dag.predecessors(summary)]
+        assert parents == [f"scope_contacts_t1_complex_rbfeopt_last_{label}"]
+
+
+def test_each_report_sees_one_artifact_per_class() -> None:
+    """One report per (target, window, ligand), because the scheduler demands it.
+
+    ``AnalysisHTMLReport`` sets neither ``takes_multiple_artifacts`` nor
+    ``takes_multiple_nodes``, so ``BaseScheduler.get_output_from_ancestors`` raises
+    ``RuntimeError`` when two ancestors deliver the same artifact class -- before
+    ``_run`` is ever entered. This asserts the scheduler's own condition directly:
+    no two predecessors of a report may declare the same output type.
+    """
+    require_plotly()
+    flow = _rbfeopt_flow()
+    result = inject_analysis(flow, AnalysisSpec.default() | AnalysisSpec.report(), states=("last",), ligands=LIGANDS)
+
+    reports = [node for node in result.analysis_nodes if node.id.startswith("scope_report_")]
+    # One window x two ligands, on the complex leg only: `_report` requires "protein",
+    # so the binder leg is gated out entirely before any ligand loop runs.
+    assert len(reports) == 2
+    assert all("complex" in node.id for node in reports)
+
+    for report_node in reports:
+        seen: dict[str, str] = {}
+        for parent in flow.dag.predecessors(report_node):
+            for artifact_type in getattr(parent, "output_artifact_types", ()) or ():
+                name = artifact_type.__name__
+                assert name not in seen, (
+                    f"{report_node.id} has two ancestors emitting {name}: {seen[name]} and {parent.id}. "
+                    "The scheduler rejects this before _run."
+                )
+                seen[name] = parent.id
+
+
+def test_duplicate_ligand_labels_are_rejected() -> None:
+    flow = _rbfeopt_flow()
+    with pytest.raises(ValueError, match="labels must be unique"):
+        inject_analysis(
+            flow,
+            AnalysisSpec.ligand_rmsd(),
+            ligands=(LigandTarget(label="lig1", selection="resid 1"), LigandTarget(label="lig1", selection="resid 2")),
+        )
+
+
+def test_inject_dual_topology_analysis_wires_both_ligands() -> None:
+    require_plotly()
+    flow = _rbfeopt_flow()
+
+    result = inject_dual_topology_analysis(
+        flow, ligand1="resid 1", ligand2="resid 2", labels=("lig1", "lig2"), states=("last",)
+    )
+
+    assert nx.is_directed_acyclic_graph(flow.dag)
+    assert result.collector is not None and result.reporter is not None
+    rmsd = sorted(node.id for node in result.analysis_nodes if node.id.startswith("scope_ligand_rmsd_"))
+    assert rmsd == [
+        "scope_ligand_rmsd_t1_binder_rbfeopt_last_lig1",
+        "scope_ligand_rmsd_t1_binder_rbfeopt_last_lig2",
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1",
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2",
+    ]
+
+
+def test_per_ligand_nodes_carry_their_ligands_selection_and_label() -> None:
+    """The label and the selection must travel together to the node."""
+    flow = _rbfeopt_flow()
+    result = inject_analysis(flow, AnalysisSpec.ligand_rmsd(), states=("last",), ligands=LIGANDS)
+
+    by_id = {node.id: node for node in result.analysis_nodes}
+    lig1 = by_id["scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1"]
+    lig2 = by_id["scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2"]
+    assert (lig1.selection, lig1.analysis_label) == ("resid 1", "lig1")
+    assert (lig2.selection, lig2.analysis_label) == ("resid 2", "lig2")

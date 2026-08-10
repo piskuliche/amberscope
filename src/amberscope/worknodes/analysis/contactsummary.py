@@ -11,7 +11,12 @@ import pandas as pd
 from amberstudio.artifacts import ArtifactContainer
 from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
-from amberstudio.worknodes.analysis.common import build_block_slices, validate_block_config
+from amberstudio.worknodes.analysis.common import (
+    build_block_slices,
+    labeled_output_path,
+    validate_analysis_label,
+    validate_block_config,
+)
 
 from amberscope.analysis import write_manifest
 from amberscope.artifacts.analysis import (
@@ -50,6 +55,7 @@ class ContactFrequencySummary(BaseSingleWorkNode):
         n_blocks: Optional[int] = None,
         block_size: Optional[int] = None,
         confidence_level: float = 0.95,
+        analysis_label: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -68,6 +74,7 @@ class ContactFrequencySummary(BaseSingleWorkNode):
             block_size=block_size,
             confidence_level=confidence_level,
         )
+        self.analysis_label = validate_analysis_label(analysis_label)
         self.min_occupancy = min_occupancy
         self.top_n = top_n
         self.block_average = block_average
@@ -76,9 +83,9 @@ class ContactFrequencySummary(BaseSingleWorkNode):
         self.confidence_level = confidence_level
 
     def _run(self, *, cwd: dirpath_t, sysname: str, binpath: Optional[filepath_t] = None, **kwargs) -> Any:
-        out_csv = self.work_dir / f"{ContactFrequencySummaryCSVFile.prefix}{ContactFrequencySummaryCSVFile.suffix}"
+        out_csv = labeled_output_path(self.work_dir, ContactFrequencySummaryCSVFile, self.analysis_label)
         out_block_csv = (
-            self.work_dir / f"{ContactFrequencyBlockSummaryCSVFile.prefix}{ContactFrequencyBlockSummaryCSVFile.suffix}"
+            labeled_output_path(self.work_dir, ContactFrequencyBlockSummaryCSVFile, self.analysis_label)
             if self.block_average
             else None
         )
@@ -212,6 +219,7 @@ class ContactBarcodePlot(BaseSingleWorkNode):
         *args,
         top_n: int = 20,
         min_occupancy: float = 0.0,
+        analysis_label: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -231,6 +239,7 @@ class ContactBarcodePlot(BaseSingleWorkNode):
             err_msg = f"min_occupancy must be between 0 and 1. Got: {min_occupancy}"
             node_logger.error(err_msg)
             raise ValueError(err_msg)
+        self.analysis_label = validate_analysis_label(analysis_label)
         self.top_n = top_n
         self.min_occupancy = min_occupancy
 
@@ -239,7 +248,7 @@ class ContactBarcodePlot(BaseSingleWorkNode):
         del binpath
         del kwargs
 
-        out_png = self.work_dir / f"{ContactBarcodePlotPNG.prefix}{ContactBarcodePlotPNG.suffix}"
+        out_png = labeled_output_path(self.work_dir, ContactBarcodePlotPNG, self.analysis_label)
         if self.skippable and self._try_and_skip(sysname, out_png=out_png):
             return self.output_artifacts  # type: ignore[has-type]
 

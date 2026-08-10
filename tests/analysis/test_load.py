@@ -37,8 +37,14 @@ from amberscope.analysis.load import (
     read_directory,
     read_series,
     read_table,
+    ref_for,
 )
-from amberscope.analysis.schema import DIALECT_PROLIF_WIDE, ROW_SCOPE_EVENT
+from amberscope.analysis.schema import (
+    DIALECT_PROLIF_WIDE,
+    ROW_SCOPE_EVENT,
+    analysis_label_for,
+    split_labeled_metric,
+)
 from amberscope.artifacts.analysis import (
     ContactBarcodePlotPNG,
     ContactFrequencySummaryCSVFile,
@@ -481,3 +487,103 @@ def test_read_directory_is_empty_for_a_directory_with_nothing_collectable(tmp_pa
     write_contact_frequency_csv(tmp_path)
     write_barcode_png(tmp_path)
     assert read_directory(tmp_path) == {}
+
+
+# ------------------------------------------------------------- analysis labels
+
+
+def test_a_sysname_discriminator_is_not_mistaken_for_a_label(outputs: Path) -> None:
+    """``ligand-rmsd_sys.dat`` must keep publishing the bare ``ligand-rmsd``.
+
+    The filename grammar spends ``_`` on the sysname and discriminator slots, so a
+    label delimited with ``_`` would be indistinguishable from either and would
+    silently rename every existing metric. This is the regression test for that
+    choice: if the separator ever changes to ``_``, this fails first.
+    """
+    ref = ref_for(outputs / "ligand-rmsd_sys.dat")
+    assert ref is not None
+    assert ref.label == ""
+    assert ref.prefix == "ligand-rmsd"
+    assert analysis_label_for(Path("ligand-rmsd_sys_first.dat"), "ligand-rmsd") == ""
+
+
+def test_labeled_output_publishes_a_labeled_metric(tmp_path: Path) -> None:
+    path = write_rmsd_dat(tmp_path, name="ligand-rmsd@lig1.dat")
+
+    ref = ref_for(path)
+    assert ref is not None
+    assert ref.base_prefix == "ligand-rmsd"
+    assert ref.label == "lig1"
+    assert ref.prefix == "ligand-rmsd@lig1"
+
+    series = read_series(path)
+    assert series is not None
+    assert series["metric"].unique().tolist() == ["ligand-rmsd@lig1"]
+
+
+def test_a_label_survives_alongside_a_sysname_slot(tmp_path: Path) -> None:
+    """Grammar order is ``{prefix}[@{label}][_{sysname}]`` -- both slots coexist."""
+    path = write_rmsd_dat(tmp_path, name="ligand-rmsd@lig1_sys.dat")
+
+    ref = ref_for(path)
+    assert ref is not None
+    assert ref.label == "lig1"
+    assert ref.prefix == "ligand-rmsd@lig1"
+
+
+def test_read_directory_keeps_both_labeled_outputs(tmp_path: Path, caplog) -> None:
+    """Two ligands' series must both survive, not race for one metric key.
+
+    Unlabeled, the second file lost: ``read_directory`` keys by metric name, finds
+    ``ligand-rmsd`` taken, warns and drops it. That is silent data loss for exactly
+    the dual-topology case the label exists to serve.
+    """
+    write_rmsd_dat(tmp_path, name="ligand-rmsd@lig1.dat")
+    write_rmsd_dat(tmp_path, name="ligand-rmsd@lig2.dat")
+
+    with caplog.at_level(logging.WARNING):
+        series = read_directory(tmp_path)
+
+    assert set(series) == {"ligand-rmsd@lig1", "ligand-rmsd@lig2"}
+    assert "keeping the first" not in caplog.text
+
+
+def test_read_directory_still_warns_for_a_genuine_duplicate(tmp_path: Path, caplog) -> None:
+    """The warning is not disabled -- it now fires only when it should."""
+    write_rmsd_dat(tmp_path, name="ligand-rmsd@lig1.dat")
+    write_rmsd_dat(tmp_path, name="ligand-rmsd@lig1_second.dat")
+
+    with caplog.at_level(logging.WARNING):
+        series = read_directory(tmp_path)
+
+    assert set(series) == {"ligand-rmsd@lig1"}
+    assert "keeping the first" in caplog.text
+
+
+def test_read_series_selects_a_metric_by_either_name(tmp_path: Path) -> None:
+    """``_select_metric`` must accept the declared name and the labeled one alike.
+
+    ``read_directory`` passes the bare declared name; a caller reading the collected
+    CSV has only the labeled one. Both call styles reach the same series.
+    """
+    path = write_hbond_csv(tmp_path, name="protein-ligand-hbonds@lig1.csv")
+
+    by_declared = read_series(path, metric="count")
+    by_labeled = read_series(path, metric="protein-ligand-hbonds@lig1:count")
+    assert by_declared is not None
+    assert by_labeled is not None
+    assert by_declared["metric"].unique().tolist() == ["protein-ligand-hbonds@lig1:count"]
+    assert by_labeled["value"].tolist() == by_declared["value"].tolist()
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("ligand-rmsd@lig1", ("ligand-rmsd", "lig1")),
+        ("protein-ligand-hbonds@lig1:count", ("protein-ligand-hbonds:count", "lig1")),
+        ("ligand-rmsd", ("ligand-rmsd", "")),
+        ("watpocket:water_count", ("watpocket:water_count", "")),
+    ],
+)
+def test_split_labeled_metric_round_trips(name: str, expected: tuple[str, str]) -> None:
+    assert split_labeled_metric(name) == expected

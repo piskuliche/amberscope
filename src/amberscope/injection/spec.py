@@ -32,6 +32,7 @@ from functools import partial
 from typing import Any, Callable, Literal, Optional, Union
 
 from amberstudio.worknodes import BaseWorkNode
+from amberstudio.worknodes.analysis.common import validate_analysis_label
 from amberstudio.worknodes.analysis.hbonds import ProteinLigandHBondAnalysis
 from amberstudio.worknodes.analysis.rmsd import (
     BindingSiteRMSD,
@@ -44,6 +45,7 @@ from amberscope.injection.selectors import ENV_CAPABILITIES, TargetNode
 
 __all__ = (
     "AnalysisSpec",
+    "LigandTarget",
     "SpecFactory",
     "BoundFactory",
     "requires",
@@ -53,6 +55,8 @@ __all__ = (
     "derived_parent",
     "attaches_to_target",
     "is_target_attached",
+    "per_ligand",
+    "is_per_ligand",
 )
 
 #: Factory as stored on a spec.
@@ -256,6 +260,85 @@ def is_target_attached(factory: Callable[..., object]) -> bool:
     return bool(parent is not None and is_target_attached(parent))
 
 
+def per_ligand(factory: SpecFactory) -> SpecFactory:
+    """Mark ``factory`` as scoped to *one ligand*, to be built once per ligand.
+
+    A dual-topology RBFE edge carries two transforming ligands in one trajectory.
+    Every analysis that reads ``ligand_selection`` describes one of them, so it must
+    run twice; ``_protein_rmsd`` and the replica-exchange family describe the system
+    and must not.
+
+    Like :func:`requires`, :func:`derives_from` and :func:`attaches_to_target`, this
+    is a **marker on the unwrapped function**, not a fourth tuple: ``__or__``
+    de-duplicates by identity, module-level factories pickle by reference for
+    checkpointing, and ``__len__`` must keep describing one chain.
+
+    Examples
+    --------
+    >>> @per_ligand
+    ... def _example(spec, wnid, target): ...
+    >>> is_per_ligand(_example)
+    True
+    """
+    factory.per_ligand = True  # type: ignore[attr-defined]
+    return factory
+
+
+def is_per_ligand(factory: Callable[..., object]) -> bool:
+    """Whether ``factory`` -- or the factory it derives from -- is ligand-scoped.
+
+    **A derived factory inherits its parent's ligand scope**, so only the head of a
+    chain is marked, exactly as with :func:`is_target_attached`.  If
+    ``ProteinLigandContacts`` runs once per ligand then so must the contact-frequency
+    table and the barcode plot built from its output; leaving them shared would give
+    both ligands one summary of whichever contacts table arrived.
+    """
+    if getattr(factory, "per_ligand", False):
+        return True
+    parent = derived_parent(factory)
+    return bool(parent is not None and is_per_ligand(parent))
+
+
+@dataclass(frozen=True)
+class LigandTarget:
+    """One ligand of a multi-ligand analysis: what to select, and what to call it.
+
+    Attributes
+    ----------
+    label : str
+        Filename and metric-name component, e.g. ``"lig1"``.  Validated with the
+        same predicate the worknodes apply to ``analysis_label``, so it can never
+        contain the separator that makes the label recoverable from a filename.
+    selection : str
+        An **MDAnalysis** selection, e.g. ``"resid 1"``.  Note this is not an Amber
+        mask: ``FlowRBFEOptProduction`` places its two ligands at ``:1``/``:2``, but
+        passing ``":1"`` here selects no atoms.
+    binding_site_selection : str, optional
+        Defaults to ``"protein and around 5 (<selection>)"`` -- the shipped default
+        rewritten around this ligand rather than around ``resname LIG``.
+
+    Examples
+    --------
+    >>> LigandTarget(label="lig1", selection="resid 1").binding_site_for()
+    'protein and around 5 (resid 1)'
+    """
+
+    label: str
+    selection: str
+    binding_site_selection: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        validate_analysis_label(self.label)
+        if not self.selection:
+            raise ValueError(f"LigandTarget.selection must be a non-empty selection. Got: {self.selection!r}")
+
+    def binding_site_for(self) -> str:
+        """Return the binding-site selection to use for this ligand."""
+        if self.binding_site_selection is not None:
+            return self.binding_site_selection
+        return f"protein and around 5 ({self.selection})"
+
+
 def _split_by_env(
     factories: tuple[SpecFactory, ...],
     env: Optional[str],
@@ -290,14 +373,16 @@ def _block_kwargs(spec: "AnalysisSpec") -> dict[str, Any]:
 # --------------------------------------------------------------------- amberstudio
 
 
+@per_ligand
 @requires("ligand")
 def _ligand_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return LigandRMSD(
         wnid,
-        ligand_selection=spec.ligand_selection,
+        ligand_selection=spec.effective_ligand_selection,
         fit_selection=None,
         reference_frame=0,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
         **_block_kwargs(spec),
     )
@@ -316,44 +401,50 @@ def _protein_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWo
     )
 
 
+@per_ligand
 @requires("protein", "ligand")
 def _binding_site_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return BindingSiteRMSD(
         wnid,
-        selection=spec.binding_site_selection,
+        selection=spec.effective_binding_site_selection,
         fit_selection=spec.protein_rmsd_mask,
         reference_frame=0,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
         **_block_kwargs(spec),
     )
 
 
+@per_ligand
 @requires("protein", "ligand")
 def _binding_site_rmsf(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return BindingSiteRMSF(
         wnid,
-        mask=spec.binding_site_selection,
+        mask=spec.effective_binding_site_selection,
         fit_selection=spec.protein_rmsd_mask,
         by_residue=True,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
         **_block_kwargs(spec),
     )
 
 
+@per_ligand
 @requires("protein", "ligand")
 def _hbonds(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
     return ProteinLigandHBondAnalysis(
         wnid,
         protein_selection=spec.protein_selection,
-        ligand_selection=spec.ligand_selection,
+        ligand_selection=spec.effective_ligand_selection,
         start=None,
         stop=None,
         step=1,
         d_a_cutoff=3.5,
         d_h_a_angle_cutoff=150.0,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
         **_block_kwargs(spec),
     )
@@ -366,6 +457,7 @@ def _hbonds(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode
 # those nodes.
 
 
+@per_ligand
 @requires("protein", "ligand")
 def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
@@ -373,7 +465,7 @@ def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNo
 
     return ProteinLigandContacts(
         wnid,
-        ligand_selection=spec.ligand_selection,
+        ligand_selection=spec.effective_ligand_selection,
         protein_selection=spec.protein_selection,
         interactions=None,
         start=None,
@@ -384,6 +476,7 @@ def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNo
         write_lignetwork_html=True,
         lignetwork_kind="aggregate",
         lignetwork_threshold=0.30,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
     )
 
@@ -398,6 +491,7 @@ def _contact_frequency(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> B
         wnid,
         min_occupancy=spec.contacts_min_occupancy,
         top_n=None,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
         **_block_kwargs(spec),
     )
@@ -413,10 +507,12 @@ def _contact_barcode(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> Bas
         wnid,
         top_n=spec.contacts_barcode_top_n,
         min_occupancy=spec.contacts_min_occupancy,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
     )
 
 
+@per_ligand
 @requires("protein", "ligand")
 def _salt_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
@@ -424,15 +520,17 @@ def _salt_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWo
 
     return ProteinLigandSaltBridgeAnalysis(
         wnid,
-        ligand_positive_selection=f"{spec.ligand_selection} and name N*",
-        ligand_negative_selection=f"{spec.ligand_selection} and (name O* or name S*)",
+        ligand_positive_selection=f"{spec.effective_ligand_selection} and name N*",
+        ligand_negative_selection=f"{spec.effective_ligand_selection} and (name O* or name S*)",
         start=None,
         stop=None,
         step=spec.contacts_step,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
     )
 
 
+@per_ligand
 @requires("protein", "ligand", "water")
 def _water_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
@@ -440,7 +538,7 @@ def _water_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseW
 
     return ProteinLigandWaterBridgeAnalysis(
         wnid,
-        ligand_selection=spec.ligand_selection,
+        ligand_selection=spec.effective_ligand_selection,
         protein_selection=spec.protein_selection,
         water_selection=spec.water_selection,
         ligand_distance_cutoff=3.5,
@@ -448,10 +546,12 @@ def _water_bridges(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseW
         start=None,
         stop=None,
         step=spec.contacts_step,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
     )
 
 
+@per_ligand
 @requires("ligand")
 def _dihedrals(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
@@ -459,10 +559,11 @@ def _dihedrals(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkN
 
     return LigandRotatableBondDihedrals(
         wnid,
-        ligand_selection=spec.ligand_selection,
+        ligand_selection=spec.effective_ligand_selection,
         start=None,
         stop=None,
         step=1,
+        analysis_label=spec.analysis_label,
         logger=spec.logger,
     )
 
@@ -677,6 +778,13 @@ class AnalysisSpec:
     #: so two windows resolving to the same filename lose one of the two reports.
     window_label: Optional[str] = None
 
+    #: Set by `inject_analysis` per (target, window, ligand), the same way and for the
+    #: same reason as `window_label` -- never by the caller, who passes the *list* to
+    #: `inject_analysis(ligands=...)` instead. A spec describes ONE chain (`__len__`
+    #: says so); a list of ligands here would make it describe N and would falsify
+    #: `__len__` and all three `*_factories_for` counts.
+    ligand: Optional[LigandTarget] = None
+
     def __post_init__(self) -> None:
         if not 0.0 < self.block_confidence_level < 1.0:
             raise ValueError(f"block_confidence_level must be within (0, 1). Got: {self.block_confidence_level}")
@@ -714,6 +822,39 @@ class AnalysisSpec:
                     "`@attaches_to_target` but its parent is not. Mark the head of the chain; "
                     "children inherit their parent's attachment."
                 )
+            # Same rule for ligand scope, and the same failure mode: a per-ligand child of
+            # a shared parent would be built once per ligand off a single parent node,
+            # so both ligands' children would summarize the same ligand's table.
+            if getattr(factory, "per_ligand", False) and not is_per_ligand(parent):
+                raise ValueError(
+                    f"`derived_factories` entry {getattr(factory, '__name__', factory)!r} is marked "
+                    "`@per_ligand` but its parent is not. Mark the head of the chain; "
+                    "children inherit their parent's ligand scope."
+                )
+
+    # ------------------------------------------------- resolved ligand parameters
+
+    @property
+    def effective_ligand_selection(self) -> str:
+        """The ligand selection this chain should use.
+
+        The per-ligand override when the injector has bound one, else the shared
+        ``ligand_selection``.  Factories read this rather than branching on
+        ``self.ligand``, so single- and multi-ligand injection are one code path.
+        """
+        return self.ligand.selection if self.ligand is not None else self.ligand_selection
+
+    @property
+    def effective_binding_site_selection(self) -> str:
+        """The binding-site selection this chain should use."""
+        if self.ligand is None:
+            return self.binding_site_selection
+        return self.ligand.binding_site_for()
+
+    @property
+    def analysis_label(self) -> Optional[str]:
+        """The per-instance label the worknodes should stamp on their outputs."""
+        return self.ligand.label if self.ligand is not None else None
 
     # ------------------------------------------------------------- composition
 

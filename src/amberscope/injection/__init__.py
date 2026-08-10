@@ -30,23 +30,28 @@ from .selectors import (
 from .spec import (
     AnalysisSpec,
     BoundFactory,
+    LigandTarget,
     SpecFactory,
     attaches_to_target,
     derived_parent,
     derives_from,
+    is_per_ligand,
     is_target_attached,
     factory_requirements,
     missing_capabilities,
+    per_ligand,
     requires,
 )
-from .inject import InjectionResult, inject_analysis
+from .inject import InjectionResult, inject_analysis, inject_dual_topology_analysis
 
 __all__ = (
     "AnalysisSpec",
     "BoundFactory",
+    "LigandTarget",
     "SpecFactory",
     "InjectionResult",
     "inject_analysis",
+    "inject_dual_topology_analysis",
     "TargetNode",
     "TRIAL_WNID_RE",
     "KNOWN_ENVIRONMENTS",
@@ -58,6 +63,8 @@ __all__ = (
     "derived_parent",
     "attaches_to_target",
     "is_target_attached",
+    "per_ligand",
+    "is_per_ligand",
     "parse_trial_wnid",
     "production_trials",
     "exchange_trials",
