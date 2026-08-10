@@ -1,10 +1,16 @@
 """Upload amberscope analysis outputs to S3, never trajectories.
 
 ``ScopeS3AnalysisBackup`` subclasses amberstudio's
-:class:`~amberstudio.worknodes.s3backup.S3Backup` rather than forking it: the base
+:class:`~amberstudio.worknodes.s3backup.BaseS3Backup` rather than forking it: the base
 class already implements per-worknode staging, zstd compression, S3 key naming,
 creation-script capture, and the ``__getstate__``/``__setstate__`` dance that nulls
 the unpicklable boto3 client.
+
+It subclasses ``BaseS3Backup``, **not** the concrete ``S3Backup``: ``WorkNodeRegistryMeta``
+rejects inheriting from a concrete WorkNode ("Concrete WorkNodes are leaves"), and
+``BaseS3Backup`` is the extension point amberstudio exposes for exactly this.  Because that
+base is undecorated -- ``@worknodehelper`` captures ``run``/``_run`` off the class it
+decorates -- this class applies the decorator itself, via :func:`_worknode`.
 
 The class name is deliberately **new**.  ``WorkNodeRegistryMeta`` raises on a
 duplicate class name, so re-declaring ``S3Backup`` here would crash at import for
@@ -19,7 +25,7 @@ required:
    CSV and ``.dat`` outputs.  Declarative, and the same pattern amberstudio's own
    results uploader uses.
 2. A hard ``exclude_suffixes`` guard, default ``(".nc", ".dcd", ".rst7", ".parm7")``.
-   The allow-list alone is **not** sufficient: ``S3Backup._extract_paths`` walks
+   The allow-list alone is **not** sufficient: ``BaseS3Backup._extract_paths`` walks
    ``filepath``, ``parent_filepath``, ``states`` and ``filepaths`` recursively, so a
    ``.nc`` nested inside a ``states`` dict on an otherwise-analysis artifact would
    otherwise be picked up and uploaded.
@@ -27,7 +33,7 @@ required:
 Note that ``binary_suffixes`` is *not* an exclusion mechanism -- it only chooses
 between a raw copy and a ``.tar.zst`` archive.
 
-``boto3`` is optional (the ``aws`` extra), so ``S3Backup`` is imported under
+``boto3`` is optional (the ``aws`` extra), so ``BaseS3Backup`` is imported under
 ``try/except ImportError`` following amberstudio's own pattern.  When the import
 fails the class still exists (built on a stub base) but constructing it raises an
 ``ImportError`` naming the extra to install; :func:`build_s3_analysis_node`
@@ -88,18 +94,39 @@ from amberscope.artifacts.analysis import (
 )
 
 try:
-    from amberstudio.worknodes import S3Backup
-    from amberstudio.worknodes.s3backup import _require_s3_support
+    from amberstudio.worknodes import worknodehelper
+    from amberstudio.worknodes.s3backup import BaseS3Backup, _require_s3_support
 except ImportError:  # pragma: no cover - optional dependency
-    S3Backup = None  # type: ignore[assignment,misc]
+    BaseS3Backup = None  # type: ignore[assignment,misc]
     _require_s3_support = None  # type: ignore[assignment]
+    worknodehelper = None  # type: ignore[assignment]
 
-#: ``object`` stands in when ``S3Backup`` is unimportable so the class below can
+#: ``object`` stands in when ``BaseS3Backup`` is unimportable so the class below can
 #: still be defined; ``_require_scope_s3_support`` then rejects construction.
-_S3BackupBase: Any = S3Backup if S3Backup is not None else object
+_S3BackupBase: Any = BaseS3Backup if BaseS3Backup is not None else object
 
 #: Whether the optional boto3/S3 stack is importable at all.
-HAS_S3_SUPPORT: bool = S3Backup is not None
+HAS_S3_SUPPORT: bool = BaseS3Backup is not None
+
+
+def _worknode(cls: type) -> type:
+    """Apply ``@worknodehelper`` -- but only when there is a real WorkNode to decorate.
+
+    ``BaseS3Backup`` is deliberately undecorated, because ``@worknodehelper`` captures
+    ``run``/``_run`` off the class it decorates; every concrete subclass applies it
+    itself.  ``ScopeS3AnalysisBackup`` is such a subclass, so it must be decorated --
+    except on the boto3-less path, where its base collapses to ``object`` and there is
+    no ``run`` to wrap.  Decorating unconditionally would turn a missing optional
+    dependency into an import-time crash.
+    """
+    if worknodehelper is None:  # pragma: no cover - optional dependency
+        return cls
+    return worknodehelper(
+        file_exists=True,
+        input_artifact_types=(BaseArtifact,),
+        output_artifact_types=(BaseArtifact,),
+    )(cls)
+
 
 __all__ = (
     "ScopeS3AnalysisBackup",
@@ -177,13 +204,14 @@ def _require_scope_s3_support(node_logger: Optional[logging.Logger] = None) -> N
     Called from both ``__init__`` and ``_run``: unpickling restores state without
     calling ``__init__``, so only the ``_run`` check covers a pickled pipeline.
     """
-    if S3Backup is None or _require_s3_support is None:  # pragma: no cover - optional dependency
+    if BaseS3Backup is None or _require_s3_support is None:  # pragma: no cover - optional dependency
         if node_logger is not None:
             node_logger.error(_MISSING_S3_MSG)
         raise ImportError(_MISSING_S3_MSG)
     _require_s3_support(node_logger)
 
 
+@_worknode
 class ScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
     """Upload analysis outputs to S3 while never uploading trajectories.
 
@@ -202,7 +230,7 @@ class ScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
         is the guard that catches a trajectory reached through an allowed
         artifact's ``states`` / ``filepaths`` mapping.
     **kwargs
-        Forwarded to :class:`~amberstudio.worknodes.s3backup.S3Backup`.
+        Forwarded to :class:`~amberstudio.worknodes.s3backup.BaseS3Backup`.
 
     Examples
     --------
@@ -244,7 +272,7 @@ class ScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
     def _collect_artifact_filepaths(self) -> list[tuple[str, Path]]:
         """Collect stageable paths, dropping every excluded suffix.
 
-        This is the seam ``S3Backup._stage_files`` pulls its file list from, so
+        This is the seam ``BaseS3Backup._stage_files`` pulls its file list from, so
         filtering here is what keeps an excluded file from ever being staged --
         and therefore from ever being uploaded.  It runs *after* the
         ``artifact_types`` allow-list, catching paths that reach the node nested
@@ -337,7 +365,7 @@ def build_s3_analysis_node(
     Raises
     ------
     ImportError
-        If a URL is given but boto3 / ``S3Backup`` is unavailable.
+        If a URL is given but boto3 / ``BaseS3Backup`` is unavailable.
     """
     if s3_analysis_url is None:
         return None
