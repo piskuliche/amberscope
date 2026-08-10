@@ -69,7 +69,10 @@ jobs:
       #
       # `dev`, not `main`: the analysis stack (ProteinLigandContacts and its
       # artifacts) moved out of amberstudio into amberscope, and that removal has
-      # only landed on dev. An amberstudio that still defines those classes crashes
+      # only landed on dev. `dev` must ALSO carry ATTMOS/amberstudio#21 (the analysis-label
+      # helpers in worknodes/analysis/common.py and BaseS3Backup): amberscope.analysis.schema
+      # imports them at module scope, so an older dev makes `import amberscope` -- and
+      # therefore this docs build -- fail outright. An amberstudio that still defines those classes crashes
       # at import next to amberscope, because ArtifactRegistry and
       # WorkNodeRegistryMeta reject duplicate class names -- see the TODO on the
       # amberstudio dependency in pyproject.toml. Move this back to a tag once

@@ -21,9 +21,19 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
-# TODO: pin >= the amberstudio tag that removes these nodes. An amberstudio that
-# still defines ProteinLigandContacts et al. crashes at import next to amberscope
-# because WorkNodeRegistryMeta/ArtifactRegistry reject duplicate class names.
+# amberstudio is a source dependency (not on PyPI), so this cannot express a floor as a
+# version specifier. Two hard requirements it must satisfy, both currently only on `dev`:
+#
+# 1. It must NOT still define ProteinLigandContacts et al. -- those moved into amberscope, and
+#    an amberstudio that also defines them crashes at import because WorkNodeRegistryMeta and
+#    ArtifactRegistry reject duplicate class names.
+# 2. It must provide `worknodes/analysis/common.py`'s ANALYSIS_LABEL_SEPARATOR,
+#    validate_analysis_label, labeled_filename, labeled_output_path, labeled_value_label, and
+#    `worknodes/s3backup.py`'s BaseS3Backup (ATTMOS/amberstudio#21). `amberscope.analysis.schema`
+#    imports the first from module scope, so without them `import amberscope` fails outright --
+#    not a degraded feature, an unimportable package.
+#
+# TODO: replace both with a `>=` pin once amberstudio cuts a release containing them.
 dependencies = [
     "amberstudio",
     # The analysis worknodes *are* the package: AnalysisSpec.default() builds

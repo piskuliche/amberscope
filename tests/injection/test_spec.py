@@ -435,10 +435,38 @@ def test_an_explicit_binding_site_selection_wins() -> None:
 
 def test_ligand_target_validates_its_label() -> None:
     """The label lands in filenames, so it obeys the same rule ``analysis_label`` does."""
-    with pytest.raises(ValueError, match="safe filename component"):
+    with pytest.raises(ValueError, match="alphanumerics and"):
         LigandTarget(label="lig 1", selection="resid 1")
     with pytest.raises(ValueError, match="non-empty selection"):
         LigandTarget(label="lig1", selection="")
+
+
+@pytest.mark.parametrize("label", ["lig_1", "lig_2", "a_b"])
+def test_ligand_target_rejects_underscored_labels(label: str) -> None:
+    """An underscore would truncate on read-back and silently re-pool the ligands.
+
+    ``LigandTarget(label="lig_1")`` used to be accepted, writing
+    ``ligand-rmsd@lig_1.dat`` but publishing the metric ``ligand-rmsd@lig`` -- because the
+    reader must stop at the first ``_``, that slot belonging to the sysname. Two ligands
+    labelled ``lig_1`` and ``lig_2`` therefore passed the uniqueness check, produced the
+    *same* metric, and were averaged together by ``build_stats_rows`` into one number
+    reported as a single ligand's RMSD. That is the exact corruption this whole feature
+    exists to prevent, so the label is rejected at construction.
+    """
+    with pytest.raises(ValueError, match="alphanumerics and"):
+        LigandTarget(label=label, selection="resid 1")
+
+
+def test_every_accepted_ligand_label_round_trips_to_its_metric() -> None:
+    """End-to-end: the label written into the filename is the label read back out."""
+    from amberstudio.worknodes.analysis.common import labeled_filename
+
+    from amberscope.analysis.schema import analysis_label_for
+
+    for label in ("lig1", "lig-2", "V0", "LIGA1"):
+        target = LigandTarget(label=label, selection="resid 1")
+        filename = labeled_filename("ligand-rmsd", ".dat", target.label)
+        assert analysis_label_for(filename, "ligand-rmsd") == label
 
 
 def test_a_per_ligand_child_of_a_shared_parent_is_rejected() -> None:

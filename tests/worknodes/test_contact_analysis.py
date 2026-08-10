@@ -1385,8 +1385,11 @@ def test_every_ligand_scoped_node_accepts_an_analysis_label(node_cls: type) -> N
     assert node_cls("labeled", logger=False, analysis_label="lig1").analysis_label == "lig1"
     assert node_cls("unlabeled", logger=False).analysis_label is None
 
-    with pytest.raises(ValueError, match="safe filename component"):
+    with pytest.raises(ValueError, match="alphanumerics and"):
         node_cls("bad", logger=False, analysis_label="a b")
+    # An underscore truncates on read-back, so it is rejected at construction too.
+    with pytest.raises(ValueError, match="alphanumerics and"):
+        node_cls("bad", logger=False, analysis_label="lig_1")
 
 
 @pytest.mark.parametrize(

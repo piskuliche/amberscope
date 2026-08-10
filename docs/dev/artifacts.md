@@ -16,7 +16,11 @@ colliding — the dual-topology RBFE case, where each of two ligands gets its ow
 
 The separator is `@` rather than `_` because `_` already delimits the sysname and discriminator
 slots; a `_`-delimited label would be indistinguishable from a sysname. Labels are validated as
-alphanumeric-plus-`_`-and-`-`, so they can never contain the separator.
+**alphanumerics and `-` only** — no `_`, and no `@`. The underscore is excluded because a label
+sits *before* the sysname slot, so a reader recovering it has to stop at the first `_`:
+`ligand-rmsd@lig_1.dat` would otherwise mean either label `lig_1` or label `lig` with sysname `1`,
+and `lig_1`/`lig_2` would both publish the metric `ligand-rmsd@lig` and be pooled. Every accepted
+label therefore round-trips exactly through a filename.
 
 `(prefix, suffix)` is unchanged by either slot, so `ArtifactRegistry.create_instance_by_filename`
 still resolves a decorated name back to its class. The label is read back with

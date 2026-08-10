@@ -306,9 +306,12 @@ class LigandTarget:
     Attributes
     ----------
     label : str
-        Filename and metric-name component, e.g. ``"lig1"``.  Validated with the
-        same predicate the worknodes apply to ``analysis_label``, so it can never
-        contain the separator that makes the label recoverable from a filename.
+        Filename and metric-name component, e.g. ``"lig1"``.  Validated by
+        ``amberstudio``'s ``validate_analysis_label``: **alphanumerics and ``-`` only**,
+        so it can contain neither the ``@`` separator nor ``_``.  Both exclusions are
+        what make the label round-trip exactly through a filename -- ``_`` because the
+        label precedes the sysname slot, so a reader stops at the first one and
+        ``lig_1``/``lig_2`` would collapse to the same metric and be pooled.
     selection : str
         An **MDAnalysis** selection, e.g. ``"resid 1"``.  Note this is not an Amber
         mask: ``FlowRBFEOptProduction`` places its two ligands at ``:1``/``:2``, but
