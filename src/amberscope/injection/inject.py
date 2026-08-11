@@ -75,7 +75,12 @@ from amberscope.worknodes.stateslice import ScopeStateSlice, lambda_tag
 from amberscope.worknodes.trialcollect import ScopeTrialCollector
 from amberscope.worknodes.trialreport import ScopeTrialReport
 
-__all__ = ("InjectionResult", "inject_analysis", "inject_dual_topology_analysis")
+__all__ = (
+    "InjectionResult",
+    "dual_topology_ligands",
+    "inject_analysis",
+    "inject_dual_topology_analysis",
+)
 
 Selector = Callable[[nx.DiGraph], list[TargetNode]]
 
@@ -651,13 +656,80 @@ def inject_analysis(
     return result
 
 
+#: MDAnalysis selection for the *source* ligand of a dual-topology edge.
+#:
+#: **A resname, not a resid.** ``BaseEdgeBuilder`` renames the two transforming
+#: ligands to ``L01`` (src) and ``L02`` (dst) --
+#: ``_ROLE_RESNAME_MAP = {"src": "L01", "dst": "L02"}`` in
+#: ``amberstudio/src/amberstudio/worknodes/baseedgebuilder.py`` -- so the resname is
+#: what amberstudio itself writes into the topology, whereas a positional ``resid``
+#: depends on how the complex happened to be assembled.
+DUAL_TOPOLOGY_LIGAND1 = "resname L01"
+
+#: MDAnalysis selection for the *destination* ligand of a dual-topology edge.
+DUAL_TOPOLOGY_LIGAND2 = "resname L02"
+
+#: Positional labels for the two ligands, stamped onto every output name.
+#:
+#: Positional rather than descriptive so a re-analysis of an archived edge produces
+#: the same node ids -- and therefore the same S3 keys -- as the live run did.
+DUAL_TOPOLOGY_LABELS: tuple[str, str] = ("lig1", "lig2")
+
+
+def dual_topology_ligands(
+    ligand1: str = DUAL_TOPOLOGY_LIGAND1,
+    ligand2: str = DUAL_TOPOLOGY_LIGAND2,
+    labels: tuple[str, str] = DUAL_TOPOLOGY_LABELS,
+) -> tuple[LigandTarget, LigandTarget]:
+    """Build the two :class:`LigandTarget` objects of a dual-topology edge.
+
+    The single source of truth for what "dual topology" means as a pair of
+    selections: :func:`inject_dual_topology_analysis` and ``scopererun``'s
+    ``--dual-topology`` flag both go through here, so a live run and a re-analysis
+    of that run's backup cannot disagree about which atoms each label names.
+
+    **These are MDAnalysis selections, not Amber masks.** ``FlowRBFEOptProduction``
+    places its two transforming ligands at the Amber masks ``:1``/``:2``
+    (``_RBFE_MASKS``), but these worknodes select through MDAnalysis.  Passing
+    ``":1"`` raises ``ValueError: Ligand selection matched 0 atoms`` at run time,
+    not at injection.
+
+    Parameters
+    ----------
+    ligand1, ligand2 : str
+        MDAnalysis selections for the source and destination ligands.  The
+        defaults are :data:`DUAL_TOPOLOGY_LIGAND1` / :data:`DUAL_TOPOLOGY_LIGAND2`
+        -- the resnames ``BaseEdgeBuilder`` writes, not positional resids.
+    labels : tuple[str, str], default ``("lig1", "lig2")``
+        Filename and metric-name components.  They appear in every output name and
+        in every created work node id, so changing them changes the published S3
+        key set.
+
+    Returns
+    -------
+    tuple[LigandTarget, LigandTarget]
+        Ready to hand to ``inject_analysis(..., ligands=...)``.
+
+    Examples
+    --------
+    >>> [ligand.selection for ligand in dual_topology_ligands()]
+    ['resname L01', 'resname L02']
+    >>> [ligand.label for ligand in dual_topology_ligands()]
+    ['lig1', 'lig2']
+    """
+    return (
+        LigandTarget(label=labels[0], selection=ligand1),
+        LigandTarget(label=labels[1], selection=ligand2),
+    )
+
+
 def inject_dual_topology_analysis(
     target: Union[BaseFlow, Pipeline],
     spec: Optional[AnalysisSpec] = None,
     *,
-    ligand1: str = "resid 1",
-    ligand2: str = "resid 2",
-    labels: tuple[str, str] = ("lig1", "lig2"),
+    ligand1: str = DUAL_TOPOLOGY_LIGAND1,
+    ligand2: str = DUAL_TOPOLOGY_LIGAND2,
+    labels: tuple[str, str] = DUAL_TOPOLOGY_LABELS,
     **kwargs: Any,
 ) -> InjectionResult:
     """Run every ligand-scoped analysis once per ligand of a dual-topology edge.
@@ -665,15 +737,15 @@ def inject_dual_topology_analysis(
     A thin, well-named front for ``inject_analysis(..., ligands=(...))``: the RBFE
     case is two ligands, and spelling that out at the call site every time invites
     building the two :class:`~amberscope.injection.spec.LigandTarget` objects
-    slightly differently each run.
+    slightly differently each run.  The pair itself comes from
+    :func:`dual_topology_ligands`, which ``scopererun --dual-topology`` also uses.
 
     **These are MDAnalysis selections, not Amber masks.**
     ``FlowRBFEOptProduction`` places its two transforming ligands at the Amber masks
     ``:1`` and ``:2`` (``_RBFE_MASKS`` in
     ``amberstudio/src/amberstudio/flows/rbfeoptproduction.py``), but the analysis
-    worknodes select through MDAnalysis, so those become ``"resid 1"`` and
-    ``"resid 2"`` here.  Passing ``":1"`` raises ``ValueError: Ligand selection
-    matched 0 atoms`` at run time, not at injection.
+    worknodes select through MDAnalysis.  Passing ``":1"`` raises ``ValueError:
+    Ligand selection matched 0 atoms`` at run time, not at injection.
 
     Parameters
     ----------
@@ -684,10 +756,12 @@ def inject_dual_topology_analysis(
         call rather than as a default argument so the two presets are not merged
         once at import time.
     ligand1, ligand2 : str
-        MDAnalysis selections for the two ligands.
+        MDAnalysis selections for the two ligands.  Default to the **resnames**
+        ``BaseEdgeBuilder`` writes (``L01``/``L02``); see
+        :func:`dual_topology_ligands`.
     labels : tuple[str, str], default ``("lig1", "lig2")``
-        Filename and metric-name components.  They appear in every output name, so
-        prefer something meaningful over the positional default.
+        Filename and metric-name components.  Positional on purpose: they are part
+        of every created node id, so a rerun's keys match the live run's.
     **kwargs
         Forwarded to :func:`inject_analysis` -- ``states``, ``select``, ``collect``,
         ``report``, ``skippable``, and the rest.
@@ -700,9 +774,7 @@ def inject_dual_topology_analysis(
     --------
     >>> from amberstudio.flows import FlowRBFEOptProduction  # doctest: +SKIP
     >>> flow = FlowRBFEOptProduction(name="rbfeopt", heating_restraint_mask=":1-10")  # doctest: +SKIP
-    >>> result = inject_dual_topology_analysis(  # doctest: +SKIP
-    ...     flow, ligand1="resid 1", ligand2="resid 2", labels=("lig1", "lig2")
-    ... )
+    >>> result = inject_dual_topology_analysis(flow)  # doctest: +SKIP
     >>> # -> ligand-rmsd@lig1.dat / ligand-rmsd@lig2.dat per (trial, window)
     >>> # -> metrics "ligand-rmsd@lig1" / "ligand-rmsd@lig2" in ONE trial summary CSV
     >>> # -> one trial report, one "Ligand RMSD" card, one trace per (trial, ligand)
@@ -712,9 +784,6 @@ def inject_dual_topology_analysis(
     return inject_analysis(
         target,
         spec,
-        ligands=(
-            LigandTarget(label=labels[0], selection=ligand1),
-            LigandTarget(label=labels[1], selection=ligand2),
-        ),
+        ligands=dual_topology_ligands(ligand1, ligand2, labels),
         **kwargs,
     )

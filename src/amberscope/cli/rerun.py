@@ -19,9 +19,19 @@ import sys
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
-from amberscope.injection.spec import AnalysisSpec
+from amberscope.injection.inject import dual_topology_ligands
+from amberscope.injection.spec import AnalysisSpec, LigandTarget
 
-__all__ = ("ANALYSIS_PRESETS", "build_parser", "main", "parse_states", "resolve_spec", "scopererun")
+__all__ = (
+    "ANALYSIS_PRESETS",
+    "build_parser",
+    "main",
+    "parse_ligand",
+    "parse_states",
+    "resolve_ligands",
+    "resolve_spec",
+    "scopererun",
+)
 
 logger = logging.getLogger("amberscope.cli.rerun")
 
@@ -85,6 +95,82 @@ def parse_states(raw: str) -> tuple[Union[str, float], ...]:
     return tuple(states)
 
 
+def parse_ligand(raw: str) -> LigandTarget:
+    """Parse one ``--ligand label=selection`` value into a :class:`LigandTarget`.
+
+    Split on the **first** ``=`` only: a label may not contain one
+    (``validate_analysis_label`` allows ``[A-Za-z0-9-]`` alone), while an MDAnalysis
+    selection very much may -- ``resname L01 and not name H=*`` would otherwise be
+    truncated in silence.
+
+    All validation is ``LigandTarget``'s; this only re-raises it as the exception
+    argparse knows how to turn into a usage error and exit 2, rather than a
+    traceback.
+
+    Parameters
+    ----------
+    raw : str
+        ``"<label>=<mdanalysis selection>"``, e.g. ``"lig1=resname L01"``.
+
+    Returns
+    -------
+    LigandTarget
+
+    Raises
+    ------
+    argparse.ArgumentTypeError
+        On a missing ``=``, an empty or unsafe label, or an empty selection.
+
+    Examples
+    --------
+    >>> parse_ligand("lig1=resname L01")
+    LigandTarget(label='lig1', selection='resname L01', binding_site_selection=None)
+    """
+    label, separator, selection = raw.partition("=")
+    if not separator:
+        raise argparse.ArgumentTypeError(
+            f"--ligand {raw!r} must be '<label>=<mdanalysis selection>', e.g. 'lig1=resname L01'. "
+            "Quote it: the selection contains spaces."
+        )
+    try:
+        return LigandTarget(label=label.strip(), selection=selection.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"--ligand {raw!r}: {exc}") from exc
+
+
+def resolve_ligands(ligands: Sequence[LigandTarget], dual_topology: bool) -> tuple[LigandTarget, ...]:
+    """Resolve the two mutually exclusive ligand flags into one list.
+
+    Mirrors :func:`resolve_spec`: argparse produces the raw pieces, one function
+    turns them into the value the runner takes.
+
+    Parameters
+    ----------
+    ligands : Sequence[LigandTarget]
+        Whatever ``--ligand`` accumulated; empty when it was never given.
+    dual_topology : bool
+        ``--dual-topology``, which expands to
+        :func:`~amberscope.injection.inject.dual_topology_ligands` -- the same pair
+        a live ``inject_dual_topology_analysis`` builds, so a rerun's node ids (and
+        therefore its S3 keys) match the live run's.
+
+    Returns
+    -------
+    tuple[LigandTarget, ...]
+        Empty when neither flag was given, which reproduces the pre-flag graph.
+
+    Examples
+    --------
+    >>> [ligand.selection for ligand in resolve_ligands((), True)]
+    ['resname L01', 'resname L02']
+    >>> resolve_ligands((), False)
+    ()
+    """
+    if dual_topology:
+        return dual_topology_ligands()
+    return tuple(ligands)
+
+
 def resolve_spec(names: Sequence[str]) -> AnalysisSpec:
     """Compose one :class:`AnalysisSpec` out of ``--analysis`` preset names.
 
@@ -129,6 +215,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  * A backup only carries the ENDPOINT lambda windows, so --states may name\n"
             "    'first'/'last' or an endpoint lambda, never an intermediate one.\n"
             "  * A backup carries no RunConfigFile, so timask/scmask are unrecoverable.\n"
+            "  * A dual-topology EDGE (a sysname with '~') needs --dual-topology or --ligand:\n"
+            "    without one, every ligand-scoped analysis falls back to 'resname LIG' and\n"
+            "    matches no atoms. The check runs on --dry-run, before anything is downloaded.\n"
             "  * --s3-analysis-url publishes under a 'rerun/' sub-prefix by default, so a\n"
             "    rerun cannot silently merge into a live run's output.\n"
         ),
@@ -220,6 +309,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-overwrite",
         action="store_true",
         help="Skip the pre-flight check that refuses a destination which already holds objects.",
+    )
+
+    ligand_group = parser.add_argument_group(
+        "dual-topology edges",
+        description=(
+            "A backup carries no RunConfigFile, so timask/scmask are unrecoverable and the "
+            "transforming ligands have to be named here. Without one of these, every ligand-scoped "
+            "analysis on an edge falls back to the ABFE default 'resname LIG' and matches no atoms."
+        ),
+    )
+    ligand_choice = ligand_group.add_mutually_exclusive_group()
+    ligand_choice.add_argument(
+        "--ligand",
+        dest="ligands",
+        action="append",
+        type=parse_ligand,
+        default=[],
+        metavar="LABEL=SELECTION",
+        help=(
+            'Analyse this ligand, labeled. Repeatable; quote it: --ligand "lig1=resname L01". '
+            "The label is filename-safe ([A-Za-z0-9-]) and rides in every metric name."
+        ),
+    )
+    ligand_choice.add_argument(
+        "--dual-topology",
+        action="store_true",
+        help='Shorthand for --ligand "lig1=resname L01" --ligand "lig2=resname L02" (RBFE).',
+    )
+    ligand_group.add_argument(
+        "--allow-pooled-ligands",
+        action="store_true",
+        help="Analyse an edge with no --ligand anyway, pooling both ligands into one unlabeled series.",
     )
 
     strictness = parser.add_argument_group("strictness")
@@ -327,6 +448,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         collect=args.collect,
         report=args.report,
         link_trajectory=args.link_trajectory,
+        ligands=resolve_ligands(args.ligands, args.dual_topology),
+        allow_pooled_ligands=args.allow_pooled_ligands,
         dry_run=args.dry_run,
         argv=raw_argv,
         node_logger=logger,

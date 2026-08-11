@@ -21,12 +21,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional
 
+import networkx as nx
 import pytest
 
-from amberstudio.flows import FlowABFEProduction
+from amberstudio.flows import FlowABFEProduction, FlowRBFEOptProduction
 
 from amberscope.flows.rerun import ScopeRerunFlow
 from amberscope.injection import AnalysisSpec, InjectionResult, inject_analysis
+from amberscope.injection.inject import dual_topology_ligands, inject_dual_topology_analysis
 from amberscope.injection.selectors import production_trials
 from amberscope.rerun.keys import md_node_id
 from amberscope.worknodes.rerunsource import DEFAULT_STAGE, ScopeRerunSource
@@ -36,6 +38,8 @@ from tests._workspace_harness import require_prolif
 
 ABFE_KWARGS = {"heating_restraint_mask": ":1-10"}
 FLOW_NAME = "abfe"
+RBFE_FLOW_NAME = "rbfeopt"
+RBFE_END_TRIAL = 1
 SYSNAME = "jmc28"
 UNIQUE_HASH = "a1b2c3d4"
 DATE = "2026-06-30"
@@ -343,3 +347,93 @@ def test_a_wnid_prefix_mismatch_is_what_breaks_equivalence(tmp_path: Path, spec:
     _live_flow, live = _live_injection(spec)
     rerun = _rerun_flow(tmp_path, spec, wnid_prefix="other")
     assert {node.id for node in rerun.analysis_nodes} != {node.id for node in live.analysis_nodes}
+
+
+# ---------------------------------------------------------------------------
+# RBFE arm -- dual-topology ligand scoping (ATTMOS/amberscope#28)
+# ---------------------------------------------------------------------------
+#
+# RBFE is uniform: both `complex` and `binder` legs are dual-topology, unlike
+# CBFE's mixed `binder_src`/`binder_dst`. So the same leg names and the same
+# `md_node_id` reconstruction the ABFE arm above already validates apply here
+# unchanged; the only new thing under test is `ligands`.
+
+
+def _rbfe_live_injection(**kwargs: Any) -> tuple[FlowRBFEOptProduction, InjectionResult]:
+    """Inject the dual-topology analysis into a real RBFE production flow."""
+    flow = FlowRBFEOptProduction(
+        name=RBFE_FLOW_NAME,
+        end_trial_complex=RBFE_END_TRIAL,
+        end_trial_binder=RBFE_END_TRIAL,
+        **ABFE_KWARGS,
+    )
+    result = inject_dual_topology_analysis(
+        flow, spec=AnalysisSpec.ligand_rmsd(), select=production_trials, states=STATES, **kwargs
+    )
+    return flow, result
+
+
+def _rbfe_rerun_sources(tmp_path: Path) -> list[ScopeRerunSource]:
+    """One source per ``(trial, leg)``, both legs dual-topology (uniform RBFE)."""
+    sources: list[ScopeRerunSource] = []
+    for leg in ("complex", "binder"):
+        for trial in range(1, RBFE_END_TRIAL + 1):
+            sources.append(
+                ScopeRerunSource(
+                    md_node_id(trial, leg, RBFE_FLOW_NAME),
+                    trial_dir=tmp_path / "__trials__" / f"t{trial}_{leg}",
+                    trial=trial,
+                    leg=leg,
+                    env=leg,
+                    stage=DEFAULT_STAGE,
+                    exchange=True,
+                )
+            )
+    return sources
+
+
+def _rbfe_rerun_flow(tmp_path: Path, **kwargs: Any) -> ScopeRerunFlow:
+    return ScopeRerunFlow(
+        "scopererun_rbfe",
+        sources=_rbfe_rerun_sources(tmp_path),
+        spec=AnalysisSpec.ligand_rmsd(),
+        states=STATES,
+        **kwargs,
+    )
+
+
+def test_the_rbfe_dual_topology_analysis_node_id_sets_are_equal(tmp_path: Path) -> None:
+    """The RBFE counterpart of ``test_the_analysis_node_id_sets_are_equal``: a live
+    ``inject_dual_topology_analysis`` over ``FlowRBFEOptProduction`` and a
+    ``ScopeRerunFlow(ligands=dual_topology_ligands())`` over the reconstructed
+    sources must build the identical analysis-node-id set."""
+    live_flow, live = _rbfe_live_injection()
+    rerun = _rbfe_rerun_flow(tmp_path, ligands=dual_topology_ligands())
+
+    live_ids = {node.id for node in live.analysis_nodes}
+    rerun_ids = {node.id for node in rerun.analysis_nodes}
+    assert rerun_ids == live_ids
+    assert live_ids, "an empty node set would make this vacuous"
+    assert nx.is_directed_acyclic_graph(live_flow.dag)
+    assert any(node_id.endswith("_lig1") for node_id in live_ids)
+    assert any(node_id.endswith("_lig2") for node_id in live_ids)
+
+
+def test_a_rerun_with_ligands_does_not_equal_a_live_injection_without_them(tmp_path: Path) -> None:
+    """The negative that makes the positive above non-vacuous (L8): a ligand label
+    changes *every* per-ligand node id, so a rerun that correctly carries
+    ``dual_topology_ligands()`` must NOT collide with the same live RBFE flow's
+    injection when it is given no ligands at all and pools into one unlabeled
+    series -- if it did, labels would not actually be reaching the node ids."""
+    live_pooled_flow = FlowRBFEOptProduction(
+        name=RBFE_FLOW_NAME, end_trial_complex=RBFE_END_TRIAL, end_trial_binder=RBFE_END_TRIAL, **ABFE_KWARGS
+    )
+    live_pooled = inject_analysis(live_pooled_flow, AnalysisSpec.ligand_rmsd(), select=production_trials, states=STATES)
+
+    rerun = _rbfe_rerun_flow(tmp_path, ligands=dual_topology_ligands())
+
+    pooled_ids = {node.id for node in live_pooled.analysis_nodes}
+    rerun_ids = {node.id for node in rerun.analysis_nodes}
+    assert pooled_ids, "an empty pooled set would make this vacuous"
+    assert rerun_ids != pooled_ids
+    assert not (rerun_ids & pooled_ids), "labeled and unlabeled ids must not even overlap"

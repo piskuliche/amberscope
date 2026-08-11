@@ -8,7 +8,8 @@ from typing import Any, Optional
 
 import pytest
 
-from amberscope.injection.spec import AnalysisSpec
+from amberscope.injection.inject import dual_topology_ligands
+from amberscope.injection.spec import AnalysisSpec, LigandTarget
 from amberscope.rerun import runner as rr
 from amberscope.rerun.keys import UnknownBackupLayoutError
 from amberscope.rerun.stage import TRIALS_DIRNAME
@@ -674,3 +675,118 @@ def _runner_with_output(backup_root: Path, output_root: Path) -> rr.S3BackupAnal
         s3_client=FakeS3Client(backup_root),
         s3_mover=_RecordingMover(backup_root),
     )
+
+
+# ---------------------------------------------------------------------------
+# Per-ligand scoping (ATTMOS/amberscope#28)
+# ---------------------------------------------------------------------------
+
+EDGE_SYSNAME = "ejm31~jmc27"
+EDGE_UNIQUE_HASH = "e1e2e3e4"
+EDGE_GROUP_NAME = f"{EDGE_SYSNAME}-{EDGE_UNIQUE_HASH}-{DATE}"
+
+
+def _edge_backup_root(tmp_path: Path) -> Path:
+    """A synthetic backup tree named as an edge (``sysname`` carries ``~``).
+
+    Not built off the shared ``backup_root``/``source_files`` fixtures: those are
+    written for the vertex ``SYSNAME`` ("jmc28"), and ``build_backup_tree`` reads
+    each node's source files by a ``{sysname}``-embedded filename, so an edge run
+    needs its own source directory too.
+    """
+    from tests.rerun._backup_harness import write_source_files
+
+    source = write_source_files(tmp_path / "_originals_edge", sysname=EDGE_SYSNAME)
+    root = tmp_path / "bucket_edge"
+    build_backup_tree(root, source, group_name=EDGE_GROUP_NAME, sysname=EDGE_SYSNAME, trials=(0,))
+    return root
+
+
+def test_ligands_and_allow_pooled_ligands_are_forwarded_to_the_flow(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    """``S3BackupAnalysisRunner`` stores both and hands them verbatim to
+    ``ScopeRerunFlow`` in ``_analyze_one``; asserted here through the node ids the
+    injector actually built, which is the only externally observable proof that
+    forwarding happened rather than being silently dropped."""
+    ligand = LigandTarget(label="lig1", selection="resname LIG")
+    runner = _runner(backup_root, tmp_path, spec=AnalysisSpec.ligand_rmsd(), ligands=(ligand,))
+    assert runner.ligands == (ligand,)
+    assert runner.allow_pooled_ligands is False
+
+    node_ids = runner.analyze()[0].node_ids
+    assert any(node_id.endswith("_lig1") for node_id in node_ids), node_ids
+
+
+def test_allow_pooled_ligands_is_forwarded_and_suppresses_guard_b(backup_root: Path, tmp_path: Path) -> None:
+    """The vertex backup never trips guard B (L2's "a vertex is never refused"), so
+    this only proves the flag reaches the runner attribute and that ``plan()``
+    still succeeds when it is set alongside an empty ligand list."""
+    runner = _runner(backup_root, tmp_path, spec=AnalysisSpec.ligand_rmsd(), allow_pooled_ligands=True)
+    assert runner.allow_pooled_ligands is True
+    assert runner.plan()  # does not raise
+
+
+def test_an_edge_backup_with_per_ligand_factories_and_no_ligands_is_refused(tmp_path: Path) -> None:
+    """Guard B, exercised through the runner's own ``plan()`` rather than through
+    ``check_edge_ligands`` directly -- this is what proves the guard is actually
+    wired into the runner and not just unit-tested in isolation."""
+    root = _edge_backup_root(tmp_path)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=AnalysisSpec.ligand_rmsd(),
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+        group=EDGE_GROUP_NAME,
+    )
+    with pytest.raises(ValueError, match="dual-topology edge"):
+        runner.plan()
+
+
+def test_the_guard_fires_on_dry_run_and_the_mover_records_zero_downloads(tmp_path: Path) -> None:
+    """The load-bearing constraint (L3): ``plan()`` runs both guards *before*
+    ``build_download_plan``, and a dry run returns straight after ``plan()`` --
+    so the refusal must happen, and the mover must never be asked to download
+    anything, on the one invocation shape a user runs to check before paying for
+    the transfer."""
+    root = _edge_backup_root(tmp_path)
+    mover = _RecordingMover(root)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=AnalysisSpec.ligand_rmsd(),
+        s3_client=FakeS3Client(root),
+        s3_mover=mover,
+        group=EDGE_GROUP_NAME,
+        dry_run=True,
+    )
+    with pytest.raises(ValueError, match="dual-topology edge"):
+        runner.run()
+    assert mover.calls == []
+    assert not (tmp_path / "stage" / EDGE_GROUP_NAME).exists()
+
+
+def test_a_vertex_sysname_is_never_refused(backup_root: Path, tmp_path: Path) -> None:
+    """The vertex counterpart of the previous two tests: ``SYSNAME`` ("jmc28")
+    carries no ``~``, so guard B must stay silent even for a spec built entirely
+    out of per-ligand factories and an empty ligand list."""
+    runner = _runner(backup_root, tmp_path, spec=AnalysisSpec.ligand_rmsd())
+    assert runner.plan()  # does not raise
+
+
+def test_dual_topology_ligands_on_the_edge_backup_satisfies_the_guard(tmp_path: Path) -> None:
+    """The escape route named in guard B's own message: passing
+    ``dual_topology_ligands()`` (what ``--dual-topology`` expands to) makes the same
+    edge backup that guard B refused above plan successfully."""
+    root = _edge_backup_root(tmp_path)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=AnalysisSpec.ligand_rmsd(),
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+        group=EDGE_GROUP_NAME,
+        ligands=dual_topology_ligands(),
+    )
+    assert runner.plan()  # does not raise
