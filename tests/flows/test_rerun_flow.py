@@ -14,7 +14,8 @@ import pytest
 
 from amberscope.flows import ScopeRerunFlow as ExportedScopeRerunFlow
 from amberscope.flows.rerun import ScopeRerunFlow, build_rerun_sources, rerun_selector
-from amberscope.injection import AnalysisSpec
+from amberscope.injection import AnalysisSpec, LigandTarget
+from amberscope.injection.inject import dual_topology_ligands
 from amberscope.injection.selectors import production_trials
 from amberscope.rerun.keys import md_node_id
 from amberscope.worknodes.rerunsource import ScopeRerunSource
@@ -167,3 +168,64 @@ def test_build_rerun_sources_reads_exchange_off_the_payload(tmp_path: Path) -> N
     assert [source.id for source in sources] == ["t0_complex_abfe", "t1_complex_abfe"], "sorted by (trial, leg)"
     assert sources[0].exchange is True
     assert sources[1].exchange is False
+
+
+# ---------------------------------------------------------------------------
+# Per-ligand scoping (ATTMOS/amberscope#28)
+# ---------------------------------------------------------------------------
+
+
+def test_no_ligands_reproduces_the_existing_rerun_graph(tmp_path: Path) -> None:
+    """The safety argument for adding ``ligands`` to the rerun path, in one test.
+
+    ``tests/injection/test_inject.py::test_no_ligands_reproduces_the_existing_graph``
+    pins the same property at the injector; this restates it one layer up, because
+    it is the rerun layer's node ids that become published S3 key components.
+    """
+    spec = AnalysisSpec.default() | AnalysisSpec.report()
+    sources = [_source(tmp_path, 0, "complex"), _source(tmp_path, 1, "binder", env="binder")]
+
+    without = ScopeRerunFlow(sources=sources, spec=spec, states=("first", "last"))
+    with_empty = ScopeRerunFlow(sources=sources, spec=spec, states=("first", "last"), ligands=())
+
+    assert [node.id for node in without.injection.created_nodes] == [
+        node.id for node in with_empty.injection.created_nodes
+    ]
+    assert without.injection.provenance == with_empty.injection.provenance
+    assert len(without.dag.nodes) == len(with_empty.dag.nodes)
+
+
+def test_ligands_reach_the_injector_and_label_the_node_ids(tmp_path: Path) -> None:
+    """A label changes *every* per-ligand node id, which is what makes the rerun's
+    published keys equal a live dual-topology run's rather than an unlabeled one's."""
+    sources = [_source(tmp_path, 0, "complex")]
+    flow = ScopeRerunFlow(
+        sources=sources,
+        spec=AnalysisSpec.ligand_rmsd(),
+        states=("last",),
+        ligands=dual_topology_ligands(),
+    )
+    assert sorted(node.id for node in flow.analysis_nodes) == [
+        "scope_ligand_rmsd_t0_complex_abfe_last_lig1",
+        "scope_ligand_rmsd_t0_complex_abfe_last_lig2",
+    ]
+    assert flow.ligands == dual_topology_ligands()
+
+
+def test_two_ligands_on_a_cbfe_binder_src_leg_are_refused(tmp_path: Path) -> None:
+    """Guard A lives at the flow because only here does the leg survive: the injector
+    collapses ``binder_src``/``binder_dst`` into one ``binder`` environment."""
+    sources = [_source(tmp_path, 0, "binder_src", env="binder")]
+    with pytest.raises(ValueError, match="binder_src"):
+        ScopeRerunFlow(sources=sources, spec=SPEC, states=("last",), ligands=dual_topology_ligands())
+
+
+def test_one_ligand_on_a_cbfe_binder_src_leg_is_allowed(tmp_path: Path) -> None:
+    sources = [_source(tmp_path, 0, "binder_src", env="binder")]
+    flow = ScopeRerunFlow(
+        sources=sources,
+        spec=AnalysisSpec.ligand_rmsd(),
+        states=("last",),
+        ligands=(LigandTarget(label="lig1", selection="resname L01"),),
+    )
+    assert [node.id for node in flow.analysis_nodes] == ["scope_ligand_rmsd_t0_binder_src_abfe_last_lig1"]

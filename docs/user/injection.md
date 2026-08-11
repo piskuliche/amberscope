@@ -282,17 +282,32 @@ from amberscope import inject_dual_topology_analysis
 
 result = inject_dual_topology_analysis(
     flow,
-    ligand1="resid 1",
-    ligand2="resid 2",
-    labels=("lig1", "lig2"),
     states=("first", "last"),
 )
 ```
 
+The defaults select `"resname L01"` and `"resname L02"`, which are what `BaseEdgeBuilder` (in
+amberstudio) writes to the topology. These defaults also drive the `scopererun --dual-topology` flag,
+so a re-analysis of an archived edge produces the same node ids — and therefore the same S3 keys —
+as the original live run.
+
 ```{warning}
-These are **MDAnalysis selections, not Amber masks.** The flow's `:1` / `:2` become `"resid 1"` /
-`"resid 2"` here. Passing `":1"` fails at run time with `ValueError: Ligand selection matched 0
-atoms`, not at injection time.
+These are **MDAnalysis selections, not Amber masks.** The flow's `:1` / `:2` get translated to
+resnames, not positional resids. Passing `":1"` or positional resids like `"resid 1"` fails at run
+time with `ValueError: Ligand selection matched 0 atoms`, not at injection time.
+
+If you need non-default selections, pass them explicitly (the same selections must be used for
+reruns to keep the key set matching):
+
+```python
+result = inject_dual_topology_analysis(
+    flow,
+    ligand1="resname LIG1",  # custom selection for the source ligand
+    ligand2="resname LIG2",  # custom selection for the destination ligand
+    labels=("custom1", "custom2"),  # optional: custom output labels
+    states=("first", "last"),
+)
+```
 ```
 
 What you get:
@@ -311,8 +326,12 @@ an optional per-ligand `binding_site_selection`:
 from amberscope import LigandTarget, inject_analysis
 
 inject_analysis(flow, spec, ligands=(
-    LigandTarget(label="lig1", selection="resid 1"),
-    LigandTarget(label="lig2", selection="resid 2", binding_site_selection="protein and around 8 (resid 2)"),
+    LigandTarget(label="lig1", selection="resname L01"),
+    LigandTarget(
+        label="lig2",
+        selection="resname L02",
+        binding_site_selection="protein and around 8 (resname L02)",
+    ),
 ))
 ```
 

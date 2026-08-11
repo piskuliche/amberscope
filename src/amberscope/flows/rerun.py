@@ -50,7 +50,8 @@ from amberstudio.worknodes import BaseWorkNode
 
 from amberscope.injection.inject import InjectionResult, inject_analysis
 from amberscope.injection.selectors import TargetNode
-from amberscope.injection.spec import AnalysisSpec
+from amberscope.injection.spec import AnalysisSpec, LigandTarget
+from amberscope.rerun.ligands import check_leg_ligand_scope
 from amberscope.rerun.stage import KIND_REMLOG, StagedRun, StagedTrial
 from amberscope.worknodes.rerunsource import ScopeRerunSource
 
@@ -177,10 +178,21 @@ class ScopeRerunFlow(BaseFlow):
         Forwarded verbatim to :func:`inject_analysis`.  ``s3_analysis_kwargs`` is
         how a rerun pins ``unique_hash`` / ``date_str`` and selects
         :class:`~amberscope.worknodes.s3analysis.ScopeRerunS3AnalysisBackup`.
+    ligands : Sequence[LigandTarget], default ``()``
+        Forwarded verbatim to :func:`inject_analysis`, which runs every
+        ``@per_ligand`` factory once per entry.  This is the dual-topology RBFE
+        case; :func:`~amberscope.injection.inject.dual_topology_ligands` builds the
+        usual pair.  The default ``()`` reproduces the previous graph node for node
+        and wnid for wnid, which is what makes it safe to add.
+
+        A list of two or more is refused up front for a selection that includes a
+        CBFE ``binder_src``/``binder_dst`` leg -- see
+        :func:`~amberscope.rerun.ligands.check_leg_ligand_scope`.
 
     Attributes
     ----------
     sources : list[ScopeRerunSource]
+    ligands : tuple[LigandTarget, ...]
     injection : InjectionResult
         The full result, including ``provenance`` and ``skipped``.
     analysis_nodes, collector, reporter, s3_analysis_node
@@ -189,7 +201,8 @@ class ScopeRerunFlow(BaseFlow):
     Raises
     ------
     ValueError
-        If ``sources`` is empty, or if two sources share a node id.
+        If ``sources`` is empty, if two sources share a node id, or if two or more
+        ``ligands`` are aimed at a single-ligand CBFE leg.
 
     Examples
     --------
@@ -221,6 +234,7 @@ class ScopeRerunFlow(BaseFlow):
         s3_analysis_url: Optional[str] = None,
         s3_mover: Optional[Any] = None,
         s3_analysis_kwargs: Optional[Mapping[str, Any]] = None,
+        ligands: Sequence[LigandTarget] = (),
     ) -> None:
         super().__init__(name)
         self.sources: list[ScopeRerunSource] = list(sources)
@@ -236,6 +250,13 @@ class ScopeRerunFlow(BaseFlow):
                 "(trial, leg) reconstructs to one production node id, and two nodes "
                 "sharing an id would collide in the DAG and in the published S3 keys."
             )
+
+        # Guard A, at the one layer that can express it: `ScopeRerunSource.leg` keeps
+        # `binder_src`/`binder_dst` distinct, while the injector collapses both into a
+        # single `binder` environment and takes one flat ligand list for every target.
+        # Raised before the DAG is built, so nothing is created for a refused run.
+        self.ligands: tuple[LigandTarget, ...] = tuple(ligands)
+        check_leg_ligand_scope({source.leg for source in self.sources}, self.ligands)
 
         self.spec = AnalysisSpec.default() if spec is None else spec
 
@@ -260,6 +281,7 @@ class ScopeRerunFlow(BaseFlow):
             s3_analysis_url=s3_analysis_url,
             s3_mover=s3_mover,
             s3_analysis_kwargs=s3_analysis_kwargs,
+            ligands=ligands,
         )
 
         if self.injection.skipped:

@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 
 from amberscope.cli import rerun as cli
-from amberscope.injection import AnalysisSpec
+from amberscope.injection import AnalysisSpec, LigandTarget
+from amberscope.injection.inject import dual_topology_ligands
 from amberscope.rerun import runner as rr
 
 from tests.rerun._backup_harness import BUCKET, GROUP_NAME, PREFIX, FakeS3Client, FakeS3Mover
@@ -89,6 +90,71 @@ def test_repeatable_filters_accumulate() -> None:
     assert args.trials == [0, 2]
     assert args.legs == ["complex"]
     assert args.analysis == ["rem"]
+
+
+def test_parse_ligand_splits_on_the_first_equals_only() -> None:
+    """A label may not contain ``=``; an MDAnalysis selection very much may."""
+    ligand = cli.parse_ligand("lig1=resname L01 and not name H=*")
+    assert ligand == LigandTarget(label="lig1", selection="resname L01 and not name H=*")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["resname L01", "=resname L01", "lig1=", "lig_1=resname L01", "lig@1=resname L01"],
+    ids=["no-equals", "empty-label", "empty-selection", "underscore-in-label", "at-sign-in-label"],
+)
+def test_parse_ligand_rejects_every_malformed_value(raw: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.parse_ligand(raw)
+
+
+def test_resolve_ligands_dual_topology_expands_to_the_documented_defaults() -> None:
+    assert cli.resolve_ligands((), dual_topology=True) == dual_topology_ligands()
+
+
+def test_resolve_ligands_with_neither_flag_reproduces_the_pre_flag_graph() -> None:
+    assert cli.resolve_ligands((), dual_topology=False) == ()
+
+
+def test_resolve_ligands_passes_through_explicit_ligand_flags() -> None:
+    ligands = (LigandTarget(label="lig1", selection="resname L01"),)
+    assert cli.resolve_ligands(ligands, dual_topology=False) == ligands
+
+
+def test_ligand_and_dual_topology_are_mutually_exclusive() -> None:
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(
+            [BACKUP_URL, "--out", "/tmp/x", "--ligand", "lig1=resname L01", "--dual-topology"]
+        )
+
+
+def test_dual_topology_and_ligand_via_main_exits_two(capsys: pytest.CaptureFixture[str]) -> None:
+    """The mutually-exclusive group fires through ``argparse.parse_args`` inside
+    ``main``, before the runner is ever constructed, and exits 2 -- argparse's own
+    usage-error code, distinct from the ``1`` ``main`` returns for an expected
+    runtime failure."""
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main([BACKUP_URL, "--out", "/tmp/x", "--ligand", "lig1=resname L01", "--dual-topology"])
+    assert excinfo.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_the_cli_defaults_do_not_drift_from_dual_topology_ligands() -> None:
+    """A drift guard: ``--dual-topology``'s help text and behavior both promise
+    ``dual_topology_ligands()``'s pair. If either side changes independently this
+    catches it rather than the two silently disagreeing."""
+    ligand1, ligand2 = dual_topology_ligands()
+    parser = cli.build_parser()
+    dual_topology_help = next(
+        action.help
+        for action in parser._actions  # noqa: SLF001
+        if "--dual-topology" in (action.option_strings or ())
+    )
+    assert dual_topology_help is not None
+    assert ligand1.selection in dual_topology_help
+    assert ligand2.selection in dual_topology_help
+    assert ligand1.label in dual_topology_help
+    assert ligand2.label in dual_topology_help
 
 
 def test_out_is_required() -> None:
@@ -213,6 +279,11 @@ def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str
             "--no-report",
             "--target",
             "nucleic",
+            "--ligand",
+            "lig1=resname L01",
+            "--ligand",
+            "lig2=resname L02",
+            "--allow-pooled-ligands",
             "--dry-run",
         ]
     )
@@ -233,6 +304,12 @@ def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str
     assert kwargs["report"] is False
     assert kwargs["target"] == "nucleic"
     assert kwargs["dry_run"] is True
+    # `LigandTarget` is a frozen dataclass, so `==` is structural.
+    assert kwargs["ligands"] == (
+        LigandTarget(label="lig1", selection="resname L01"),
+        LigandTarget(label="lig2", selection="resname L02"),
+    )
+    assert kwargs["allow_pooled_ligands"] is True
 
 
 @pytest_s3

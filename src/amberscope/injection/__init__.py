@@ -3,6 +3,8 @@
 Public API
 ----------
 ``inject_analysis``  -- the injector.
+``inject_dual_topology_analysis``, ``dual_topology_ligands`` -- the two-ligand
+front for a dual-topology edge, and the ``L01``/``L02`` selection pair it uses.
 ``InjectionResult``  -- created nodes plus ``{node_id: trial key}`` provenance.
 ``AnalysisSpec``     -- what to build per ``(target, window)``; composable with ``|``.
 ``TargetNode``       -- one selected MD / alchemical node.
@@ -42,7 +44,15 @@ from .spec import (
     per_ligand,
     requires,
 )
-from .inject import InjectionResult, inject_analysis, inject_dual_topology_analysis
+from .inject import (
+    DUAL_TOPOLOGY_LABELS,
+    DUAL_TOPOLOGY_LIGAND1,
+    DUAL_TOPOLOGY_LIGAND2,
+    InjectionResult,
+    dual_topology_ligands,
+    inject_analysis,
+    inject_dual_topology_analysis,
+)
 
 __all__ = (
     "AnalysisSpec",
@@ -50,6 +60,10 @@ __all__ = (
     "LigandTarget",
     "SpecFactory",
     "InjectionResult",
+    "DUAL_TOPOLOGY_LABELS",
+    "DUAL_TOPOLOGY_LIGAND1",
+    "DUAL_TOPOLOGY_LIGAND2",
+    "dual_topology_ligands",
     "inject_analysis",
     "inject_dual_topology_analysis",
     "TargetNode",

@@ -796,6 +796,50 @@ def test_inject_dual_topology_analysis_wires_both_ligands() -> None:
     ]
 
 
+def test_inject_dual_topology_analysis_defaults_to_the_amberstudio_resnames() -> None:
+    """Decision 1 (ATTMOS/amberscope#28): the defaults moved from positional
+    ``resid 1``/``resid 2`` to ``resname L01``/``resname L02`` -- the resnames
+    ``BaseEdgeBuilder._ROLE_RESNAME_MAP`` actually writes into an edge's topology.
+
+    Node ids only carry the *label* (``lig1``/``lig2``), which stays positional by
+    design, so the id list alone cannot distinguish the old default from the new
+    one. The actual MDAnalysis selection lands on the created ``LigandRMSD``
+    node's ``.selection`` attribute -- that is what must be pinned, in both
+    directions: the old ``resid`` default must not silently still be in effect.
+    """
+    require_plotly()
+    flow = _rbfeopt_flow()
+
+    result = inject_dual_topology_analysis(flow, states=("last",))
+
+    assert nx.is_directed_acyclic_graph(flow.dag)
+    rmsd_nodes = [node for node in result.analysis_nodes if node.id.startswith("scope_ligand_rmsd_")]
+    assert rmsd_nodes
+    selections = {node.id: node.selection for node in rmsd_nodes}
+    assert all(sel in ("resname L01", "resname L02") for sel in selections.values()), selections
+    assert not any(sel in ("resid 1", "resid 2") for sel in selections.values()), selections
+
+
+def test_inject_dual_topology_analysis_defaults_match_dual_topology_ligands() -> None:
+    """``dual_topology_ligands()`` is the single source of truth (design decision
+    1): a caller of either the live injector or ``scopererun --dual-topology`` must
+    get the identical pair, or a rerun's node ids -- and selections -- stop
+    matching a live run's."""
+    from amberscope.injection.inject import dual_topology_ligands
+
+    require_plotly()
+    flow = _rbfeopt_flow()
+    ligand1, ligand2 = dual_topology_ligands()
+
+    result = inject_dual_topology_analysis(flow, states=("last",))
+
+    rmsd_nodes = [node for node in result.analysis_nodes if node.id.startswith("scope_ligand_rmsd_")]
+    lig1_selections = {node.selection for node in rmsd_nodes if node.id.endswith("_lig1")}
+    lig2_selections = {node.selection for node in rmsd_nodes if node.id.endswith("_lig2")}
+    assert lig1_selections == {ligand1.selection}
+    assert lig2_selections == {ligand2.selection}
+
+
 def test_per_ligand_nodes_carry_their_ligands_selection_and_label() -> None:
     """The label and the selection must travel together to the node."""
     flow = _rbfeopt_flow()

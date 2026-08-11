@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 import zstandard as zstd
 
-from amberscope.injection import AnalysisSpec
+from amberscope.injection import AnalysisSpec, LigandTarget
 from amberscope.rerun import runner as rr
 from amberscope.rerun.stage import SEED_DIRNAME, TRIALS_DIRNAME
 
@@ -337,3 +337,46 @@ def test_the_analysis_outputs_land_on_disk(synthetic_backup: Path, tmp_path: Pat
     assert rows, "the collector produced no observations"
     trials_seen = {row.split(",")[1] for row in rows}
     assert trials_seen == {"1", "2"}, "one collector must span both archived trials"
+
+
+def test_two_labeled_ligands_produce_distinct_metrics_and_dat_files(synthetic_backup: Path, tmp_path: Path) -> None:
+    """Proves labels traverse the whole path to the filesystem (ATTMOS/amberscope#28).
+
+    The fixture is ABFE and carries one real ligand (``resname LIG``), not a
+    dual-topology RBFE edge with distinct ``L01``/``L02`` residues -- amberscope
+    owns no such fixture, and none may be created under any repository's
+    ``tests/data/integration/**`` (``codebase-docs/testing.md``). Pointing two
+    *labeled* ``LigandTarget``s at that same real ligand still exercises exactly
+    what this test is for: that ``lig1``/``lig2`` reach the summary CSV's
+    ``metric`` column and the per-trial ``.dat`` filenames as two genuinely
+    distinct, labeled series -- not that RBFE's own dual-topology geometry is
+    correctly resolved (``tests/flows/test_rerun_key_equivalence.py`` covers the
+    node-id side of that with a real ``FlowRBFEOptProduction``).
+    """
+    ligands = (
+        LigandTarget(label="lig1", selection="resname LIG"),
+        LigandTarget(label="lig2", selection="resname LIG"),
+    )
+    runner = _runner(
+        synthetic_backup,
+        tmp_path,
+        spec=AnalysisSpec.ligand_rmsd(),
+        states=("first",),
+        ligands=ligands,
+    )
+    (result,) = runner.run()
+
+    summaries = sorted(result.cwd.rglob("scope-trial-summary_*.csv"))
+    assert summaries, f"no trial summary under {result.cwd}"
+    rows = summaries[0].read_text(encoding="utf-8").splitlines()[1:]
+    assert rows, "the collector produced no observations"
+
+    header = summaries[0].read_text(encoding="utf-8").splitlines()[0].split(",")
+    metric_col = header.index("metric")
+    metrics_seen = {row.split(",")[metric_col] for row in rows}
+    assert "ligand-rmsd@lig1" in metrics_seen
+    assert "ligand-rmsd@lig2" in metrics_seen
+
+    dat_files = {p.name for p in result.cwd.rglob("ligand-rmsd@*.dat")}
+    assert any(name.startswith("ligand-rmsd@lig1") for name in dat_files), dat_files
+    assert any(name.startswith("ligand-rmsd@lig2") for name in dat_files), dat_files

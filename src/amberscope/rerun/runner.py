@@ -50,11 +50,19 @@ from amberstudio import Pipeline
 from amberstudio.primitives import build_version_comment
 from amberstudio.schedulers import ReferenceScheduler
 
-from amberscope.injection.spec import AnalysisSpec
+from amberscope.injection.spec import AnalysisSpec, LigandTarget
 from amberscope.worknodes.s3analysis import ScopeRerunS3AnalysisBackup
 
 from .fetch import DownloadPlan, build_download_plan, roles_for, run_download_plan
-from .index import BackupGroup, BackupIndex, FlowName, index_backup_url, summarize
+from .index import (
+    BackupGroup,
+    BackupIndex,
+    BackupNode,
+    FlowName,
+    index_backup_url,
+    summarize,
+)
+from .ligands import check_edge_ligands, check_leg_ligand_scope
 from .stage import StagedRun, stage_run_group, trials_root_for
 
 try:
@@ -472,6 +480,17 @@ class S3BackupAnalysisRunner:
     analysis_max_cores : int, default 1
     collect, report, fails_system, skippable, link_trajectory, wnid_prefix
         Forwarded to :class:`~amberscope.flows.rerun.ScopeRerunFlow`.
+    ligands : Sequence[LigandTarget], default ``()``
+        Forwarded to :class:`~amberscope.flows.rerun.ScopeRerunFlow`, and from there
+        to ``inject_analysis``: every ``@per_ligand`` factory runs once per entry.
+        A backup carries no ``RunConfigFile``, so this cannot be inferred from the
+        data -- see :func:`~amberscope.injection.inject.dual_topology_ligands` for
+        the dual-topology pair.  The default ``()`` reproduces the previous graph.
+    allow_pooled_ligands : bool, default False
+        Skip the edge-without-ligands refusal
+        (:func:`~amberscope.rerun.ligands.check_edge_ligands`) and analyse an edge
+        with one pooled, unlabeled ligand series.  Does **not** relax the
+        single-ligand-leg refusal, which has no legitimate use.
     ignore_checkpoint, validate_checkpoint : bool
         Forwarded to :class:`~amberstudio.pipeline.Pipeline`.
     dry_run : bool, default False
@@ -527,6 +546,8 @@ class S3BackupAnalysisRunner:
         wnid_prefix: str = "scope",
         ignore_checkpoint: bool = True,
         validate_checkpoint: bool = False,
+        ligands: Sequence[LigandTarget] = (),
+        allow_pooled_ligands: bool = False,
         dry_run: bool = False,
         argv: Optional[Sequence[str]] = None,
         node_logger: Optional[logging.Logger] = None,
@@ -562,6 +583,8 @@ class S3BackupAnalysisRunner:
         self.fails_system = fails_system
         self.link_trajectory = link_trajectory
         self.wnid_prefix = wnid_prefix
+        self.ligands = tuple(ligands)
+        self.allow_pooled_ligands = allow_pooled_ligands
         self.ignore_checkpoint = ignore_checkpoint
         self.validate_checkpoint = validate_checkpoint
         self.dry_run = dry_run
@@ -652,10 +675,26 @@ class S3BackupAnalysisRunner:
     def plan(self) -> dict[str, DownloadPlan]:
         """Build one explicit :class:`DownloadPlan` per run group.
 
+        Both ligand-scoping guards run here, per group, **before** the group's
+        download plan is built.  The placement is load-bearing: ``run()`` returns
+        ``_dry_run_result`` straight after ``plan()`` when ``dry_run`` is set, so a
+        guard living in ``_analyze_one`` or ``ScopeRerunFlow.__init__`` could never
+        fire on ``--dry-run`` -- the one command a user runs to check an invocation
+        before paying for it.  Here they fire on a dry run *and* before a single byte
+        moves.
+
         Returns
         -------
         dict[str, DownloadPlan]
             Keyed by group name.
+
+        Raises
+        ------
+        FileNotFoundError
+            When a run group has no node directory matching the selection.
+        ValueError
+            When the ligand list does not fit the selected legs, or an edge would be
+            analysed with no ligand selections at all.
         """
         if self._plans is not None:
             return self._plans
@@ -671,6 +710,7 @@ class S3BackupAnalysisRunner:
                     f"(trials={self.trials}, legs={self.legs}, roles={roles}). "
                     f"Available: {group.trials}."
                 )
+            self._check_ligand_scope(group, nodes)
             plan = build_download_plan(
                 nodes,
                 index=index,
@@ -680,6 +720,30 @@ class S3BackupAnalysisRunner:
             plans[group.name] = plan
         self._plans = plans
         return plans
+
+    def _check_ligand_scope(self, group: BackupGroup, nodes: Sequence[BackupNode]) -> None:
+        """Run both ligand guards for one run group, before anything is downloaded.
+
+        The legs come from the *selected* node directories rather than from
+        ``group.trials``, so ``--leg complex`` narrows what the guards see exactly as
+        it narrows what the run analyses.
+
+        Parameters
+        ----------
+        group : BackupGroup
+            The run group about to be planned.
+        nodes : Sequence[BackupNode]
+            The node directories ``group.select`` returned.
+        """
+        legs = {node.key.leg for node in nodes if node.key is not None}
+        check_leg_ligand_scope(legs, self.ligands)
+        check_edge_ligands(
+            sysname=group.sysname,
+            legs=legs,
+            spec=self.spec,
+            ligands=self.ligands,
+            allow_pooled_ligands=self.allow_pooled_ligands,
+        )
 
     # -- stage 3: fetch ---------------------------------------------------
 
@@ -767,6 +831,7 @@ class S3BackupAnalysisRunner:
             s3_analysis_url=analysis_url,
             s3_mover=self._s3_analysis_mover,
             s3_analysis_kwargs=self._analysis_kwargs(staged),
+            ligands=self.ligands,
         )
 
         result = RerunResult(
