@@ -6,6 +6,7 @@ tests stayed behind with their worknodes.
 """
 
 import re
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1342,3 +1343,113 @@ def test_two_sibling_nodes_write_two_distinct_manifest_filenames(tmp_path: Path)
         "scope-manifest_sys_scope_salt_bridges_t1_last.json",
     }
     assert all((work_dir / name).exists() for name in names)
+
+
+# ---------------------------------------------------------------- analysis labels
+
+
+#: Every ligand-scoped node, with the artifact classes its ``_run`` writes.
+#:
+#: ``ContactFrequencySummary`` and ``ContactBarcodePlot`` are in here because they
+#: are ``@derives_from(_contacts)`` and inherit its ligand scope: if contacts runs
+#: once per ligand, so do they, and two unlabeled summaries would collide.
+LABELED_NODES = (
+    (ProteinLigandContacts, (ProLIFContactsCSVFile, ProLIFLigNetworkHTML)),
+    (ProteinLigandSaltBridgeAnalysis, (ProteinLigandSaltBridgeCSVFile,)),
+    (ProteinLigandWaterBridgeAnalysis, (ProteinLigandWaterBridgeCSVFile,)),
+    (
+        LigandRotatableBondDihedrals,
+        (LigandRotatableBondDihedralsCSVFile, LigandRotatableBondDihedralDiagramsCSVFile),
+    ),
+    (ContactFrequencySummary, (ContactFrequencySummaryCSVFile, ContactFrequencyBlockSummaryCSVFile)),
+    (ContactBarcodePlot, (ContactBarcodePlotPNG,)),
+)
+
+
+@pytest.mark.parametrize("node_cls", [entry[0] for entry in LABELED_NODES], ids=lambda cls: cls.__name__)
+def test_every_ligand_scoped_node_accepts_an_analysis_label(node_cls: type) -> None:
+    """A missed ``__init__`` would silently set the label as a stray attribute.
+
+    ``BaseWorkNode`` assigns unknown kwargs as attributes, so a node that never
+    declared ``analysis_label`` would still *appear* to take one -- and then write
+    unlabeled files. Constructing each node and reading the validated value back is
+    what distinguishes "declared" from "swallowed".
+    """
+    if node_cls in (LigandRotatableBondDihedrals,):
+        pytest.importorskip("rdkit")
+    if node_cls is ProteinLigandContacts:
+        require_prolif()
+    if node_cls is ContactBarcodePlot:
+        require_matplotlib()
+
+    assert node_cls("labeled", logger=False, analysis_label="lig1").analysis_label == "lig1"
+    assert node_cls("unlabeled", logger=False).analysis_label is None
+
+    with pytest.raises(ValueError, match="alphanumerics and"):
+        node_cls("bad", logger=False, analysis_label="a b")
+    # An underscore truncates on read-back, so it is rejected at construction too.
+    with pytest.raises(ValueError, match="alphanumerics and"):
+        node_cls("bad", logger=False, analysis_label="lig_1")
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "amberscope.worknodes.analysis.prolifcontacts",
+        "amberscope.worknodes.analysis.bridges",
+        "amberscope.worknodes.analysis.dihedrals",
+        "amberscope.worknodes.analysis.contactsummary",
+    ],
+)
+def test_ligand_scoped_modules_build_output_paths_through_the_label_helper(module_name: str) -> None:
+    """No output path in a ligand-scoped module may bypass ``labeled_output_path``.
+
+    The Phase-2 failure mode is not a wrong label, it is a *missed* path site: one
+    ``self.work_dir / f"{Cls.prefix}{Cls.suffix}"`` left behind writes an unlabeled
+    file that the second ligand then overwrites. Reading the source is the only
+    check that covers the nodes whose ``_run`` needs ProLIF/RDKit/matplotlib to
+    execute at all.
+    """
+    module_file = import_module(module_name).__file__
+    assert module_file is not None
+    source = Path(module_file).read_text(encoding="utf-8")
+    bare = re.findall(r"work_dir\s*/\s*f\"\{[A-Za-z]\w*\.prefix\}\{[A-Za-z]\w*\.suffix\}\"", source)
+    assert not bare, f"{module_name} builds output paths without a label: {bare}"
+
+
+def test_labeled_contact_frequency_summary_writes_labeled_csvs(tmp_path: Path) -> None:
+    in_csv = tmp_path / "prolif-contacts.csv"
+    _write_prolif_contacts_csv(in_csv)
+
+    node = _make_contact_summary_node(
+        tmp_path, min_occupancy=0.0, block_average=True, n_blocks=3, analysis_label="lig1"
+    )
+    node.input_artifacts = ArtifactContainer("sys", [ProLIFContactsCSVFile(in_csv)])
+
+    result = node._run(cwd=tmp_path, sysname="sys")
+
+    assert (node.work_dir / "contact-frequency-summary@lig1.csv").exists()
+    assert (node.work_dir / "contact-frequency-block-summary@lig1.csv").exists()
+    assert not (node.work_dir / "contact-frequency-summary.csv").exists()
+    assert result.get_as_list("ContactFrequencySummaryCSVFile")[0].filepath.name == "contact-frequency-summary@lig1.csv"
+
+
+def test_two_labeled_contact_summaries_share_a_work_dir(tmp_path: Path) -> None:
+    """The motivating scenario for the derived nodes: one dir, two ligands."""
+    in_csv = tmp_path / "prolif-contacts.csv"
+    _write_prolif_contacts_csv(in_csv)
+    work_dir = tmp_path / "work"
+
+    written = []
+    for label in ("lig1", "lig2"):
+        node = ContactFrequencySummary(f"contact_frequency_summary_{label}", logger=False, analysis_label=label)
+        node.work_dir = work_dir
+        node.work_dir.mkdir(exist_ok=True)
+        node.input_artifacts = ArtifactContainer("sys", [ProLIFContactsCSVFile(in_csv)])
+        written.append(node._run(cwd=tmp_path, sysname="sys").get_as_list("ContactFrequencySummaryCSVFile")[0].filepath)
+
+    assert sorted(path.name for path in written) == [
+        "contact-frequency-summary@lig1.csv",
+        "contact-frequency-summary@lig2.csv",
+    ]
+    assert all(path.exists() for path in written)

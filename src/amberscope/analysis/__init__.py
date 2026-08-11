@@ -104,12 +104,15 @@ from .schema import (
     AnalysisSchema,
     Column,
     Metric,
+    analysis_label_for,
     axis_title_for,
     collectable_metrics,
     column_for,
     label_for,
+    labeled_prefix,
     metric_name,
     schema_for,
+    split_labeled_metric,
 )
 
 __all__ = (
@@ -147,8 +150,11 @@ __all__ = (
     "collectable_metrics",
     "column_for",
     "label_for",
+    "analysis_label_for",
+    "labeled_prefix",
     "metric_name",
     "schema_for",
+    "split_labeled_metric",
     # -- frames: the frame axis and the densify primitives
     "DAT_VALUE_COLUMN",
     "densify_counts",

@@ -128,7 +128,35 @@ def test_default_exclude_suffixes(tmp_path: Path) -> None:
 def test_class_name_is_new_so_the_registry_does_not_collide() -> None:
     """A duplicate ``S3Backup`` name would crash ``WorkNodeRegistryMeta`` at import."""
     assert ScopeS3AnalysisBackup.__name__ == "ScopeS3AnalysisBackup"
-    assert ScopeS3AnalysisBackup.__mro__[1].__name__ == "S3Backup"
+
+
+def test_it_extends_the_base_uploader_not_the_concrete_one() -> None:
+    """``WorkNodeRegistryMeta`` rejects inheriting from a concrete WorkNode.
+
+    "A WorkNode may only extend a ``Base*`` WorkNode. Concrete WorkNodes are leaves."
+    Subclassing ``S3Backup`` therefore raises ``WorkNodeError`` at *import* -- which took
+    amberscope's whole suite down to 17 collection errors when that guard landed. The
+    supported extension point is ``BaseS3Backup``, which carries the implementation.
+    """
+    assert ScopeS3AnalysisBackup.__mro__[1].__name__ == "BaseS3Backup"
+    assert all(not base.__name__ == "S3Backup" for base in ScopeS3AnalysisBackup.__mro__)
+
+
+def test_the_decorator_is_applied_here_not_inherited() -> None:
+    """``BaseS3Backup`` is undecorated, so this class must decorate itself.
+
+    ``@worknodehelper`` captures ``run``/``_run`` off the class it decorates; a subclass
+    that inherited a decorated ``run`` would silently execute the base's ``_run``. Same
+    rule as ``BaseEdgeBuilder``. Without the decoration the node loses its declared
+    input/output artifact types and its ``file_exists`` handling.
+    """
+    from amberstudio.worknodes import BaseFunnelWorkNode
+    from amberstudio.worknodes.s3backup import BaseS3Backup
+
+    # The base is undecorated, so its `run` is still the raw one it inherits.
+    assert BaseS3Backup.run is BaseFunnelWorkNode.run
+    # This class is decorated, so its `run` is the wrapper, not the raw one.
+    assert ScopeS3AnalysisBackup.run is not BaseS3Backup.run
 
 
 # ---------------------------------------------------------------------------

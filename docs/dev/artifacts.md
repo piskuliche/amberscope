@@ -4,6 +4,29 @@ This page documents every artifact class available in `amberscope`, grouped by c
 
 All artifact classes subclass `BaseArtifactFile` or one of its descendants (e.g., `BaseCSVFile`). They are identified globally by the triple `(prefix, suffix, tags)`, which is used by `ArtifactRegistry.create_instance_by_filename` and `artifactmap.yaml`.
 
+## Filename grammar
+
+Every analysis output is named `{prefix}[@{label}][_{sysname}][_{discriminator}]{suffix}`.
+
+`prefix` and `suffix` come from the artifact class and are immutable. `@{label}` is the optional
+**analysis label**: a per-instance discriminator, set through a worknode's `analysis_label=`
+argument, that lets several sibling nodes of one system emit the same artifact class without
+colliding — the dual-topology RBFE case, where each of two ligands gets its own
+`ligand-rmsd@lig1.dat` / `ligand-rmsd@lig2.dat`.
+
+The separator is `@` rather than `_` because `_` already delimits the sysname and discriminator
+slots; a `_`-delimited label would be indistinguishable from a sysname. Labels are validated as
+**alphanumerics and `-` only** — no `_`, and no `@`. The underscore is excluded because a label
+sits *before* the sysname slot, so a reader recovering it has to stop at the first `_`:
+`ligand-rmsd@lig_1.dat` would otherwise mean either label `lig_1` or label `lig` with sysname `1`,
+and `lig_1`/`lig_2` would both publish the metric `ligand-rmsd@lig` and be pooled. Every accepted
+label therefore round-trips exactly through a filename.
+
+`(prefix, suffix)` is unchanged by either slot, so `ArtifactRegistry.create_instance_by_filename`
+still resolves a decorated name back to its class. The label is read back with
+`amberscope.analysis.schema.analysis_label_for(path, prefix)` and becomes part of the metric name,
+`{prefix}[@{label}][:{metric}]`.
+
 ## Trial aggregation artifacts
 
 These are *new* amberscope classes, so they follow the `Scope*` naming rule and use `scope-*` prefixes.

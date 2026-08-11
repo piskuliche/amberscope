@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from amberscope.injection import (
     AnalysisSpec,
+    LigandTarget,
     derived_parent,
     derives_from,
     factory_requirements,
+    is_per_ligand,
     missing_capabilities,
+    per_ligand,
     requires,
 )
+from amberscope.injection import spec as spec_module
 from amberscope.injection.selectors import ENV_CAPABILITIES, TargetNode
 from amberstudio.worknodes import WorkNodeDummy
 from amberstudio.worknodes.analysis.rmsd import LigandRMSD
@@ -348,3 +354,145 @@ class TestFactoriesFor:
         kept, skipped = AnalysisSpec.report().terminal_factories_for("complex")
         assert len(kept) == 1
         assert skipped == ()
+
+
+# ------------------------------------------------------------------- ligand scope
+
+
+def test_per_ligand_marks_the_factory_object_itself() -> None:
+    """Like every other marker: an attribute, not a wrapper.
+
+    ``__or__`` de-duplicates factories by identity and module-level factories pickle
+    by reference, so a wrapping decorator would break spec composition and
+    checkpointing at once.
+    """
+
+    def _example(spec, wnid, target): ...
+
+    assert per_ligand(_example) is _example
+    assert is_per_ligand(_example)
+
+
+def test_a_derived_factory_inherits_its_parents_ligand_scope() -> None:
+    """Only the chain head is marked; children follow.
+
+    If ``_contacts`` runs per ligand then its frequency table and barcode must too --
+    otherwise both ligands get one summary of whichever contacts table arrived.
+    """
+    assert is_per_ligand(spec_module._contacts)
+    assert is_per_ligand(spec_module._contact_frequency)
+    assert is_per_ligand(spec_module._contact_barcode)
+    assert not getattr(spec_module._contact_frequency, "per_ligand", False), "the child is not marked directly"
+
+
+@pytest.mark.parametrize(
+    "factory_name",
+    [
+        "_ligand_rmsd",
+        "_binding_site_rmsd",
+        "_binding_site_rmsf",
+        "_hbonds",
+        "_contacts",
+        "_salt_bridges",
+        "_water_bridges",
+        "_dihedrals",
+    ],
+)
+def test_every_ligand_reading_factory_is_ligand_scoped(factory_name: str) -> None:
+    """A factory that reads the ligand selection describes one ligand, so it must
+    be built once per ligand. Missing the marker on one silently gives both ligands
+    a single shared node built with the first ligand's selection."""
+    assert is_per_ligand(getattr(spec_module, factory_name))
+
+
+def test_system_scoped_factories_are_not_ligand_scoped() -> None:
+    """``_protein_rmsd`` describes the protein; the REM family describes the ladder."""
+    assert not is_per_ligand(spec_module._protein_rmsd)
+    assert not is_per_ligand(spec_module._rem_replay)
+
+
+def test_effective_selections_fall_back_to_the_shared_ones() -> None:
+    """No ligand bound: the spec behaves exactly as it did before ``ligand`` existed."""
+    spec = AnalysisSpec.default()
+    assert spec.ligand is None
+    assert spec.effective_ligand_selection == spec.ligand_selection
+    assert spec.effective_binding_site_selection == spec.binding_site_selection
+    assert spec.analysis_label is None
+
+
+def test_effective_selections_follow_a_bound_ligand() -> None:
+    spec = replace(AnalysisSpec.default(), ligand=LigandTarget(label="lig1", selection="resid 1"))
+    assert spec.effective_ligand_selection == "resid 1"
+    assert spec.effective_binding_site_selection == "protein and around 5 (resid 1)"
+    assert spec.analysis_label == "lig1"
+
+
+def test_an_explicit_binding_site_selection_wins() -> None:
+    ligand = LigandTarget(label="lig1", selection="resid 1", binding_site_selection="protein and around 8 (resid 1)")
+    spec = replace(AnalysisSpec.default(), ligand=ligand)
+    assert spec.effective_binding_site_selection == "protein and around 8 (resid 1)"
+
+
+def test_ligand_target_validates_its_label() -> None:
+    """The label lands in filenames, so it obeys the same rule ``analysis_label`` does."""
+    with pytest.raises(ValueError, match="alphanumerics and"):
+        LigandTarget(label="lig 1", selection="resid 1")
+    with pytest.raises(ValueError, match="non-empty selection"):
+        LigandTarget(label="lig1", selection="")
+
+
+@pytest.mark.parametrize("label", ["lig_1", "lig_2", "a_b"])
+def test_ligand_target_rejects_underscored_labels(label: str) -> None:
+    """An underscore would truncate on read-back and silently re-pool the ligands.
+
+    ``LigandTarget(label="lig_1")`` used to be accepted, writing
+    ``ligand-rmsd@lig_1.dat`` but publishing the metric ``ligand-rmsd@lig`` -- because the
+    reader must stop at the first ``_``, that slot belonging to the sysname. Two ligands
+    labelled ``lig_1`` and ``lig_2`` therefore passed the uniqueness check, produced the
+    *same* metric, and were averaged together by ``build_stats_rows`` into one number
+    reported as a single ligand's RMSD. That is the exact corruption this whole feature
+    exists to prevent, so the label is rejected at construction.
+    """
+    with pytest.raises(ValueError, match="alphanumerics and"):
+        LigandTarget(label=label, selection="resid 1")
+
+
+def test_every_accepted_ligand_label_round_trips_to_its_metric() -> None:
+    """End-to-end: the label written into the filename is the label read back out."""
+    from amberstudio.worknodes.analysis.common import labeled_filename
+
+    from amberscope.analysis.schema import analysis_label_for
+
+    for label in ("lig1", "lig-2", "V0", "LIGA1"):
+        target = LigandTarget(label=label, selection="resid 1")
+        filename = labeled_filename("ligand-rmsd", ".dat", target.label)
+        assert analysis_label_for(filename, "ligand-rmsd") == label
+
+
+def test_a_per_ligand_child_of_a_shared_parent_is_rejected() -> None:
+    """A mismarked chain head is caught at spec construction, not at injection.
+
+    Such a child would be built once per ligand off a single shared parent node, so
+    every ligand's child would describe the same parent's output.
+    """
+
+    def _shared_parent(spec, wnid, target): ...
+
+    @per_ligand
+    @derives_from(_shared_parent)
+    def _ligand_child(spec, wnid, target): ...
+
+    with pytest.raises(ValueError, match="marked `@per_ligand` but its parent is not"):
+        AnalysisSpec(factories=(_shared_parent,), derived_factories=(_ligand_child,))
+
+
+def test_ligand_scope_does_not_change_the_spec_arithmetic() -> None:
+    """``@per_ligand`` is a marker, so ``__len__``, ``__or__`` and the env splitters
+    are untouched -- the property that kept the other three markers cheap."""
+    spec = AnalysisSpec.default()
+    assert len(spec) == len(spec.factories) + len(spec.derived_factories) + len(spec.terminal_factories)
+    merged = AnalysisSpec.ligand_rmsd() | AnalysisSpec.ligand_rmsd()
+    assert len(merged.factories) == 1, "identity de-duplication still holds"
+    kept, gated = spec.factories_for("binder")
+    assert spec_module._ligand_rmsd in kept
+    assert spec_module._protein_rmsd in [factory for factory, _missing in gated]

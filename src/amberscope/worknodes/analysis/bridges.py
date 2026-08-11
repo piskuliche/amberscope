@@ -9,7 +9,7 @@ from MDAnalysis.lib.distances import distance_array
 from amberstudio.artifacts import ArtifactContainer, BaseTopologyFile, BaseTrajectoryFile
 from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
-from amberstudio.worknodes.analysis.common import write_csv_rows
+from amberstudio.worknodes.analysis.common import labeled_output_path, validate_analysis_label, write_csv_rows
 
 from amberscope.analysis import write_manifest
 from amberscope.artifacts.analysis import (
@@ -53,6 +53,7 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
         start: Optional[int] = None,
         stop: Optional[int] = None,
         step: int = 1,
+        analysis_label: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -64,6 +65,7 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
             err_msg = f"step must be >= 1. Got: {step}"
             self.node_logger.error(err_msg)
             raise ValueError(err_msg)
+        self.analysis_label = validate_analysis_label(analysis_label)
         self.protein_positive_selection = protein_positive_selection
         self.protein_negative_selection = protein_negative_selection
         self.ligand_positive_selection = ligand_positive_selection
@@ -75,7 +77,7 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
 
     def _run(self, *, cwd: dirpath_t, sysname: str, binpath: Optional[filepath_t] = None, **kwargs) -> Any:
         del cwd, binpath, kwargs
-        out_csv = self.work_dir / f"{ProteinLigandSaltBridgeCSVFile.prefix}{ProteinLigandSaltBridgeCSVFile.suffix}"
+        out_csv = labeled_output_path(self.work_dir, ProteinLigandSaltBridgeCSVFile, self.analysis_label)
         if self.skippable and self._try_and_skip(sysname, out_csv=out_csv):
             return self.output_artifacts  # type: ignore[has-type]
 
@@ -212,6 +214,7 @@ class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
         start: Optional[int] = None,
         stop: Optional[int] = None,
         step: int = 1,
+        analysis_label: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -223,6 +226,7 @@ class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
             err_msg = f"step must be >= 1. Got: {step}"
             self.node_logger.error(err_msg)
             raise ValueError(err_msg)
+        self.analysis_label = validate_analysis_label(analysis_label)
         self.ligand_selection = ligand_selection
         self.protein_selection = protein_selection
         self.water_selection = water_selection
@@ -239,7 +243,7 @@ class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
 
     def _run(self, *, cwd: dirpath_t, sysname: str, binpath: Optional[filepath_t] = None, **kwargs) -> Any:
         del cwd, binpath, kwargs
-        out_csv = self.work_dir / f"{ProteinLigandWaterBridgeCSVFile.prefix}{ProteinLigandWaterBridgeCSVFile.suffix}"
+        out_csv = labeled_output_path(self.work_dir, ProteinLigandWaterBridgeCSVFile, self.analysis_label)
         if self.skippable and self._try_and_skip(sysname, out_csv=out_csv):
             return self.output_artifacts  # type: ignore[has-type]
 

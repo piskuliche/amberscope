@@ -580,3 +580,94 @@ def test_collector_manifest_survives_a_skip(tmp_path: Path, two_trial_inputs) ->
     assert node._try_and_skip("sys", summary_path=node._summary_path("sys"), stats_path=node._stats_path("sys")) is True
     assert manifest_path.exists()
     assert read_manifest(manifest_path)["worknode"] == node.id
+
+
+# ------------------------------------------------------------- analysis labels
+
+
+@pytest.fixture
+def two_ligand_inputs(tmp_path: Path) -> tuple[SystemArtifacts, dict[str, dict[str, object]]]:
+    """One trial, one window, two ligands -- the dual-topology RBFE shape.
+
+    Both nodes carry the *same* provenance: the ligand identity deliberately does
+    not travel in the trial key, only in the metric name.
+    """
+    work_dir = tmp_path / "t1"
+    work_dir.mkdir()
+
+    lig1 = work_dir / "ligand-rmsd@lig1.dat"
+    lig2 = work_dir / "ligand-rmsd@lig2.dat"
+    for path, values in ((lig1, [1.0, 1.0, 1.0]), (lig2, [3.0, 3.0, 3.0])):
+        lines = ["# frame time_ps value"]
+        lines += [f"{frame} {frame * 10.0:.1f} {value:.6f}" for frame, value in enumerate(values)]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    key: dict[str, object] = {"env": "complex", "trial": 1, "stage": "vdw", "lambda": "1.00000"}
+    system_artifacts = SystemArtifacts(
+        _id="sys",
+        data={
+            "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1": ArtifactContainer("sys", [LigandRMSDDataFile(lig1)]),
+            "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2": ArtifactContainer("sys", [LigandRMSDDataFile(lig2)]),
+        },
+    )
+    provenance: dict[str, dict[str, object]] = {
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1": dict(key),
+        "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2": dict(key),
+    }
+    return system_artifacts, provenance
+
+
+def test_two_labeled_ligands_produce_distinct_metrics(tmp_path: Path, two_ligand_inputs) -> None:
+    system_artifacts, provenance = two_ligand_inputs
+    node = ScopeTrialCollector(wnid="scope_trial_collect", provenance=provenance)
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    _, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+    assert {row[4] for row in rows} == {"ligand-rmsd@lig1", "ligand-rmsd@lig2"}
+    # Same trial key on both, as designed: the four provenance columns are identical.
+    assert {tuple(row[:4]) for row in rows} == {("complex", "1", "vdw", "1.00000")}
+
+
+def test_labeled_metrics_are_not_pooled_in_the_stats(tmp_path: Path, two_ligand_inputs) -> None:
+    """``n`` must be the frame count, not twice it.
+
+    ``build_stats_rows`` groups on ``(env, trial, stage, lambda, metric)``. Before
+    the label, both ligands shared all five, so one group held both series: ``n``
+    doubled and the mean was the average *across ligands* -- a physically
+    meaningless number reported as if it were one ligand's RMSD. The exact values
+    are asserted rather than just the inequality, so a regression cannot hide in a
+    plausible-looking average.
+    """
+    system_artifacts, provenance = two_ligand_inputs
+    node = ScopeTrialCollector(wnid="scope_trial_collect", provenance=provenance)
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    header, rows = _read_csv(Path(result[ScopeTrialStatsCSV.__name__].filepath))
+    by_metric = {row[4]: dict(zip(header, row)) for row in rows}
+
+    assert set(by_metric) == {"ligand-rmsd@lig1", "ligand-rmsd@lig2"}
+    assert by_metric["ligand-rmsd@lig1"]["n"] == "3", "3 frames, not 6 -- the two ligands must not pool"
+    assert by_metric["ligand-rmsd@lig2"]["n"] == "3"
+    assert float(by_metric["ligand-rmsd@lig1"]["mean"]) == pytest.approx(1.0)
+    assert float(by_metric["ligand-rmsd@lig2"]["mean"]) == pytest.approx(3.0)
+
+
+def test_both_ligands_share_one_trial_frame_axis(tmp_path: Path, two_ligand_inputs) -> None:
+    """One axis for the pair, because both were sliced from the same trajectory.
+
+    ``_build_frame_index`` groups by ``(env, trial, stage, lambda)``, which is
+    identical for the two ligands, and ``frame_index`` takes the first usable
+    source rather than the union. That reads like a bug and is not one: the two
+    series are per-frame measurements of the same frames.
+    """
+    system_artifacts, provenance = two_ligand_inputs
+    node = ScopeTrialCollector(wnid="scope_trial_collect", provenance=provenance)
+
+    result = node.run(system_artifacts, cwd=tmp_path, sysname="sys")
+
+    _, rows = _read_csv(Path(result[ScopeTrialSummaryCSV.__name__].filepath))
+    lig1_frames = [row[5] for row in rows if row[4] == "ligand-rmsd@lig1"]
+    lig2_frames = [row[5] for row in rows if row[4] == "ligand-rmsd@lig2"]
+    assert lig1_frames == lig2_frames == ["0", "1", "2"]

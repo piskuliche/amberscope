@@ -75,7 +75,9 @@ from amberscope.analysis import (
     ROW_SCOPE_REDUCTION,
     AnalysisSchema,
     OutputRef,
+    analysis_label_for,
     frame_index,
+    labeled_prefix,
     metric_name,
     read_frame_source,
     read_series,
@@ -452,7 +454,11 @@ class ScopeTrialCollector(BaseFunnelWorkNode):
         index: Optional[pd.DataFrame] = None,
     ) -> list[_Observation]:
         path = Path(artifact.filepath)
-        prefix = getattr(artifact, "prefix", type(artifact).__name__)
+        # Derived from the *path*, not from `artifact.name`, so the collector and
+        # `load.OutputRef` name a labeled series identically -- `discover` only ever
+        # has a path, and two derivations of one grammar drift apart.
+        base_prefix = getattr(artifact, "prefix", type(artifact).__name__)
+        prefix = labeled_prefix(base_prefix, analysis_label_for(path, base_prefix))
         schema = schema_for(artifact)
 
         # Declared-but-deliberately-empty scopes, handled before the suffix

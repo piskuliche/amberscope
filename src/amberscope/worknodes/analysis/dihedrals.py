@@ -16,7 +16,7 @@ from MDAnalysis.lib.distances import calc_dihedrals
 from amberstudio.artifacts import ArtifactContainer, BaseTopologyFile, BaseTrajectoryFile
 from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
-from amberstudio.worknodes.analysis.common import write_csv_rows
+from amberstudio.worknodes.analysis.common import labeled_output_path, validate_analysis_label, write_csv_rows
 
 from amberscope.analysis import write_manifest
 from amberscope.artifacts.analysis import (
@@ -160,6 +160,7 @@ class LigandRotatableBondDihedrals(BaseSingleWorkNode):
         start: Optional[int] = None,
         stop: Optional[int] = None,
         step: int = 1,
+        analysis_label: Optional[str] = None,
         **kwargs,
     ) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -173,6 +174,7 @@ class LigandRotatableBondDihedrals(BaseSingleWorkNode):
             node_logger.error(err_msg)
             raise ImportError(err_msg)
 
+        self.analysis_label = validate_analysis_label(analysis_label)
         self.ligand_selection = ligand_selection
         self.start = start
         self.stop = stop
@@ -186,12 +188,9 @@ class LigandRotatableBondDihedrals(BaseSingleWorkNode):
         binpath: Optional[filepath_t] = None,
         **kwargs,
     ) -> Any:
-        out_csv = (
-            self.work_dir / f"{LigandRotatableBondDihedralsCSVFile.prefix}{LigandRotatableBondDihedralsCSVFile.suffix}"
-        )
-        out_diagram_csv = (
-            self.work_dir
-            / f"{LigandRotatableBondDihedralDiagramsCSVFile.prefix}{LigandRotatableBondDihedralDiagramsCSVFile.suffix}"
+        out_csv = labeled_output_path(self.work_dir, LigandRotatableBondDihedralsCSVFile, self.analysis_label)
+        out_diagram_csv = labeled_output_path(
+            self.work_dir, LigandRotatableBondDihedralDiagramsCSVFile, self.analysis_label
         )
         if self.skippable and self._try_and_skip(sysname, out_csv=out_csv, out_diagram_csv=out_diagram_csv):
             return self.output_artifacts  # type: ignore[has-type]

@@ -80,6 +80,8 @@ from amberscope.artifacts.analysis import (
 
 __all__ = ("AnalysisHTMLReport",)
 
+logger = logging.getLogger(__name__)
+
 #: The three RMSD series, in the order they are drawn on the shared axis.
 _RMSD_SERIES: tuple[tuple[str, type, type], ...] = (
     ("ligand", LigandRMSDDataFile, LigandRMSDBlockSummaryCSVFile),
@@ -103,11 +105,25 @@ _PANEL_HEIGHT = 300
 
 
 def _read_artifact_path(input_artifacts: ArtifactContainer, artifact_name: str) -> Optional[Path]:
-    """Return a resolved artifact path if the optional artifact is present."""
-    try:
-        return Path(input_artifacts[artifact_name])
-    except KeyError:
+    """Return a resolved artifact path if the optional artifact is present.
+
+    Reads through ``get_as_list`` rather than ``__getitem__``: the latter returns a
+    *list* once two artifacts of one class arrive, and ``Path(list)`` raises an
+    opaque ``TypeError``.  That fan-in is not supposed to reach this node -- one
+    report is built per (target, window, ligand) precisely so each class arrives
+    once, and the scheduler's ancestor guard rejects the alternative before ``_run``
+    is entered -- so this is a legibility backstop, not a supported mode.
+    """
+    matches = input_artifacts.get_as_list(artifact_name)
+    if not matches:
         return None
+    if len(matches) > 1:
+        logger.error(
+            f"{artifact_name}: {len(matches)} artifacts arrived where one was expected "
+            f"({', '.join(Path(match.filepath).name for match in matches)}). Using the first. "
+            "A report is built per ligand; this means two ligands' chains fanned into one report."
+        )
+    return Path(matches[0].filepath)
 
 
 def _missing_html(message: str) -> str:
@@ -819,19 +835,25 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
             "    </div>\n"
             for title, body, full in cards
         )
-        out_html.write_text(self._document(sysname, cards_html), encoding="utf-8")
+        out_html.write_text(self._document(sysname, cards_html, self.label), encoding="utf-8")
 
         self.output_artifacts = self.fill_output_artifacts(sysname, out_html=out_html)
         return self.output_artifacts
 
     @staticmethod
-    def _document(sysname: str, cards_html: str) -> str:
-        """Wrap the rendered cards in the report shell."""
+    def _document(sysname: str, cards_html: str, label: Optional[str] = None) -> str:
+        """Wrap the rendered cards in the report shell.
+
+        ``label`` reaches the title because a per-(target, window, ligand) report is
+        one of several near-identical files; a reader who opens one directly has
+        nothing else to tell them which window and which ligand it describes.
+        """
+        heading = f"{sysname} ({label})" if label else sysname
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Amberstudio Analysis Report - {html.escape(sysname)}</title>
+<title>Amberstudio Analysis Report - {html.escape(heading)}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 body {{

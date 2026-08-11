@@ -63,8 +63,10 @@ from amberstudio.worknodes import BaseWorkNode
 from amberscope.injection.selectors import TargetNode, production_trials
 from amberscope.injection.spec import (
     AnalysisSpec,
+    LigandTarget,
     SpecFactory,
     derived_parent,
+    is_per_ligand,
     is_target_attached,
     missing_capabilities,
 )
@@ -73,7 +75,7 @@ from amberscope.worknodes.stateslice import ScopeStateSlice, lambda_tag
 from amberscope.worknodes.trialcollect import ScopeTrialCollector
 from amberscope.worknodes.trialreport import ScopeTrialReport
 
-__all__ = ("InjectionResult", "inject_analysis")
+__all__ = ("InjectionResult", "inject_analysis", "inject_dual_topology_analysis")
 
 Selector = Callable[[nx.DiGraph], list[TargetNode]]
 
@@ -237,6 +239,7 @@ def inject_analysis(
     fails_system: bool = False,
     s3_analysis_url: Optional[str] = None,
     s3_mover: Optional[Any] = None,
+    ligands: Sequence[LigandTarget] = (),
 ) -> InjectionResult:
     """Attach per-target analysis subgraphs to an existing flow or pipeline.
 
@@ -296,6 +299,22 @@ def inject_analysis(
     s3_mover : Any, optional
         Pre-built S3 mover injected into the uploader, for tests.  Ignored when
         ``s3_analysis_url`` is ``None``.
+    ligands : Sequence[LigandTarget], default ``()``
+        Run every ligand-scoped factory -- everything marked
+        :func:`~amberscope.injection.spec.per_ligand` -- once per entry, with that
+        ligand's selection and its label stamped onto the outputs.  This is the
+        dual-topology RBFE case, where one trajectory carries two transforming
+        ligands and each wants its own series.
+
+        The default empty tuple builds the graph exactly as it was before this
+        parameter existed: same nodes, same wnids, same unlabeled filenames.
+
+        The slice, the ligand-free factories, the collector and the reporter are
+        **shared** across ligands; only the ligand-scoped chain and its terminal are
+        duplicated.  Prefer this over calling ``inject_analysis`` once per ligand
+        with different ``wnid_prefix`` values: that duplicates the trajectory slice
+        and the ligand-free analyses, and produces two collectors and two reporters
+        whose ``scope-trial-report.html`` collide at ``leaf``.
 
     Returns
     -------
@@ -307,8 +326,8 @@ def inject_analysis(
     TypeError
         If ``target`` is neither a ``BaseFlow`` nor a ``Pipeline``.
     ValueError
-        If ``states`` is empty while lambda targets were selected, or if
-        ``wnid_prefix`` is empty.
+        If ``states`` is empty while lambda targets were selected, if
+        ``wnid_prefix`` is empty, or if two ``ligands`` share a label.
     ImportError
         If ``s3_analysis_url`` is given but boto3 / ``S3Backup`` is unavailable.
 
@@ -322,6 +341,16 @@ def inject_analysis(
     """
     if not wnid_prefix:
         raise ValueError("`wnid_prefix` must be a non-empty string.")
+
+    labels = [ligand.label for ligand in ligands]
+    if len(set(labels)) != len(labels):
+        duplicates = sorted({label for label in labels if labels.count(label) > 1})
+        raise ValueError(f"`ligands` labels must be unique; they name the outputs. Duplicated: {duplicates}")
+
+    #: One pass per ligand, or a single ligand-free pass. `[None]` rather than an
+    #: empty list so the build loop has exactly one shape: with no ligands it runs
+    #: once with `spec.ligand` unset, which is byte-for-byte today's behaviour.
+    ligand_passes: tuple[Optional[LigandTarget], ...] = tuple(ligands) if ligands else (None,)
 
     writer = _GraphWriter(target)
     result = InjectionResult()
@@ -353,6 +382,14 @@ def inject_analysis(
         source_derived = tuple(f for f in derived_factories if not is_target_attached(f))
         target_terminals = tuple(f for f in terminal_factories if is_target_attached(f))
         source_terminals = tuple(f for f in terminal_factories if not is_target_attached(f))
+
+        # Split again by ligand scope. A factory that reads `ligand_selection` describes
+        # *one* ligand and is built once per ligand; one that describes the system --
+        # `_protein_rmsd` -- is built once and feeds every ligand's terminal. Without the
+        # split, `_protein_rmsd` would run twice and its two unlabeled nodes would emit
+        # the same `protein-rmsd` metric, recreating the pooling the label exists to fix.
+        ligand_factories = tuple(f for f in source_factories if is_per_ligand(f))
+        shared_factories = tuple(f for f in source_factories if not is_per_ligand(f))
 
         # A fully gated target gets nothing at all -- not even a slice, which would
         # otherwise sit in the graph as a leaf and copy a trajectory for no consumer.
@@ -443,60 +480,97 @@ def inject_analysis(
                 source = target_node.node
                 suffix = f"_{target_node.node.id}"
 
-            # One terminal per (target, window), all writing for the same sysname, so
-            # every factory sees the window it is being built for and can name its
-            # output after it. `AnalysisSpec` is frozen; `replace` is the supported
-            # way to specialize it, and it is the same channel `ligand_selection` and
-            # the block-averaging knobs already travel through.
-            window_spec = replace(spec, window_label=suffix.lstrip("_"))
+            # Ligand-free chain: built once per (target, window), off `source`. The
+            # spec's window label is the ligand-free suffix, so a shared factory's
+            # outputs are named exactly as they were before `ligands` existed.
+            shared_spec = replace(spec, window_label=suffix.lstrip("_"))
 
             # `direct_nodes` and `derived_nodes` are kept apart rather than being one
             # accumulating list: the collector takes only the first level, the terminal
             # fan-in takes both. Expressing that as two names instead of as the order
             # of an `extend` keeps it true when these loops are next moved around.
-            direct_nodes: list[BaseWorkNode] = []
-            derived_nodes: list[BaseWorkNode] = []
-            node_by_factory: dict[SpecFactory, BaseWorkNode] = {}
-            for factory in source_factories:
-                node = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
+            shared_direct: list[BaseWorkNode] = []
+            shared_derived: list[BaseWorkNode] = []
+            shared_by_factory: dict[SpecFactory, BaseWorkNode] = {}
+            for factory in shared_factories:
+                node = factory(shared_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
                 writer.connect(source, node)
-                direct_nodes.append(node)
-                node_by_factory[factory] = node
+                shared_direct.append(node)
+                shared_by_factory[factory] = node
                 result.analysis_nodes.append(node)
                 result.provenance[node.id] = dict(provenance)
 
-            # Second level: nodes that consume another node's output rather than the
-            # trajectory. They reach the terminal fan-in and `ScopeS3AnalysisBackup`,
-            # but not `ScopeTrialCollector`, which excludes the contact-frequency
-            # tables on purpose -- they are already reduced over frames and carry no
-            # frame axis (see `trialcollect._CSV_TYPES`).
-            for factory in source_derived:
-                parent_factory = derived_parent(factory)
-                parent = node_by_factory.get(parent_factory)  # type: ignore[arg-type]
-                if parent is None:
-                    # `AnalysisSpec.__post_init__` rejects a derived factory whose
-                    # parent is absent from `factories`, so this only fires when the
-                    # parent was gated out by the environment while the child was not
-                    # -- possible only if they carry different `requires` sets. Record
-                    # the *parent's* gap: that is the reason this child is missing.
-                    missing = missing_capabilities(parent_factory, env) if parent_factory else frozenset()
-                    result.skipped.append((target_node.id, _factory_name(factory), missing))
-                    continue
-                node = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
-                writer.connect(parent, node)
-                derived_nodes.append(node)
-                result.analysis_nodes.append(node)
-                result.provenance[node.id] = dict(provenance)
+            # One pass per ligand -- or exactly one ligand-free pass when no ligands
+            # were given, which reproduces the pre-`ligands` graph node for node,
+            # wnid for wnid. All passes hang off the *same* `source`: the slice is per
+            # (target, window) and is deliberately not duplicated per ligand.
+            for ligand in ligand_passes:
+                ligand_suffix = suffix if ligand is None else f"{suffix}_{ligand.label}"
+                window_spec = replace(spec, ligand=ligand, window_label=ligand_suffix.lstrip("_"))
 
-            collector_parents.extend(direct_nodes)
+                direct_nodes: list[BaseWorkNode] = []
+                derived_nodes: list[BaseWorkNode] = []
+                # Seeded with the shared nodes so a per-ligand child of a shared parent
+                # still resolves; re-created per ligand so a per-ligand child of a
+                # per-ligand parent binds to *its own* ligand's node rather than to
+                # whichever ligand was built last.
+                node_by_factory: dict[SpecFactory, BaseWorkNode] = dict(shared_by_factory)
 
-            for factory in source_terminals:
-                terminal = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{suffix}", target_node)
-                for chain_node in (*direct_nodes, *derived_nodes):
-                    writer.connect(chain_node, terminal)
-                result.analysis_nodes.append(terminal)
-                result.provenance[terminal.id] = dict(provenance)
-                writer.link_to_leaf(terminal)
+                for factory in ligand_factories:
+                    node = factory(window_spec, f"{wnid_prefix}_{_factory_name(factory)}{ligand_suffix}", target_node)
+                    writer.connect(source, node)
+                    direct_nodes.append(node)
+                    node_by_factory[factory] = node
+                    result.analysis_nodes.append(node)
+                    result.provenance[node.id] = dict(provenance)
+
+                # Second level: nodes that consume another node's output rather than the
+                # trajectory. They reach the terminal fan-in and `ScopeS3AnalysisBackup`,
+                # but not `ScopeTrialCollector`, which excludes the contact-frequency
+                # tables on purpose -- they are already reduced over frames and carry no
+                # frame axis (see `trialcollect._CSV_TYPES`).
+                for factory in source_derived:
+                    # A shared derived factory is built on the first pass only; a
+                    # per-ligand one on every pass.
+                    if not is_per_ligand(factory) and ligand is not ligand_passes[0]:
+                        continue
+                    parent_factory = derived_parent(factory)
+                    parent = node_by_factory.get(parent_factory)  # type: ignore[arg-type]
+                    if parent is None:
+                        # `AnalysisSpec.__post_init__` rejects a derived factory whose
+                        # parent is absent from `factories`, so this only fires when the
+                        # parent was gated out by the environment while the child was not
+                        # -- possible only if they carry different `requires` sets. Record
+                        # the *parent's* gap: that is the reason this child is missing.
+                        missing = missing_capabilities(parent_factory, env) if parent_factory else frozenset()
+                        result.skipped.append((target_node.id, _factory_name(factory), missing))
+                        continue
+                    child_suffix = ligand_suffix if is_per_ligand(factory) else suffix
+                    child_spec = window_spec if is_per_ligand(factory) else shared_spec
+                    node = factory(child_spec, f"{wnid_prefix}_{_factory_name(factory)}{child_suffix}", target_node)
+                    writer.connect(parent, node)
+                    (derived_nodes if is_per_ligand(factory) else shared_derived).append(node)
+                    result.analysis_nodes.append(node)
+                    result.provenance[node.id] = dict(provenance)
+
+                collector_parents.extend(direct_nodes)
+
+                # One terminal per (target, window, ligand). A single terminal fanning
+                # in over both ligands would receive two artifacts of each ligand-scoped
+                # class, which `BaseScheduler.get_output_from_ancestors` rejects with a
+                # RuntimeError before `_run` is entered -- `AnalysisHTMLReport` sets
+                # neither `takes_multiple_artifacts` nor `takes_multiple_nodes`.
+                for factory in source_terminals:
+                    terminal = factory(
+                        window_spec, f"{wnid_prefix}_{_factory_name(factory)}{ligand_suffix}", target_node
+                    )
+                    for chain_node in (*shared_direct, *shared_derived, *direct_nodes, *derived_nodes):
+                        writer.connect(chain_node, terminal)
+                    result.analysis_nodes.append(terminal)
+                    result.provenance[terminal.id] = dict(provenance)
+                    writer.link_to_leaf(terminal)
+
+            collector_parents.extend(shared_direct)
 
     if result.skipped:
         # `result.skipped` is the structured channel; this line is for humans
@@ -562,3 +636,72 @@ def inject_analysis(
     writer.finalize()
 
     return result
+
+
+def inject_dual_topology_analysis(
+    target: Union[BaseFlow, Pipeline],
+    spec: Optional[AnalysisSpec] = None,
+    *,
+    ligand1: str = "resid 1",
+    ligand2: str = "resid 2",
+    labels: tuple[str, str] = ("lig1", "lig2"),
+    **kwargs: Any,
+) -> InjectionResult:
+    """Run every ligand-scoped analysis once per ligand of a dual-topology edge.
+
+    A thin, well-named front for ``inject_analysis(..., ligands=(...))``: the RBFE
+    case is two ligands, and spelling that out at the call site every time invites
+    building the two :class:`~amberscope.injection.spec.LigandTarget` objects
+    slightly differently each run.
+
+    **These are MDAnalysis selections, not Amber masks.**
+    ``FlowRBFEOptProduction`` places its two transforming ligands at the Amber masks
+    ``:1`` and ``:2`` (``_RBFE_MASKS`` in
+    ``amberstudio/src/amberstudio/flows/rbfeoptproduction.py``), but the analysis
+    worknodes select through MDAnalysis, so those become ``"resid 1"`` and
+    ``"resid 2"`` here.  Passing ``":1"`` raises ``ValueError: Ligand selection
+    matched 0 atoms`` at run time, not at injection.
+
+    Parameters
+    ----------
+    target : BaseFlow or Pipeline
+        Graph to mutate **in place**.
+    spec : AnalysisSpec, optional
+        Defaults to ``AnalysisSpec.default() | AnalysisSpec.report()``.  Built on
+        call rather than as a default argument so the two presets are not merged
+        once at import time.
+    ligand1, ligand2 : str
+        MDAnalysis selections for the two ligands.
+    labels : tuple[str, str], default ``("lig1", "lig2")``
+        Filename and metric-name components.  They appear in every output name, so
+        prefer something meaningful over the positional default.
+    **kwargs
+        Forwarded to :func:`inject_analysis` -- ``states``, ``select``, ``collect``,
+        ``report``, ``skippable``, and the rest.
+
+    Returns
+    -------
+    InjectionResult
+
+    Examples
+    --------
+    >>> from amberstudio.flows import FlowRBFEOptProduction  # doctest: +SKIP
+    >>> flow = FlowRBFEOptProduction(name="rbfeopt", heating_restraint_mask=":1-10")  # doctest: +SKIP
+    >>> result = inject_dual_topology_analysis(  # doctest: +SKIP
+    ...     flow, ligand1="resid 1", ligand2="resid 2", labels=("lig1", "lig2")
+    ... )
+    >>> # -> ligand-rmsd@lig1.dat / ligand-rmsd@lig2.dat per (trial, window)
+    >>> # -> metrics "ligand-rmsd@lig1" / "ligand-rmsd@lig2" in ONE trial summary CSV
+    >>> # -> one trial report, one "Ligand RMSD" card, one trace per (trial, ligand)
+    """
+    if spec is None:
+        spec = AnalysisSpec.default() | AnalysisSpec.report()
+    return inject_analysis(
+        target,
+        spec,
+        ligands=(
+            LigandTarget(label=labels[0], selection=ligand1),
+            LigandTarget(label=labels[1], selection=ligand2),
+        ),
+        **kwargs,
+    )

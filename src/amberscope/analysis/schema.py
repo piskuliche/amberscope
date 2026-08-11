@@ -68,8 +68,10 @@ See :mod:`amberscope.analysis.frames` for the densification primitives.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Union
 
+from amberstudio.worknodes.analysis.common import ANALYSIS_LABEL_SEPARATOR
 from amberstudio.artifacts.analysis import (
     BindingSiteRMSDBlockSummaryCSVFile,
     BindingSiteRMSDDataFile,
@@ -138,13 +140,17 @@ __all__ = (
     "ROW_SCOPE_OPAQUE",
     "ROW_SCOPE_REDUCTION",
     "SCHEMAS",
+    "ANALYSIS_LABEL_SEPARATOR",
     "UNIT_VOCABULARY",
+    "analysis_label_for",
     "axis_title_for",
     "collectable_metrics",
     "column_for",
     "label_for",
+    "labeled_prefix",
     "metric_name",
     "schema_for",
+    "split_labeled_metric",
 )
 
 # --------------------------------------------------------------------- dialects
@@ -914,6 +920,86 @@ def metric_name(prefix: str, metric: Metric) -> str:
         suffix (a whole-file ``.dat`` series).
     """
     return f"{prefix}:{metric.name}" if metric.name else prefix
+
+
+def analysis_label_for(path: Union[str, Path], prefix: str) -> str:
+    """Return the per-instance analysis label encoded in a filename, or ``""``.
+
+    The producing worknode writes ``{prefix}[@{label}]{suffix}``; this is the
+    inverse.  It reads from a bare :class:`~pathlib.Path` rather than from an
+    artifact instance because :func:`~amberscope.analysis.load.discover` only ever
+    has the path -- and having the collector and the loader derive the label two
+    different ways is exactly the divergence ``read_series`` exists to prevent.
+
+    A ``_``-delimited remainder is **not** a label: the filename grammar already
+    spends ``_`` on the sysname and discriminator slots, so ``ligand-rmsd_sys.dat``
+    must keep reporting the bare ``ligand-rmsd``.
+
+    Parameters
+    ----------
+    path : str or Path
+        The output file.
+    prefix : str
+        The artifact class's filename prefix.
+
+    Returns
+    -------
+    str
+        The label, or ``""`` when the name carries none.
+
+    Examples
+    --------
+    >>> analysis_label_for(Path("ligand-rmsd@lig1.dat"), "ligand-rmsd")
+    'lig1'
+    >>> analysis_label_for(Path("ligand-rmsd_sys.dat"), "ligand-rmsd")
+    ''
+    >>> analysis_label_for(Path("ligand-rmsd.dat"), "ligand-rmsd")
+    ''
+    """
+    stem = Path(path).stem
+    if not stem.startswith(prefix):
+        return ""
+    remainder = stem[len(prefix) :]
+    if not remainder.startswith(ANALYSIS_LABEL_SEPARATOR):
+        return ""
+    return remainder[len(ANALYSIS_LABEL_SEPARATOR) :].split("_")[0]
+
+
+def labeled_prefix(prefix: str, label: str) -> str:
+    """Return ``{prefix}[@{label}]`` -- the metric-name counterpart of the filename.
+
+    Examples
+    --------
+    >>> labeled_prefix("ligand-rmsd", "lig1")
+    'ligand-rmsd@lig1'
+    >>> labeled_prefix("ligand-rmsd", "")
+    'ligand-rmsd'
+    """
+    return f"{prefix}{ANALYSIS_LABEL_SEPARATOR}{label}" if label else prefix
+
+
+def split_labeled_metric(name: str) -> tuple[str, str]:
+    """Split a metric name into its unlabeled form and its analysis label.
+
+    The inverse of :func:`labeled_prefix` applied inside :func:`metric_name`.
+    Consumers that look a metric up by declared name -- the report's
+    ``_METRIC_TITLES``, say -- need the base; consumers that draw it need the
+    label.  Both come from here so the grammar has exactly one parser.
+
+    Examples
+    --------
+    >>> split_labeled_metric("ligand-rmsd@lig1")
+    ('ligand-rmsd', 'lig1')
+    >>> split_labeled_metric("protein-ligand-hbonds@lig1:count")
+    ('protein-ligand-hbonds:count', 'lig1')
+    >>> split_labeled_metric("ligand-rmsd")
+    ('ligand-rmsd', '')
+    """
+    if ANALYSIS_LABEL_SEPARATOR not in name:
+        return name, ""
+    prefix, _, remainder = name.partition(ANALYSIS_LABEL_SEPARATOR)
+    label, separator, metric = remainder.partition(":")
+    return f"{prefix}{separator}{metric}", label
 
 
 def collectable_metrics(artifact: object) -> tuple[Metric, ...]:

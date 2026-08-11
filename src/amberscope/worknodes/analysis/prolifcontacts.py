@@ -18,6 +18,7 @@ except ImportError:
 from amberstudio.artifacts import ArtifactContainer, BaseTopologyFile, BaseTrajectoryFile
 from amberstudio.primitives import dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
+from amberstudio.worknodes.analysis.common import labeled_output_path, validate_analysis_label
 
 from amberscope.analysis import read_table, write_manifest
 from amberscope.artifacts.analysis import (
@@ -111,6 +112,7 @@ class ProteinLigandContacts(BaseSingleWorkNode):
         lignetwork_height: str = "500px",
         lignetwork_fontsize: int = 20,
         lignetwork_show_interaction_data: bool = False,
+        analysis_label: Optional[str] = None,
         **kwargs,
     ) -> None:
         requested_min_cores = kwargs.get("min_cores", 1)
@@ -159,6 +161,7 @@ class ProteinLigandContacts(BaseSingleWorkNode):
             node_logger.error(err_msg)
             raise ValueError(err_msg)
 
+        self.analysis_label = validate_analysis_label(analysis_label)
         self.ligand_selection = ligand_selection
         self.protein_selection = protein_selection
         self.interactions = interactions
@@ -186,8 +189,8 @@ class ProteinLigandContacts(BaseSingleWorkNode):
         binpath: Optional[filepath_t] = None,
         **kwargs,
     ) -> Any:
-        out_csv = self.work_dir / f"{ProLIFContactsCSVFile.prefix}{ProLIFContactsCSVFile.suffix}"
-        out_html = self.work_dir / f"{ProLIFLigNetworkHTML.prefix}{ProLIFLigNetworkHTML.suffix}"
+        out_csv = labeled_output_path(self.work_dir, ProLIFContactsCSVFile, self.analysis_label)
+        out_html = labeled_output_path(self.work_dir, ProLIFLigNetworkHTML, self.analysis_label)
         if self.skippable and self._try_and_skip(sysname, out_csv=out_csv, out_html=out_html):
             return self.output_artifacts  # type: ignore[has-type]
 
