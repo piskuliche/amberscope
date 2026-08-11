@@ -52,7 +52,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 import networkx as nx
 
@@ -239,6 +239,7 @@ def inject_analysis(
     fails_system: bool = False,
     s3_analysis_url: Optional[str] = None,
     s3_mover: Optional[Any] = None,
+    s3_analysis_kwargs: Optional[Mapping[str, Any]] = None,
     ligands: Sequence[LigandTarget] = (),
 ) -> InjectionResult:
     """Attach per-target analysis subgraphs to an existing flow or pipeline.
@@ -299,6 +300,17 @@ def inject_analysis(
     s3_mover : Any, optional
         Pre-built S3 mover injected into the uploader, for tests.  Ignored when
         ``s3_analysis_url`` is ``None``.
+    s3_analysis_kwargs : Mapping[str, Any], optional
+        Extra keyword arguments forwarded verbatim to
+        :func:`~amberscope.worknodes.s3analysis.build_s3_analysis_node`, and from
+        there to the uploader class.  This is the seam a re-analysis run uses to pin
+        the published group name to the source backup's: ``node_cls``,
+        ``unique_hash``, ``date_str`` and ``s3_config`` all travel through here.
+
+        An explicit mapping rather than ``**kwargs``: this function already takes 14
+        keyword parameters, and opening it up would make every misspelled one a
+        silently-ignored argument to the uploader instead of a ``TypeError`` here.
+        Ignored when ``s3_analysis_url`` is ``None``.
     ligands : Sequence[LigandTarget], default ``()``
         Run every ligand-scoped factory -- everything marked
         :func:`~amberscope.injection.spec.per_ligand` -- once per entry, with that
@@ -613,6 +625,7 @@ def inject_analysis(
         wnid=f"{wnid_prefix}_s3_analysis",
         flow_name=wnid_prefix,
         s3_mover=s3_mover,
+        **(dict(s3_analysis_kwargs) if s3_analysis_kwargs else {}),
     )
     if s3_analysis_node is not None:
         s3_parents: list[BaseWorkNode] = list(result.analysis_nodes)

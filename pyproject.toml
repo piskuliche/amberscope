@@ -58,6 +58,12 @@ dependencies = [
     "zstandard",
 ]
 
+[project.scripts]
+# amberscope's first console script. `main(argv=None)` accepts an injected argv, so
+# tests drive it directly -- `tests/conftest.py` puts `src` on `sys.path` without
+# installing, so the script itself does not exist under pytest.
+scopererun = "amberscope.cli.rerun:scopererun"
+
 [project.optional-dependencies]
 # DEPRECATED: `prolif`, `plotly` and `matplotlib` are now required runtime
 # dependencies. The `analysis` extra is retained as an empty alias for one

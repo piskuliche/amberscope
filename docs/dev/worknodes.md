@@ -352,6 +352,52 @@ collector input, so `filter_input_artifacts` drops them before `_run` is entered
 table is `row_scope="reduction"` with no `frame`/`time_ps` column, so nothing could pick one up
 even if the input gate changed. Do not "fix" the apparent gap by adding them.
 
+## Rehydration: re-running analysis on an S3 backup
+
+When re-running analysis on an S3Backup prefix (via `ScopeRerunSource` and `ScopeRerunFlow`), two
+additional REM-specific invariants apply:
+
+### Compressed remlogs must be decompressed
+
+S3Backup writes remlog archives as `.tar.zst` single-file wrappers (one per trial+leg). The REM nodes
+expect a decompressed `Remlog` (suffix `.log`). `_check_file` compares `filepath.suffix == ".zst"`,
+so a `.log.tar.zst` file fails validation. The staging layer (`rerun/stage.py`) must decompress
+such archives into the `__trials__/` tree before `ScopeRerunSource` emits them.
+
+### RBFE edge systems with `~` separator now pass validation
+
+The rerun planner pins `sysname` to the original backup group's sysname, which for RBFE/CBFE edge
+runs is `src~dst`. The `rem._SAFE_SYSNAME` pattern (`[A-Za-z0-9._-]+`) was strict enough to reject
+this. It now accepts `~` (safe in POSIX paths and S3 keys), allowing edge reruns to pass through
+all eleven REM nodes. This also makes the REM analysis usable on live RBFE runs that declare
+`AnalysisSpec.rem()` — if such runs were failing with `ValueError` before, this fixes that too.
+
+## Staging constraints for custom staging pipelines
+
+If you are adding a new rehydration path (ingesting from S3, local storage, or another source):
+
+### K1: Pipeline.root flattens everything into one work_dir
+
+`Pipeline.root` is a `WorkNodeDummy(link_output_files=True)` that symlinks every starting artifact
+— and every member of every `BaseStatesFile` — flat into ONE `work_dir`. Same-basename files collide
+regardless of staging subdirectory. **Never stage multiple files with the same basename into different
+system directories; the second one silently overwrites the first at `Pipeline.root`.**
+
+The solution: create a subdirectory hierarchy (`__trials__/<trial>_<leg>/` in the rerun case) that
+never becomes a system, so it never reaches `Pipeline.root`. Only the `__seed__/` directory (the one
+system) feeds `root`.
+
+### K2: scan_system_dirs naming restrictions
+
+System directory names are validated by `scan_system_dirs`. It raises `InvalidPipeline` on:
+- Names containing `_` (underscore)
+- Names starting with `__` or `allow_` or containing `rbfe` or `.`
+- Mixing Vertex and Edge systems in one pipeline
+
+The allowed set is: alphanumerics, `-`, `.` (but not leading). **Use the original system name from
+the backup if it passed once; if you are synthesizing one, keep it simple.** The edge separator
+is `~` (now accepted by REM nodes), so `src~dst` is valid for RBFE/CBFE edges.
+
 ## Worknode implementation guide
 
 ### New worknodes

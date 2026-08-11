@@ -8,20 +8,42 @@ dependency on ``amberscope`` entirely.  Class names are unchanged.
 ``S3Mover``/``S3URL`` are imported under ``try/except ImportError`` (the ``aws``
 extra) and ``watpocket`` availability is probed with :func:`find_spec`, so the
 module imports cleanly without either optional dependency.
+
+.. deprecated::
+   The three runner classes here -- :class:`S3TarZekeAnalysisRunner`,
+   :class:`TarApoProteinRMSDRunner` and :class:`S3TarApoProteinRMSDRunner` -- read a
+   backup format that **no longer exists**.  amberstudio commit ``b3f1506``
+   ("S3Backup: don't tar files", 2026-06-30) replaced one tar per run with a
+   directory tree, so ``_list_archive_urls``' ``.tar.zst`` scan now matches the
+   *single-file wrappers* inside that tree.  Those wrappers are flat
+   (``arcname=file_path.name``), ``_discover_trial_members`` requires
+   ``len(parts) >= 2``, zero trials are found, and ``run()`` returns ``[]`` -- with
+   no error at all.
+
+   They keep working on backups written **before 2026-06-30**.  For anything newer
+   use ``scopererun`` / :class:`~amberscope.rerun.runner.S3BackupAnalysisRunner`,
+   which also handles remlogs, all six producer flows' node-id conventions, and
+   publishes its results back to S3.
+
+   Every silent failure path in these classes has been made loud rather than fixed:
+   the modern layout raises :class:`LegacyBackupLayoutError`, an empty listing raises
+   ``FileNotFoundError``, an archive yielding no trials raises, and ``_log`` no longer
+   swallows messages when no logger was passed.
 """
 
 from __future__ import annotations
 
-from importlib.util import find_spec
+import logging
 import re
 import shutil
 import subprocess
 import tarfile
+import warnings
 from contextlib import contextmanager
 from copy import deepcopy
-from logging import Logger
+from importlib.util import find_spec
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator, Literal, Optional
+from typing import Any, Iterable, Iterator, Literal, Optional, Sequence
 
 import zstandard as zstd
 import MDAnalysis as mda
@@ -56,6 +78,8 @@ from amberscope.worknodes import (
     ProteinLigandWaterBridgeAnalysis,
     Watpocket,
 )
+from amberscope.rerun.keys import looks_like_backup_tree
+from amberscope.rerun.runner import close_pipeline_loggers
 from amberscope.worknodes.s3analysis import build_s3_analysis_node
 
 try:
@@ -67,12 +91,121 @@ except ImportError:  # pragma: no cover - optional dependency
 __all__ = (
     "TrajectoryAnalysisFlow",
     "ApoProteinRMSDFlow",
+    "LegacyBackupLayoutError",
     "S3TarZekeAnalysisRunner",
     "TarApoProteinRMSDRunner",
     "S3TarApoProteinRMSDRunner",
 )
 
+logger = logging.getLogger(__name__)
+
 _HAS_WATPOCKET = find_spec("watpocket") is not None
+
+#: The amberstudio commit and date that made these runners obsolete.
+_CUTOFF_COMMIT = "b3f1506"
+_CUTOFF_DATE = "2026-06-30"
+
+_DEPRECATION_MSG = (
+    "{name} reads the pre-{cutoff_date} S3 backup format (one tar per run). amberstudio "
+    "{commit} ('S3Backup: don't tar files', {cutoff_date}) replaced it with a directory tree, "
+    "on which this class finds zero trials and returns an empty list. Use scopererun / "
+    "amberscope.rerun.runner.S3BackupAnalysisRunner for backups written on or after {cutoff_date}."
+).format(name="{name}", cutoff_date=_CUTOFF_DATE, commit=_CUTOFF_COMMIT)
+
+
+class LegacyBackupLayoutError(RuntimeError):
+    """The archive or prefix does not have the pre-``b3f1506`` layout these runners read.
+
+    Raised instead of the historical behaviour, which was to find nothing and return
+    ``[]``.  Two triggers:
+
+    * the S3 prefix has the **modern** directory-tree fingerprint
+      (:func:`~amberscope.rerun.keys.looks_like_backup_tree`), or
+    * an archive opened fine but yielded no trial members at all, which is what a
+      modern single-file ``.tar.zst`` wrapper looks like from in here.
+    """
+
+
+def _warn_deprecated(cls: type) -> None:
+    """Emit the shared ``DeprecationWarning`` for a legacy runner's constructor."""
+    warnings.warn(
+        _DEPRECATION_MSG.format(name=cls.__name__),
+        DeprecationWarning,
+        stacklevel=3,
+    )
+
+
+def _check_backup_fingerprint(keys: Sequence[str], prefix: str, *, url: str, assume_legacy_layout: bool) -> None:
+    """Refuse a modern backup tree loudly instead of finding nothing in it.
+
+    Parameters
+    ----------
+    keys : Sequence[str]
+        Every object key under ``prefix``, not just the archive-suffixed ones -- the
+        fingerprint is structural and a modern tree's ``.nc`` files are part of it.
+    prefix : str
+        The listing prefix.
+    url : str
+        For the error message.
+    assume_legacy_layout : bool
+        Escape hatch: skip the check entirely.
+
+    Raises
+    ------
+    LegacyBackupLayoutError
+    """
+    if assume_legacy_layout:
+        return
+    if not looks_like_backup_tree(keys, prefix):
+        return
+    raise LegacyBackupLayoutError(
+        f"{url} has the post-{_CUTOFF_COMMIT} backup layout: keys are nested as "
+        f"'<sysname>-<hash>-<date>/<node_id>-<sysname>-<hash>-<date>/...'.\n"
+        f"These runners read the pre-{_CUTOFF_DATE} format (one tar per run) and would find "
+        "zero trials here and return an empty list.\n"
+        "Use `scopererun` (or amberscope.rerun.runner.S3BackupAnalysisRunner), which reads this "
+        "layout, handles remlogs and all six producer flows, and publishes results back to S3.\n"
+        "Pass assume_legacy_layout=True to bypass this check."
+    )
+
+
+def _require_trial_members(
+    trial_members: dict[int, dict[str, list[str]]],
+    member_names: Iterable[str],
+    *,
+    label: str,
+) -> None:
+    """Refuse an archive that yielded no trials.
+
+    The historical behaviour was to iterate an empty mapping and return ``[]``, which
+    is precisely what a modern single-file ``.tar.zst`` wrapper produces: it is flat,
+    so ``len(member_path.parts) >= 2`` never holds.
+
+    Parameters
+    ----------
+    trial_members : dict
+        As returned by ``_discover_trial_members``.
+    member_names : Iterable[str]
+        The archive's member names, for the message.
+    label : str
+        Identifies the archive.
+
+    Raises
+    ------
+    LegacyBackupLayoutError
+    """
+    if trial_members:
+        return
+    names = list(member_names)
+    listed = "\n".join(f"  - {name}" for name in names[:10])
+    more = f"\n  ... and {len(names) - 10} more" if len(names) > 10 else ""
+    raise LegacyBackupLayoutError(
+        f"Archive '{label}' contains no recognizable trial members. Its first members are:\n"
+        f"{listed or '  <empty archive>'}{more}\n\n"
+        f"A pre-{_CUTOFF_DATE} backup nests members as '<node_id>/<file>'. A flat archive is what "
+        f"amberstudio {_CUTOFF_COMMIT} writes as a single-file wrapper inside the modern directory "
+        "tree -- use `scopererun` for those."
+    )
 
 
 class TrajectoryAnalysisFlow(BaseFlow):
@@ -378,7 +511,24 @@ class ApoProteinRMSDFlow(BaseFlow):
 
 
 class S3TarZekeAnalysisRunner:
-    """Stream S3 backup archives one at a time and run ``TrajectoryAnalysisFlow`` per complex trial."""
+    """Stream S3 backup archives one at a time and run ``TrajectoryAnalysisFlow`` per complex trial.
+
+    .. deprecated::
+       Reads the pre-``b3f1506`` (2026-06-30) backup format. Use ``scopererun`` /
+       :class:`~amberscope.rerun.runner.S3BackupAnalysisRunner` for anything newer;
+       see this module's docstring.
+
+    Parameters
+    ----------
+    assume_legacy_layout : bool, default False
+        Skip the modern-layout fingerprint check in :meth:`_list_archive_urls`. Only
+        useful when a genuinely legacy tree happens to trip the structural test.
+    strict_trials : bool, default True
+        Raise when a discovered trial has no usable topology or trajectory member,
+        instead of logging a warning and skipping it. **Behaviour change**: a
+        partially complete pre-cutoff archive that used to yield its good trials now
+        aborts. Pass ``False`` to restore the old warn-and-skip.
+    """
 
     trial_topology_prefix = "filterout_complex_trajs_backup_t"
     trial_trajectory_prefix = "endpoint_complexfilter_t"
@@ -395,11 +545,16 @@ class S3TarZekeAnalysisRunner:
         ignore_checkpoint: bool = True,
         validate_checkpoint: bool = False,
         overwrite_existing: bool = False,
+        assume_legacy_layout: bool = False,
+        strict_trials: bool = True,
         s3_mover: Optional[Any] = None,
         logger: Any = None,
     ) -> None:
+        _warn_deprecated(type(self))
         if S3Mover is None or S3URL is None:
             raise ImportError("boto3 is not installed. Cannot use S3TarZekeAnalysisRunner.")
+        self.assume_legacy_layout = assume_legacy_layout
+        self.strict_trials = strict_trials
         self.s3_url = s3_url
         self.output_root = Path(output_root)
         self.endpoint_selector = endpoint_selector
@@ -445,6 +600,7 @@ class S3TarZekeAnalysisRunner:
             self._get_s3_mover().download(archive_url, str(local_archive), logger=self.logger, mode="copy")
             with self._open_archive(local_archive) as archive:
                 trial_members = self._discover_trial_members(archive)
+                _require_trial_members(trial_members, archive.getnames(), label=archive_label)
                 for trial_number in sorted(trial_members):
                     report_path = self._run_trial_from_archive(
                         archive=archive,
@@ -484,10 +640,12 @@ class S3TarZekeAnalysisRunner:
         topology_member = self._select_topology_member(member_table.get("topology", []))
         trajectory_member = self._select_trajectory_member(member_table.get("trajectory", []))
         if topology_member is None or trajectory_member is None:
-            self._log(
-                "warning",
-                f"Skipping trial {trial_number} in {archive_label}: missing topology or trajectory members.",
-            )
+            message = f"Trial {trial_number} in {archive_label} is missing topology or trajectory members."
+            if self.strict_trials:
+                raise LegacyBackupLayoutError(
+                    f"{message} Pass strict_trials=False to skip it and continue with the rest."
+                )
+            self._log("warning", f"Skipping trial {trial_number} in {archive_label}: {message}")
             return None
 
         trial_label = f"trial_{trial_number}"
@@ -571,44 +729,23 @@ class S3TarZekeAnalysisRunner:
     def _close_pipeline_loggers(pipeline: Any) -> None:
         """Close file-backed log handlers created by a nested trial pipeline.
 
-        The S3 runner constructs one short-lived pipeline per trial. Those
-        pipelines create a pipeline logger plus file-backed ``node_logger``
-        instances for every worknode. If those handlers are left attached,
-        repeated trial processing can exhaust the process file-descriptor limit.
+        Thin delegation to :func:`amberscope.rerun.runner.close_pipeline_loggers`,
+        which holds the implementation now that the rerun runner needs it too. The
+        method is kept -- and kept a ``@staticmethod`` taking the pipeline -- because
+        it is the documented seam and is called directly by
+        ``tests/flows/test_trajectoryanalysis_s3.py``.
         """
-
-        seen_logger_ids: set[int] = set()
-        S3TarZekeAnalysisRunner._close_logger(getattr(pipeline, "logger", None), seen_logger_ids)
-
-        flow = getattr(pipeline, "flow", None)
-        nodes = getattr(flow, "nodes", []) if flow is not None else []
-        for node in nodes:
-            S3TarZekeAnalysisRunner._close_logger(getattr(node, "node_logger", None), seen_logger_ids)
+        close_pipeline_loggers(pipeline)
 
     @staticmethod
-    def _close_logger(logger: Any, seen_logger_ids: set[int]) -> None:
-        """Flush, close, and detach handlers from ``logger`` once."""
+    def _close_logger(log: Any, seen_logger_ids: set[int]) -> None:
+        """Flush, close, and detach handlers from ``log`` once.
 
-        if not isinstance(logger, Logger):
-            return
-        logger_id = id(logger)
-        if logger_id in seen_logger_ids:
-            return
-        seen_logger_ids.add(logger_id)
+        Delegates to :func:`amberscope.rerun.runner.close_logger`.
+        """
+        from amberscope.rerun.runner import close_logger
 
-        for handler in list(logger.handlers):
-            try:
-                handler.flush()
-            except Exception:
-                pass
-            try:
-                handler.close()
-            except Exception:
-                pass
-            try:
-                logger.removeHandler(handler)
-            except Exception:
-                pass
+        close_logger(log, seen_logger_ids)
 
     def _write_artifact_map(self, system_dir: Path, topology_path: Path, trajectory_path: Path) -> None:
         system_dir.mkdir(parents=True, exist_ok=True)
@@ -734,16 +871,42 @@ class S3TarZekeAnalysisRunner:
                         inner_tar.extractall(path=dest_dir)
 
     def _list_archive_urls(self) -> list[str]:
+        """List the legacy archives under the prefix, refusing a modern tree.
+
+        Every key is collected, not just the archive-suffixed ones: the modern-layout
+        fingerprint is structural, and its ``.nc`` files are part of the structure.
+        This is also where the historical silent failure lived -- a modern tree's
+        single-file ``.tar.zst`` wrappers all end in ``.tar.zst``, so they were happily
+        listed, opened, and found to contain no trials.
+
+        Raises
+        ------
+        FileNotFoundError
+            When the prefix holds no objects at all.
+        LegacyBackupLayoutError
+            When the prefix has the post-``b3f1506`` directory-tree shape.
+        """
         mover = self._get_s3_mover()
         paginator = mover.s3_client.get_paginator("list_objects_v2")
+        all_keys: list[str] = []
         archive_urls: list[str] = []
         for page in paginator.paginate(Bucket=self._s3_url.bucket, Prefix=self._s3_url.key):
             for obj in page.get("Contents", []):
                 key = obj["Key"]
                 if key.endswith("/"):
                     continue
+                all_keys.append(key)
                 if any(key.endswith(suffix) for suffix in self.archive_suffixes):
                     archive_urls.append(f"s3://{self._s3_url.bucket}/{key}")
+
+        if not all_keys:
+            raise FileNotFoundError(f"No objects found at {self.s3_url}.")
+        _check_backup_fingerprint(
+            all_keys,
+            self._s3_url.key,
+            url=self.s3_url,
+            assume_legacy_layout=self.assume_legacy_layout,
+        )
         return sorted(archive_urls)
 
     def _get_s3_mover(self) -> Any:
@@ -788,15 +951,35 @@ class S3TarZekeAnalysisRunner:
             yield archive
 
     def _log(self, level: str, message: str) -> None:
-        if self.logger is None:
-            return
-        log_method = getattr(self.logger, level, None)
+        """Log through the caller's logger, or this module's when none was given.
+
+        ``self.logger`` defaults to ``None``, and the original implementation returned
+        immediately in that case -- which is why the "found no trials" and "skipping
+        trial" warnings on a modern backup were invisible even to someone watching the
+        run. The module logger is the fallback so nothing is ever swallowed again.
+        """
+        target = self.logger if self.logger is not None else logger
+        log_method = getattr(target, level, None)
         if callable(log_method):
             log_method(message)
 
 
 class TarApoProteinRMSDRunner:
-    """Run apo protein/binding-site RMSD analysis for local tar archives."""
+    """Run apo protein/binding-site RMSD analysis for local tar archives.
+
+    .. deprecated::
+       Reads the pre-``b3f1506`` (2026-06-30) backup format. Use ``scopererun`` /
+       :class:`~amberscope.rerun.runner.S3BackupAnalysisRunner` for anything newer;
+       see this module's docstring.
+
+    Parameters
+    ----------
+    strict_trials : bool, default True
+        Raise when a discovered trial has no usable topology or trajectory member,
+        instead of logging a warning and skipping it. **Behaviour change**: a
+        partially complete pre-cutoff archive that used to yield its good trials now
+        aborts. Pass ``False`` to restore the old warn-and-skip.
+    """
 
     trial_topology_prefix = "filterout_complex_trajs_backup_t"
     trial_trajectory_prefix = "endpoint_complexfilter_t"
@@ -820,8 +1003,13 @@ class TarApoProteinRMSDRunner:
         overwrite_existing: bool = False,
         trial_topology_prefix: Optional[str] = None,
         trial_trajectory_prefix: Optional[str] = None,
+        strict_trials: bool = True,
         logger: Any = None,
     ) -> None:
+        if type(self) is TarApoProteinRMSDRunner:
+            # The S3 subclass emits its own warning; without this guard it would emit two.
+            _warn_deprecated(type(self))
+        self.strict_trials = strict_trials
         self.archive_paths = [Path(path) for path in archive_paths]
         self.output_root = Path(output_root)
         self.analysis_max_cores = analysis_max_cores
@@ -878,6 +1066,7 @@ class TarApoProteinRMSDRunner:
             shutil.copy2(archive_path, local_archive)
             with self._open_archive(local_archive) as archive:
                 trial_members = self._discover_trial_members(archive)
+                _require_trial_members(trial_members, archive.getnames(), label=archive_label)
                 self._log(
                     "info",
                     f"Discovered {len(trial_members)} trial(s) in archive {archive_label}: {sorted(trial_members)}",
@@ -937,10 +1126,12 @@ class TarApoProteinRMSDRunner:
             f"trajectory member={trajectory_member!r}",
         )
         if topology_member is None or trajectory_member is None:
-            self._log(
-                "warning",
-                f"Skipping trial {trial_number} in {archive_label}: missing target topology or trajectory members.",
-            )
+            message = f"Trial {trial_number} in {archive_label} is missing target topology or trajectory members."
+            if self.strict_trials:
+                raise LegacyBackupLayoutError(
+                    f"{message} Pass strict_trials=False to skip it and continue with the rest."
+                )
+            self._log("warning", f"Skipping trial {trial_number} in {archive_label}: {message}")
             return None
 
         trial_label = f"trial_{trial_number}"
@@ -1472,15 +1663,34 @@ class TarApoProteinRMSDRunner:
         return archive_path.stem
 
     def _log(self, level: str, message: str) -> None:
-        if self.logger is None:
-            return
-        log_method = getattr(self.logger, level, None)
+        """Log through the caller's logger, or this module's when none was given.
+
+        ``self.logger`` defaults to ``None``, and the original implementation returned
+        immediately in that case -- which is why the "found no trials" and "skipping
+        trial" warnings on a modern backup were invisible even to someone watching the
+        run. The module logger is the fallback so nothing is ever swallowed again.
+        """
+        target = self.logger if self.logger is not None else logger
+        log_method = getattr(target, level, None)
         if callable(log_method):
             log_method(message)
 
 
 class S3TarApoProteinRMSDRunner(TarApoProteinRMSDRunner):
-    """Run apo protein/binding-site RMSD analysis for S3 tar archives."""
+    """Run apo protein/binding-site RMSD analysis for S3 tar archives.
+
+    .. deprecated::
+       Reads the pre-``b3f1506`` (2026-06-30) backup format. Use ``scopererun`` /
+       :class:`~amberscope.rerun.runner.S3BackupAnalysisRunner` for anything newer;
+       see this module's docstring.
+
+    Parameters
+    ----------
+    assume_legacy_layout : bool, default False
+        Skip the modern-layout fingerprint check in :meth:`_list_archive_urls`.
+    strict_trials : bool, default True
+        See :class:`TarApoProteinRMSDRunner`.
+    """
 
     def __init__(
         self,
@@ -1500,11 +1710,15 @@ class S3TarApoProteinRMSDRunner(TarApoProteinRMSDRunner):
         overwrite_existing: bool = False,
         trial_topology_prefix: Optional[str] = None,
         trial_trajectory_prefix: Optional[str] = None,
+        assume_legacy_layout: bool = False,
+        strict_trials: bool = True,
         s3_mover: Optional[Any] = None,
         logger: Any = None,
     ) -> None:
+        _warn_deprecated(type(self))
         if S3Mover is None or S3URL is None:
             raise ImportError("boto3 is not installed. Cannot use S3TarApoProteinRMSDRunner.")
+        self.assume_legacy_layout = assume_legacy_layout
         super().__init__(
             archive_paths=[],
             output_root=output_root,
@@ -1521,6 +1735,7 @@ class S3TarApoProteinRMSDRunner(TarApoProteinRMSDRunner):
             overwrite_existing=overwrite_existing,
             trial_topology_prefix=trial_topology_prefix,
             trial_trajectory_prefix=trial_trajectory_prefix,
+            strict_trials=strict_trials,
             logger=logger,
         )
         self.s3_url = s3_url
@@ -1560,6 +1775,7 @@ class S3TarApoProteinRMSDRunner(TarApoProteinRMSDRunner):
             self._get_s3_mover().download(archive_url, str(local_archive), logger=self.logger, mode="copy")
             with self._open_archive(local_archive) as archive:
                 trial_members = self._discover_trial_members(archive)
+                _require_trial_members(trial_members, archive.getnames(), label=archive_label)
                 for trial_number in sorted(trial_members):
                     leaf_dir = self._run_trial_from_archive(
                         archive=archive,
@@ -1594,16 +1810,39 @@ class S3TarApoProteinRMSDRunner(TarApoProteinRMSDRunner):
         return self._s3_mover
 
     def _list_archive_urls(self) -> list[str]:
+        """List the legacy archives under the prefix, refusing a modern tree.
+
+        Same contract, and the same historical silent failure, as
+        :meth:`S3TarZekeAnalysisRunner._list_archive_urls`.
+
+        Raises
+        ------
+        FileNotFoundError
+            When the prefix holds no objects at all.
+        LegacyBackupLayoutError
+            When the prefix has the post-``b3f1506`` directory-tree shape.
+        """
         mover = self._get_s3_mover()
         paginator = mover.s3_client.get_paginator("list_objects_v2")
+        all_keys: list[str] = []
         archive_urls: list[str] = []
         for page in paginator.paginate(Bucket=self._s3_url.bucket, Prefix=self._s3_url.key):
             for obj in page.get("Contents", []):
                 key = obj["Key"]
                 if key.endswith("/"):
                     continue
+                all_keys.append(key)
                 if any(key.endswith(suffix) for suffix in self.archive_suffixes):
                     archive_urls.append(f"s3://{self._s3_url.bucket}/{key}")
+
+        if not all_keys:
+            raise FileNotFoundError(f"No objects found at {self.s3_url}.")
+        _check_backup_fingerprint(
+            all_keys,
+            self._s3_url.key,
+            url=self.s3_url,
+            assume_legacy_layout=self.assume_legacy_layout,
+        )
         return sorted(archive_urls)
 
     @staticmethod

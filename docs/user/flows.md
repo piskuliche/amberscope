@@ -63,28 +63,38 @@ The following flows were moved from `ideayacustom` to reduce coordinated release
 
 ### TrajectoryAnalysisFlow
 
-A comprehensive trajectory analysis flow with S3/tar staging and runner support.
+A single-trajectory analysis flow (legacy, built for analysis *outside* amberstudio's production runs).
 
 **Description:**
-- Stages trajectories from S3 (optional, via `S3Mover`)
-- Extracts tar/zstd archives (optional)
-- Runs analysis on local trajectories
-- Uploads results back to S3 (optional)
+- Accepts trajectory + topology input artifacts on the flow root
+- Runs analysis on them (RMSD, contacts, H-bonds, etc. per `AnalysisSpec`)
+- Renders a per-system HTML report
+- Renders per-trial statistics (collector + reporter)
+
+The flow does **not** stage, extract, or upload data; analysis is read-only. It is designed to work on
+trajectories already on disk in a pipeline. For re-running analysis on an S3Backup archive, use
+`ScopeRerunFlow` instead.
 
 **Parameters:**
-- Block-averaging configuration (inherited from `AnalysisSpec`)
-- S3 bucket and path configuration (for runner variants)
-- Ligand selection, protein mask, binding site selection
+- `spec` : `AnalysisSpec` (default `.default()`)
+- `block_average` : bool (default `False`)
+- `env` : str (optional; environment label for selector gating)
 
-**Runners:**
+**Legacy runners (deprecated as of 2026-06-30):**
 
-The flow is used by three runner classes that handle S3/tar staging:
+Three runner classes once implemented S3/tar staging, extracting archives and running the flow:
 
-- `S3TarZekeAnalysisRunner` -- downloads from S3, extracts, analyzes locally, uploads results
-- `TarApoProteinRMSDRunner` -- extracts apo-protein trajectories, runs RMSD
-- `S3TarApoProteinRMSDRunner` -- S3 variant of apo-protein runner
+- `S3TarZekeAnalysisRunner` (archive format: single top-level `.tar`)
+- `TarApoProteinRMSDRunner`
+- `S3TarApoProteinRMSDRunner`
 
-These runners check for the `watpocket` module availability (via `find_spec`) and conditionally include it in the analysis. S3 support is guarded behind a `try/except ImportError` for `S3Mover`/`S3URL`.
+**These runners fail on S3Backup prefixes written after 2026-06-30.** They raise `LegacyBackupLayoutError`
+naming the cutoff commit (`b3f1506`) and pointing to `scopererun` as the replacement. If you have
+archives written *before* that date, the runners still work with `assume_legacy_layout=True`. For
+all new rerun workflows, use **`ScopeRerunFlow`** and the `scopererun` CLI entry point instead.
+
+The runners check for the `watpocket` module availability (via `find_spec`) and conditionally include
+it in the analysis. S3 support is guarded behind a `try/except ImportError` for `S3Mover`/`S3URL`.
 
 **See also:** Class `TrajectoryAnalysisFlow` and runner docstrings in `src/amberscope/flows/trajectoryanalysis.py`.
 
@@ -98,6 +108,80 @@ A specialized flow for analyzing apoprotein (protein without ligand) trajectorie
 - Useful for studying protein motion in the absence of the ligand
 
 **See also:** Class `ApoProteinRMSDFlow` in `src/amberscope/flows/trajectoryanalysis.py`.
+
+## Backup re-analysis flows
+
+### ScopeRerunFlow
+
+Re-run trajectory and REM analysis on an S3Backup prefix, stage locally, and publish results in the same
+S3 key shape a normal production run produces.
+
+```python
+from amberscope.flows import ScopeRerunFlow
+
+flow = ScopeRerunFlow(
+    name="rerun",
+    s3_backup_url="s3://bucket/backup",
+    staged_root="/path/to/stage",
+    analysis_spec=AnalysisSpec.rmsd() | AnalysisSpec.rem(),
+)
+```
+
+**Description:**
+- Discovers an S3Backup directory tree (written by `s3_backup_url=` in a live run)
+- Downloads trajectories and remlogs, stages them locally
+- Builds one `Pipeline` per `(system × run_group)` with analysis nodes
+- Publishes results as `ScopeS3AnalysisBackup` would (if `s3_analysis_url` is given)
+- Runs with a real `Pipeline` + `ReferenceScheduler`, so ordering, checkpoints, and logging are standard
+
+**Parameters:**
+
+- `name` : str, default `"rerun"`
+  - Flow name for generated work node ids
+
+- `s3_backup_url` : str
+  - S3 prefix (e.g., `s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11/`). The run group name
+    (sysname, hash, date) is extracted and pinned to ensure output keys match what a live run
+    over the same source data would have produced.
+
+- `staged_root` : str (or Path)
+  - Local directory for staging. The flow creates `{staged_root}/{sys}-{hash}-{date}/` per system.
+
+- `analysis_spec` : `AnalysisSpec`, optional
+  - Which analyses to run (trajectory, REM, etc.). Defaults to `AnalysisSpec.default()`.
+
+- `s3_analysis_url` : str, optional
+  - S3 prefix where results are published (e.g., `s3://bucket/analysis`). A `rerun/` sub-prefix
+    is appended by default to avoid colliding with live run outputs; pass `no_rerun_subprefix=True`
+    to disable.
+
+- `flow_name` : str, optional
+  - Amberstudio flow name that created the backup (recovered from the backup script object by default).
+    Use this if recovery fails and the node-id reconstruction is ambiguous.
+
+**Attributes:**
+
+- `s3_backup_url`, `staged_root`, `flow_name`, `run_group_key` (the extracted `sysname`, `hash`,
+  `date`)
+- `backup_index` -- discovered S3 object tree
+- `analysis_nodes` -- one `ScopeRerunSource` per trial+leg
+
+**Constraints and gotchas:**
+
+- **Only endpoint-λ trajectories are available.** S3Backup writes only trajectory frames at MD
+  endpoints (λ=0, λ=1), not intermediate windows. If you need all windows, re-run the MD itself.
+- **`RunConfigFile` is absent, so `timask`/`scmask` are unrecoverable.** These are read from the
+  original mdin (or Amber defaults) during MD; they are not written to S3Backup. If your custom
+  analysis needs them, store them separately or include them in the backup manually.
+- **Node-id reconstruction assumes one of two conventions.** If your flow is non-standard (not in
+  the six production flows), pass `flow_name=` explicitly to help the stager.
+- **Remlogs are decompressed.** `.tar.zst` archives in the backup are extracted before analysis,
+  because REM nodes expect uncompressed `Remlog` artifacts (suffix `.log`).
+
+**See also:**
+- {doc}`rerun` in the **User Guide** for invocation, backup node-id conventions, output contract,
+  and S3 metadata markers
+- Class `ScopeRerunFlow` in `src/amberscope/flows/rerun.py`
 
 ## Helper function: with_analysis()
 
