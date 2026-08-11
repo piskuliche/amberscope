@@ -1,0 +1,293 @@
+"""``scopererun`` argument handling and its end-to-end dry run.
+
+``main(argv)`` takes an injected argument vector because ``tests/conftest.py`` puts
+``src`` on ``sys.path`` without installing the package -- so the console script
+declared in ``pyproject.toml`` does not exist under pytest.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from amberscope.cli import rerun as cli
+from amberscope.injection import AnalysisSpec
+from amberscope.rerun import runner as rr
+
+from tests.rerun._backup_harness import BUCKET, GROUP_NAME, PREFIX, FakeS3Client, FakeS3Mover
+
+BACKUP_URL = f"s3://{BUCKET}/{PREFIX}"
+ANALYSIS_URL = f"s3://{BUCKET}/analysis"
+
+
+# ---------------------------------------------------------------------------
+# Pure argument handling (no S3 needed)
+# ---------------------------------------------------------------------------
+
+
+def test_the_entry_point_is_declared_in_pyproject() -> None:
+    text = (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+    assert "[project.scripts]" in text
+    assert 'scopererun = "amberscope.cli.rerun:scopererun"' in text
+
+
+def test_parse_states_keeps_the_symbolic_windows_symbolic() -> None:
+    assert cli.parse_states("first,last") == ("first", "last")
+    assert cli.parse_states("First, LAST") == ("first", "last")
+
+
+def test_parse_states_converts_lambda_values() -> None:
+    assert cli.parse_states("0.0,1.0") == (0.0, 1.0)
+
+
+@pytest.mark.parametrize("raw", ["", " , ", "middle"])
+def test_parse_states_rejects_nonsense(raw: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.parse_states(raw)
+
+
+def test_resolve_spec_defaults_to_the_default_preset() -> None:
+    assert len(cli.resolve_spec([])) == len(AnalysisSpec.default())
+
+
+def test_resolve_spec_composes_repeated_presets() -> None:
+    composed = cli.resolve_spec(["ligand-rmsd", "protein-rmsd"])
+    assert len(composed) == len(AnalysisSpec.ligand_rmsd() | AnalysisSpec.protein_rmsd())
+
+
+def test_every_preset_name_resolves() -> None:
+    for name in cli.ANALYSIS_PRESETS:
+        assert len(cli.resolve_spec([name])) >= 1
+
+
+def test_the_parser_defaults_match_the_documented_behaviour() -> None:
+    args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/rerun"])
+    assert args.states == ("first", "last")
+    assert args.rerun_subprefix == "rerun"
+    assert args.allow_overwrite is False
+    assert args.need_trajectories is True
+    assert args.need_restarts is False
+    assert args.strict_layout is True
+    assert args.strict_trials is True
+    assert args.collect is True
+    assert args.report is True
+    assert args.target == "protein"
+
+
+def test_no_rerun_subprefix_opts_out() -> None:
+    args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--no-rerun-subprefix"])
+    assert args.rerun_subprefix is None
+
+
+def test_repeatable_filters_accumulate() -> None:
+    args = cli.build_parser().parse_args(
+        [BACKUP_URL, "--out", "/tmp/x", "--trial", "0", "--trial", "2", "--leg", "complex", "--analysis", "rem"]
+    )
+    assert args.trials == [0, 2]
+    assert args.legs == ["complex"]
+    assert args.analysis == ["rem"]
+
+
+def test_out_is_required() -> None:
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args([BACKUP_URL])
+
+
+def test_help_works_without_the_aws_extra(capsys: pytest.CaptureFixture[str]) -> None:
+    """``--help`` must not import the S3 stack; the runner is imported inside ``main``."""
+    with pytest.raises(SystemExit) as excinfo:
+        cli.build_parser().parse_args(["--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "ENDPOINT lambda windows" in out
+    assert "RunConfigFile" in out
+
+
+def test_the_missing_boto3_path_names_the_extra(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(rr, "HAS_S3_SUPPORT", False)
+    code = cli.main([BACKUP_URL, "--out", "/tmp/rerun"])
+    assert code == 1
+    assert "pip install amberscope[aws]" in capsys.readouterr().err
+
+
+def test_the_runner_itself_refuses_to_construct_without_boto3_or_an_injected_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard the CLI-level test above never actually reaches.
+
+    ``cli.main`` short-circuits on ``HAS_S3_SUPPORT`` before ever constructing an
+    ``S3BackupAnalysisRunner``, so the runner's own ``__init__`` guard --
+    ``if not HAS_S3_SUPPORT and (s3_client is None or s3_mover is None): raise
+    ImportError`` -- is untested from *both* sides: with boto3 installed the branch
+    is never taken, and ``tests/rerun/test_runner.py`` skips its whole module when
+    boto3 is absent. Monkeypatching the flag exercises it either way, and is exactly
+    how the CLI-level test above proves its own branch.
+    """
+    monkeypatch.setattr(rr, "HAS_S3_SUPPORT", False)
+    with pytest.raises(ImportError, match=r"pip install amberscope\[aws\]"):
+        rr.S3BackupAnalysisRunner(s3_backup_url=BACKUP_URL, output_root=Path("/tmp/whatever-rerun-out"))
+    # Injecting a client/mover is the documented escape hatch and must still work.
+    rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=Path("/tmp/whatever-rerun-out"),
+        s3_client=object(),
+        s3_mover=object(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Driving the runner
+# ---------------------------------------------------------------------------
+
+
+pytest_s3 = pytest.mark.skipif(
+    not rr.HAS_S3_SUPPORT,
+    reason="amberstudio's S3 stack is unavailable (boto3 not installed)",
+)
+
+
+@pytest.fixture
+def patched_runner(monkeypatch: pytest.MonkeyPatch, backup_root: Path) -> list[dict[str, Any]]:
+    """Inject the fake client/mover into whatever ``main`` constructs."""
+    captured: list[dict[str, Any]] = []
+    real_cls = rr.S3BackupAnalysisRunner
+
+    def _factory(**kwargs: Any) -> Any:
+        captured.append(kwargs)
+        return real_cls(
+            **kwargs,
+            s3_client=FakeS3Client(backup_root),
+            s3_mover=FakeS3Mover(backup_root),
+        )
+
+    monkeypatch.setattr(rr, "S3BackupAnalysisRunner", _factory)
+    return captured
+
+
+@pytest_s3
+def test_a_dry_run_reports_the_group_and_returns_zero(
+    patched_runner: list[dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd", "--dry-run"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert GROUP_NAME in out
+    assert "[DRY RUN]" in out
+    assert "'abfeproduction'" in out
+
+
+@pytest_s3
+def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str, Any]], tmp_path: Path) -> None:
+    cli.main(
+        [
+            BACKUP_URL,
+            "--out",
+            str(tmp_path / "rerun"),
+            "--analysis",
+            "rem",
+            "--states",
+            "first",
+            "--trial",
+            "0",
+            "--leg",
+            "complex",
+            "--flow-name",
+            "myflow",
+            "--no-trajectories",
+            "--s3-analysis-url",
+            ANALYSIS_URL,
+            "--no-rerun-subprefix",
+            "--allow-overwrite",
+            "--no-strict-layout",
+            "--no-strict-trials",
+            "--max-cores",
+            "4",
+            "--link-trajectory",
+            "never",
+            "--no-collect",
+            "--no-report",
+            "--target",
+            "nucleic",
+            "--dry-run",
+        ]
+    )
+    kwargs = patched_runner[0]
+    assert kwargs["states"] == ("first",)
+    assert kwargs["trials"] == [0]
+    assert kwargs["legs"] == ["complex"]
+    assert kwargs["flow_name"] == "myflow"
+    assert kwargs["need_trajectories"] is False
+    assert kwargs["s3_analysis_url"] == ANALYSIS_URL
+    assert kwargs["rerun_subprefix"] is None
+    assert kwargs["allow_overwrite"] is True
+    assert kwargs["strict_layout"] is False
+    assert kwargs["strict_trials"] is False
+    assert kwargs["analysis_max_cores"] == 4
+    assert kwargs["link_trajectory"] == "never"
+    assert kwargs["collect"] is False
+    assert kwargs["report"] is False
+    assert kwargs["target"] == "nucleic"
+    assert kwargs["dry_run"] is True
+
+
+@pytest_s3
+def test_the_argv_is_recorded_for_the_captured_script(patched_runner: list[dict[str, Any]], tmp_path: Path) -> None:
+    """The captured script object doubles as an overwrite marker, so it has to carry
+    the exact invocation."""
+    argv = [BACKUP_URL, "--out", str(tmp_path / "rerun"), "--dry-run"]
+    cli.main(argv)
+    assert patched_runner[0]["argv"] == argv
+
+
+@pytest_s3
+def test_an_expected_failure_returns_one_rather_than_a_traceback(
+    patched_runner: list[dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--states", "0.5", "--analysis", "rmsd"])
+    assert code == 1
+    assert "scopererun:" in capsys.readouterr().err
+
+
+@pytest_s3
+def test_an_unknown_group_returns_one(
+    patched_runner: list[dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--group", "nope", "--dry-run"])
+    assert code == 1
+
+
+@pytest_s3
+def test_an_existing_destination_returns_one_naming_the_escape_hatch(
+    patched_runner: list[dict[str, Any]], backup_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``RerunDestinationExistsError`` is caught at the CLI boundary too.
+
+    ``main`` only ever exercised ``ValueError`` (bad ``--states``) and ``KeyError``
+    (unknown ``--group``) out of the five exception types it catches; the overwrite
+    guard -- the whole point of the ``rerun/`` sub-prefix and the pre-flight check --
+    was never driven end to end through the console script.
+    """
+    existing = backup_root / "analysis" / "rerun" / GROUP_NAME / f"scope_trial_collect-{GROUP_NAME}"
+    existing.mkdir(parents=True)
+    (existing / "scope-trial-summary_jmc28.csv.tar.zst").write_bytes(b"previous run")
+
+    code = cli.main(
+        [
+            BACKUP_URL,
+            "--out",
+            str(tmp_path / "rerun"),
+            "--analysis",
+            "rmsd",
+            "--s3-analysis-url",
+            f"s3://{BUCKET}/analysis",
+        ]
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "scopererun:" in err
+    assert "--allow-overwrite" in err

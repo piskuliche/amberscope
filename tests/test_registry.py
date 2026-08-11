@@ -169,6 +169,8 @@ def test_amberscope_defines_the_expected_new_worknodes() -> None:
         "ScopeREMWalkerDiffusion",
         "ScopeREMWalkerDrift",
         "ScopeREMWalkerTrajectory",
+        "ScopeRerunS3AnalysisBackup",
+        "ScopeRerunSource",
         "ScopeS3AnalysisBackup",
         "ScopeStateSlice",
         "ScopeTrialCollector",

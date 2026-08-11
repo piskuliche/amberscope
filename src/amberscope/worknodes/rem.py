@@ -76,7 +76,17 @@ __all__ = (
 EXCHANGE_INDEX = "exchange"
 
 #: What a system name may contain to be safe in an artifact filename.
-_SAFE_SYSNAME = re.compile(r"[A-Za-z0-9._-]+")
+#:
+#: ``~`` is included deliberately: it is amberstudio's ``EDGE_SEPARATOR``
+#: (``amberstudio.systems.EDGE_SEPARATOR``), so every RBFE/CBFE edge system directory is
+#: named ``src~dst`` and that name arrives here verbatim as ``sysname``.  Excluding it made
+#: :func:`_output_path` -- the choke point all eleven REM nodes go through -- raise on every
+#: edge system, i.e. ``AnalysisSpec.rem()`` could never run on an RBFE or CBFE production
+#: run at all.  ``~`` is an ordinary character in both POSIX filenames and S3 keys, and the
+#: guard's actual job is to keep a path separator or a traversal fragment out of a name that
+#: is interpolated into a filename; ``/`` remains excluded, which is the character that
+#: could write outside ``work_dir``.
+_SAFE_SYSNAME = re.compile(r"[A-Za-z0-9._~-]+")
 
 #: Every REM CSV the report fans in over, in the order its cards are drawn.
 REPORT_INPUT_TYPES: tuple[type, ...] = (
@@ -166,7 +176,12 @@ def _require(path: Optional[Path], node: BaseSingleWorkNode, label: str) -> Path
     """
     if path is None or not path.exists():
         err_msg = f"Expected {node.__class__.__name__} output not found: {label}"
-        node.node_logger.error(err_msg)
+        # DEBUG, not ERROR: `_try_and_skip` calls `fill_output_artifacts` speculatively to
+        # ask "has this already run?", so on a *fresh* run every one of the eleven REM nodes
+        # reaches here once, before going on to succeed. Logging that at ERROR made a healthy
+        # run look like a failed one. A genuine failure still surfaces -- the exception
+        # propagates out of `_run` and the scheduler reports it -- so nothing is hidden.
+        node.node_logger.debug(err_msg)
         raise FileNotFoundError(err_msg)
     return path
 

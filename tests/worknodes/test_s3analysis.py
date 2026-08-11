@@ -30,7 +30,10 @@ from amberscope.worknodes.s3analysis import (
     DEFAULT_EXCLUDE_SUFFIXES,
     HAS_S3_SUPPORT,
     SCOPE_ANALYSIS_ARTIFACT_TYPES,
+    BaseScopeS3AnalysisBackup,
+    ScopeRerunS3AnalysisBackup,
     ScopeS3AnalysisBackup,
+    build_s3_analysis_node,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -137,9 +140,15 @@ def test_it_extends_the_base_uploader_not_the_concrete_one() -> None:
     Subclassing ``S3Backup`` therefore raises ``WorkNodeError`` at *import* -- which took
     amberscope's whole suite down to 17 collection errors when that guard landed. The
     supported extension point is ``BaseS3Backup``, which carries the implementation.
+
+    Asserted by *membership*, not by MRO position: ``BaseScopeS3AnalysisBackup`` now
+    sits between this class and ``BaseS3Backup`` so that
+    ``ScopeRerunS3AnalysisBackup`` can pin the backup date, and a position-sensitive
+    assertion would have to be re-tuned every time that middle layer moves.
     """
-    assert ScopeS3AnalysisBackup.__mro__[1].__name__ == "BaseS3Backup"
-    assert all(not base.__name__ == "S3Backup" for base in ScopeS3AnalysisBackup.__mro__)
+    mro_names = {base.__name__ for base in ScopeS3AnalysisBackup.__mro__}
+    assert "BaseS3Backup" in mro_names
+    assert "S3Backup" not in mro_names
 
 
 def test_the_decorator_is_applied_here_not_inherited() -> None:
@@ -259,7 +268,13 @@ def test_nc_nested_in_a_states_dict_on_an_analysis_artifact_is_excluded(tmp_path
 
     # Proof that the allow-list alone is insufficient: the base-class collector,
     # which applies ``artifact_types`` but no suffix guard, does pick the .nc up.
-    base_collected = {path for _node_id, path in super(type(node), node)._collect_artifact_filepaths()}
+    # Named explicitly rather than via ``super(type(node), node)``: amberscope now
+    # inserts ``BaseScopeS3AnalysisBackup`` -- which carries the suffix guard -- between
+    # the leaf and ``BaseS3Backup``, so the one-step ``super()`` no longer reaches the
+    # unguarded implementation this assertion is about.
+    from amberstudio.worknodes.s3backup import BaseS3Backup
+
+    base_collected = {path for _node_id, path in BaseS3Backup._collect_artifact_filepaths(node)}
     assert nested_nc.resolve() in base_collected
 
     node._run(cwd=tmp_path, sysname=_SYSNAME)
@@ -311,3 +326,136 @@ def test_exclude_suffixes_is_overridable_and_case_insensitive(tmp_path: Path) ->
     node._run(cwd=tmp_path, sysname=_SYSNAME)
 
     assert all(not p.name.startswith(ProteinLigandHBondCSVFile.prefix) for p in _staged_files(node))
+
+
+# ---------------------------------------------------------------------------
+# The Base/leaf split and the pinned-date rerun leaf
+# ---------------------------------------------------------------------------
+
+
+def test_every_concrete_leaf_carries_its_own_decorator() -> None:
+    """``@worknodehelper`` captures ``run``/``_run`` off the class it decorates.
+
+    A leaf that inherited a decorated ``run`` would execute the *base's* ``_run``, so
+    the decorator is applied to each leaf and never to the shared implementation.
+    """
+    from amberstudio.worknodes import BaseFunnelWorkNode
+
+    assert BaseScopeS3AnalysisBackup.run is BaseFunnelWorkNode.run
+    for leaf in (ScopeS3AnalysisBackup, ScopeRerunS3AnalysisBackup):
+        assert leaf.run is not BaseFunnelWorkNode.run
+        assert "run" in vars(leaf), f"{leaf.__name__} must carry its own decorated run"
+
+
+def test_both_leaves_share_the_one_implementation() -> None:
+    assert ScopeS3AnalysisBackup.__bases__ == (BaseScopeS3AnalysisBackup,)
+    assert ScopeRerunS3AnalysisBackup.__bases__ == (BaseScopeS3AnalysisBackup,)
+
+
+def test_the_live_leaf_is_unchanged_by_the_split(tmp_path: Path) -> None:
+    """The split must not move any behaviour off ``ScopeS3AnalysisBackup``."""
+    node = _build_node(tmp_path / "work")
+    assert node.exclude_suffixes == DEFAULT_EXCLUDE_SUFFIXES
+    assert node.artifact_types == DEFAULT_ANALYSIS_ARTIFACT_TYPES
+
+
+def _build_rerun_node(work_dir: Path, **kwargs: Any) -> Any:
+    node = ScopeRerunS3AnalysisBackup(
+        _S3_NODE_ID,
+        s3_url=_S3_URL,
+        unique_hash=_UNIQUE_HASH,
+        logger=False,
+        **kwargs,
+    )
+    node.work_dir = work_dir
+    node._s3_mover = _FakeMover()
+    node.set_creation_script(script_path=None, script_name="scopererun.py", script_text="# rerun\n")
+    return node
+
+
+def test_the_rerun_leaf_pins_the_backup_date(tmp_path: Path) -> None:
+    """Half-pinning is worse than not pinning.
+
+    ``<sys>-<hash>-<today>`` against a backup group of ``<sys>-<hash>-<then>`` shares
+    the hash but is a different group, so any consumer keying on the whole group
+    string breaks.
+    """
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    node = _build_rerun_node(work_dir, date_str="2026-06-30")
+    csv_path = _write(tmp_path / f"{ProteinLigandHBondCSVFile.prefix}_sys.csv", "frame,value\n0,1\n")
+    node.input_artifacts = {_NODE_ID: ArtifactContainer(_NODE_ID, [ProteinLigandHBondCSVFile(csv_path)])}
+
+    node._run(cwd=tmp_path, sysname=_SYSNAME)
+
+    group = f"{_SYSNAME}-{_UNIQUE_HASH}-2026-06-30"
+    assert all(remote.startswith(f"s3://{_BUCKET}/{_PREFIX}/{group}/") for _local, remote in node._s3_mover.calls)
+    assert f"{_NODE_ID}-{group}" in node.last_backup_names
+
+
+def test_the_rerun_leaf_falls_back_to_today_when_unpinned(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    node = _build_rerun_node(tmp_path / "work")
+    assert node.date_str is None
+    assert node._current_date_str() == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def test_the_key_grammar_is_byte_identical_across_the_two_leaves(tmp_path: Path) -> None:
+    """``_build_backup_name`` / ``_build_system_backup_name`` are deliberately not
+    overridden -- they are called with every argument explicit, so leaving them alone
+    is what keeps a rerun's keys equal to a live run's."""
+    live = _build_node(tmp_path / "live")
+    rerun = _build_rerun_node(tmp_path / "rerun", date_str=_DATE)
+    assert live._build_backup_name(_SYSNAME, _NODE_ID, _UNIQUE_HASH, _DATE) == rerun._build_backup_name(
+        _SYSNAME, _NODE_ID, _UNIQUE_HASH, _DATE
+    )
+    assert live._build_system_backup_name(_SYSNAME, _UNIQUE_HASH, _DATE) == rerun._build_system_backup_name(
+        _SYSNAME, _UNIQUE_HASH, _DATE
+    )
+
+
+def test_the_pinned_date_is_a_plain_string_so_the_node_stays_picklable(tmp_path: Path) -> None:
+    """The regression guard against "simplify" ``date_str`` back into a callable.
+
+    ``BaseS3Backup.__getstate__`` copies ``self.__dict__`` verbatim, so a lambda here
+    -- which works fine in a test that never pickles -- raises at the first checkpoint
+    write, at the end of a long free-energy run.
+    """
+    import pickle
+
+    node = ScopeRerunS3AnalysisBackup(_S3_NODE_ID, s3_url=_S3_URL, logger=False, date_str=_DATE)
+    assert isinstance(node.date_str, str)
+    assert not callable(node.date_str)
+    restored = pickle.loads(pickle.dumps(node))
+    assert restored.date_str == _DATE
+    assert restored._current_date_str() == _DATE
+
+
+def test_the_unique_hash_survives_pipeline_attachment(tmp_path: Path) -> None:
+    """``_run`` only generates a hash on the ``is None`` branch (K8)."""
+    node = _build_rerun_node(tmp_path / "work", date_str=_DATE)
+    node.runhash = "ffffffff"
+    csv_path = _write(tmp_path / f"{ProteinLigandHBondCSVFile.prefix}_sys.csv", "frame,value\n0,1\n")
+    node.input_artifacts = {_NODE_ID: ArtifactContainer(_NODE_ID, [ProteinLigandHBondCSVFile(csv_path)])}
+    node._run(cwd=tmp_path, sysname=_SYSNAME)
+    assert node.unique_hash == _UNIQUE_HASH
+    assert all(f"-{_UNIQUE_HASH}-" in remote for _local, remote in node._s3_mover.calls)
+
+
+def test_build_s3_analysis_node_selects_the_leaf(tmp_path: Path) -> None:
+    assert build_s3_analysis_node(None, wnid="x", flow_name="f") is None
+    default = build_s3_analysis_node(_S3_URL, wnid="x", flow_name="f", logger=False)
+    assert type(default) is ScopeS3AnalysisBackup
+    rerun = build_s3_analysis_node(
+        _S3_URL,
+        wnid="x",
+        flow_name="f",
+        node_cls=ScopeRerunS3AnalysisBackup,
+        date_str=_DATE,
+        unique_hash=_UNIQUE_HASH,
+        logger=False,
+    )
+    assert type(rerun) is ScopeRerunS3AnalysisBackup
+    assert rerun._current_date_str() == _DATE
+    assert rerun.unique_hash == _UNIQUE_HASH

@@ -220,3 +220,61 @@ def test_builder_uses_the_default_allow_list_and_exclude_suffixes() -> None:
     # Derived, not a magic number: adding an analysis artifact widens the
     # allow-list, and this assertion is about the builder passing it through.
     assert tuple(node.artifact_types) == DEFAULT_ANALYSIS_ARTIFACT_TYPES
+
+
+# ---------------------------------------------------------------------------
+# s3_analysis_kwargs (the seam a re-analysis run publishes through)
+# ---------------------------------------------------------------------------
+
+
+def test_inject_forwards_s3_analysis_kwargs_to_the_builder() -> None:
+    """Before this existed, ``inject_analysis`` passed exactly four arguments through,
+    so nothing outside could pin the published group name to a source backup's."""
+    from amberscope.worknodes.s3analysis import ScopeRerunS3AnalysisBackup
+
+    flow = _abfe_flow("injs3kwargs")
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.rmsd(),
+        states=("first",),
+        s3_analysis_url=_S3_URL,
+        s3_mover=_FakeMover(),
+        s3_analysis_kwargs={
+            "node_cls": ScopeRerunS3AnalysisBackup,
+            "unique_hash": "a1b2c3d4",
+            "date_str": "2026-06-30",
+        },
+    )
+
+    funnel = result.s3_analysis_node
+    assert type(funnel) is ScopeRerunS3AnalysisBackup
+    assert funnel.unique_hash == "a1b2c3d4"
+    assert funnel._current_date_str() == "2026-06-30"
+    # Everything else about the wiring is unchanged.
+    assert funnel.id == "scope_s3_analysis"
+    assert list(flow.dag.successors(funnel)) == []
+
+
+def test_s3_analysis_kwargs_is_ignored_without_a_url() -> None:
+    flow = _abfe_flow("injs3kwargsnourl")
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.rmsd(),
+        states=("first",),
+        s3_analysis_kwargs={"date_str": "2026-06-30"},
+    )
+    assert result.s3_analysis_node is None
+
+
+def test_the_default_wiring_is_untouched_by_the_new_parameter() -> None:
+    """``s3_analysis_kwargs=None`` must build exactly what it built before."""
+    flow = _abfe_flow("injs3default")
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.rmsd(),
+        states=("first",),
+        s3_analysis_url=_S3_URL,
+        s3_mover=_FakeMover(),
+        s3_analysis_kwargs=None,
+    )
+    assert type(result.s3_analysis_node) is ScopeS3AnalysisBackup

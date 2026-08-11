@@ -10,7 +10,16 @@ It subclasses ``BaseS3Backup``, **not** the concrete ``S3Backup``: ``WorkNodeReg
 rejects inheriting from a concrete WorkNode ("Concrete WorkNodes are leaves"), and
 ``BaseS3Backup`` is the extension point amberstudio exposes for exactly this.  Because that
 base is undecorated -- ``@worknodehelper`` captures ``run``/``_run`` off the class it
-decorates -- this class applies the decorator itself, via :func:`_worknode`.
+decorates -- every concrete class here applies the decorator itself, via :func:`_worknode`.
+
+The same rule forces a second level of the same shape in this module:
+
+* :class:`BaseScopeS3AnalysisBackup` -- undecorated, holds the implementation.
+* :class:`ScopeS3AnalysisBackup` -- the leaf a live run uses.  Unchanged name and behaviour.
+* :class:`ScopeRerunS3AnalysisBackup` -- the leaf a re-analysis uses, which pins the
+  backup **date** so its S3 keys land in the source run's group.
+
+``@_worknode`` is applied to each leaf and is never inherited.
 
 The class name is deliberately **new**.  ``WorkNodeRegistryMeta`` raises on a
 duplicate class name, so re-declaring ``S3Backup`` here would crash at import for
@@ -129,7 +138,9 @@ def _worknode(cls: type) -> type:
 
 
 __all__ = (
+    "BaseScopeS3AnalysisBackup",
     "ScopeS3AnalysisBackup",
+    "ScopeRerunS3AnalysisBackup",
     "DEFAULT_ANALYSIS_ARTIFACT_TYPES",
     "DEFAULT_EXCLUDE_SUFFIXES",
     "HAS_S3_SUPPORT",
@@ -211,9 +222,20 @@ def _require_scope_s3_support(node_logger: Optional[logging.Logger] = None) -> N
     _require_s3_support(node_logger)
 
 
-@_worknode
-class ScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
+class BaseScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
     """Upload analysis outputs to S3 while never uploading trajectories.
+
+    This class holds the whole implementation and is **undecorated**, exactly as
+    ``BaseS3Backup`` is upstream: ``@worknodehelper`` captures ``run``/``_run`` off
+    the class it decorates, and ``WorkNodeRegistryMeta`` refuses to let a WorkNode
+    inherit from a *concrete* one ("Concrete WorkNodes are leaves").  So every
+    concrete leaf below applies :func:`_worknode` itself, and none of them inherits
+    it.  Do not "tidy" the duplicated decorators away.
+
+    The split exists because a re-analysis run has to pin the backup **date** as well
+    as the hash, and ``BaseS3Backup._current_date_str`` is a ``@staticmethod``.
+    Overriding it needs a subclass; a subclass of a decorated leaf is rejected; hence
+    a ``Base*`` in the middle.  See :class:`ScopeRerunS3AnalysisBackup`.
 
     Parameters
     ----------
@@ -328,12 +350,102 @@ class ScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
         return found
 
 
+@_worknode
+class ScopeS3AnalysisBackup(BaseScopeS3AnalysisBackup):  # type: ignore[misc]
+    """The analysis uploader a live run uses.  Unchanged name and behaviour.
+
+    A concrete leaf: everything it does lives on
+    :class:`BaseScopeS3AnalysisBackup`, which is the class to subclass.
+    """
+
+
+@_worknode
+class ScopeRerunS3AnalysisBackup(BaseScopeS3AnalysisBackup):  # type: ignore[misc]
+    """:class:`ScopeS3AnalysisBackup` with the backup date pinned to the source run.
+
+    A re-analysis publishes into the same key grammar a live run writes, so a
+    downstream reader cannot tell the difference.  That grammar is
+    ``<sysname>-<hash>-<date>/``, and all three components have to be pinned for the
+    group name to match:
+
+    * ``sysname`` -- reproduced by naming the staged system directory after it.
+    * ``hash`` -- already pinnable from outside, via ``BaseS3Backup(unique_hash=…)``.
+      ``_run`` only overwrites it on the ``is None`` branch, so it survives pipeline
+      attachment.
+    * ``date`` -- **not** pinnable from outside, because ``_current_date_str`` is a
+      ``@staticmethod``.  Hence this class.
+
+    Half-pinning is worse than not pinning: ``jmc28-a1b2c3d4-<today>`` against a
+    backup group of ``jmc28-a1b2c3d4-<then>`` shares the hash but is a *different*
+    group, so any consumer keying on the whole group string breaks.  Reruns are
+    distinguished through channels that are not the key grammar -- a ``rerun/``
+    sub-prefix and S3 object metadata.
+
+    ``_build_backup_name`` / ``_build_system_backup_name`` are deliberately **not**
+    overridden.  They are called with every argument explicit, so leaving them
+    untouched is what keeps the produced keys byte-identical to a live run's.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    *args
+        Forwarded to :class:`BaseScopeS3AnalysisBackup`.
+    date_str : str, optional
+        ``YYYY-MM-DD`` to stamp into every key.  ``None`` falls back to today, which
+        makes the class behave exactly like :class:`ScopeS3AnalysisBackup`.
+    **kwargs
+        Forwarded to :class:`BaseScopeS3AnalysisBackup`.
+
+    Notes
+    -----
+    ``date_str`` is a **plain string**, never a callable.  ``BaseS3Backup.__getstate__``
+    copies ``self.__dict__`` verbatim, so stashing a ``lambda`` here -- the trick that
+    works in a test that never pickles -- breaks the very first checkpoint write with
+    a ``PicklingError``, at the end of a long free-energy run.  Regression test:
+    ``tests/worknodes/test_s3analysis.py``.
+
+    Examples
+    --------
+    >>> node = ScopeRerunS3AnalysisBackup(  # doctest: +SKIP
+    ...     "scope_s3_analysis",
+    ...     s3_url="s3://bucket/analysis/rerun",
+    ...     unique_hash="a1b2c3d4",
+    ...     date_str="2026-06-30",
+    ... )
+    >>> node._current_date_str()  # doctest: +SKIP
+    '2026-06-30'
+    """
+
+    def __init__(
+        self,
+        wnid: str,
+        *args: Any,
+        date_str: Optional[str] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(wnid, *args, **kwargs)
+        self.date_str: Optional[str] = date_str
+
+    def _current_date_str(self) -> str:  # type: ignore[override]
+        """Return the pinned date, or today's when none was pinned.
+
+        Overrides a ``@staticmethod`` with an instance method.  That is legal --
+        ``_run`` calls it as ``self._current_date_str()`` -- and it is the entire
+        reason this class exists.
+        """
+        if self.date_str:
+            return self.date_str
+        return BaseScopeS3AnalysisBackup._current_date_str()
+
+
 def build_s3_analysis_node(
     s3_analysis_url: Optional[str],
     *,
     wnid: str,
     flow_name: str,
     s3_mover: Optional[Any] = None,
+    node_cls: Optional[type] = None,
     **kwargs: Any,
 ) -> Any:
     """Build the shared analysis-upload funnel, or ``None`` when no URL was given.
@@ -355,12 +467,16 @@ def build_s3_analysis_node(
         Pre-built mover injected onto the node instead of constructing a real
         ``S3Mover`` on first upload.  This is amberscope's house style for keeping
         S3 out of the default test suite.
+    node_cls : type, optional
+        Which concrete leaf to build.  Defaults to :class:`ScopeS3AnalysisBackup`.
+        A re-analysis run passes :class:`ScopeRerunS3AnalysisBackup` here, so it
+        selects the pinned-date class without duplicating the boto3 guard above.
     **kwargs
-        Forwarded to :class:`ScopeS3AnalysisBackup`.
+        Forwarded to ``node_cls``.
 
     Returns
     -------
-    ScopeS3AnalysisBackup or None
+    BaseScopeS3AnalysisBackup or None
 
     Raises
     ------
@@ -373,7 +489,8 @@ def build_s3_analysis_node(
         raise ImportError(
             f"ScopeS3AnalysisBackup required for {flow_name}. Install the dependency: pip install amberscope[aws]"
         )
-    node = ScopeS3AnalysisBackup(wnid, s3_url=s3_analysis_url, **kwargs)
+    resolved_cls = node_cls if node_cls is not None else ScopeS3AnalysisBackup
+    node = resolved_cls(wnid, s3_url=s3_analysis_url, **kwargs)
     if s3_mover is not None:
         node._s3_mover = s3_mover
     return node

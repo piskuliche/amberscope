@@ -442,3 +442,23 @@ def test_output_path_rejects_an_unsafe_sysname(tmp_path: Path) -> None:
     for bad in ("../escape", "a/b", "with space", ""):
         with pytest.raises(ValueError, match="sysname must match"):
             _output_path(tmp_path, ScopeREMOccupancyCSV, bad)
+
+
+def test_output_path_accepts_an_rbfe_edge_sysname(tmp_path: Path) -> None:
+    """An edge system directory is named ``src~dst``, and that name reaches every REM node.
+
+    Regression test: while ``~`` was excluded from ``_SAFE_SYSNAME`` this raised, which meant
+    ``AnalysisSpec.rem()`` could not run on *any* RBFE or CBFE production run -- amberstudio
+    ships three such fixtures (``tests/data/rbfetyk2/ejm31~jmc27`` and friends), and a
+    ``scopererun`` re-analysis pins the original system name verbatim, so it cannot dodge it.
+    """
+    from amberstudio.systems import EDGE_SEPARATOR
+
+    from amberscope.worknodes.rem import _output_path
+
+    sysname = f"ejm31{EDGE_SEPARATOR}jmc27"
+    path = _output_path(tmp_path, ScopeREMOccupancyCSV, sysname)
+
+    assert path.name == f"{ScopeREMOccupancyCSV.prefix}_{sysname}{ScopeREMOccupancyCSV.suffix}"
+    # The separator guard still holds: '~' is safe, '/' is what could escape work_dir.
+    assert path.parent == tmp_path
