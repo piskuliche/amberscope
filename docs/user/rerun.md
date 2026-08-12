@@ -108,6 +108,7 @@ scopererun s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11 \
 - `-v` / `-vv`
   - INFO / DEBUG logging.
 
+(dual-topology-edges-rbfe-and-cbfe)=
 ## Dual-topology edges (RBFE and CBFE)
 
 An RBFE edge carries two transforming ligands in one trajectory. There is **no default** for this —
