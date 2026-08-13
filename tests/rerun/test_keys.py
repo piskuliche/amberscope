@@ -118,6 +118,20 @@ def test_convention_b_node_ids(node_id: str, trial: int, leg: str, role: str) ->
         ("endpoint_complexfilter_t2_abfernaion", 2, "complex", ROLE_ENDPOINT, "abfernaion"),
         ("filterout_binder_src_trajs_backup_t1_cbfe", 1, "binder_src", ROLE_BULK, "cbfe"),
         ("filter_binder_dst_rst7_backup_t1_cbfe", 1, "binder_dst", ROLE_RESTART, "cbfe"),
+        (
+            "filter_binder_src_shifted_rst7_backup_t1_cbfeoptproduction",
+            1,
+            "binder_src",
+            ROLE_RESTART,
+            "cbfeoptproduction",
+        ),
+        (
+            "filter_complex_shifted_rst7_backup_t1_cbfeoptproduction",
+            1,
+            "complex",
+            ROLE_RESTART,
+            "cbfeoptproduction",
+        ),
     ],
 )
 def test_convention_a_node_ids(node_id: str, trial: int, leg: str, role: str, flow: str) -> None:

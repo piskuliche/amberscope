@@ -23,7 +23,7 @@ Two things make this harder than it looks.
    ``BaseS3Backup.__init__`` accepts a caller-supplied ``unique_hash``, so the
    8-hex-character shape is a default, not a guarantee.
 
-2. **The six producer flows use two different node-id conventions.**  See
+2. **The seven producer flows use two different node-id conventions.**  See
    :data:`CONVENTION_B_RE` and :data:`CONVENTION_A_RE`.  In convention A the leg
    must be *enumerated*, never ``\\w+``: ``endpoint_binder_srcfilter_t0_cbfe`` is
    a real node id (``amberstudio/src/amberstudio/flows/cbfeproduction.py:517``) --
@@ -75,7 +75,7 @@ class UnknownBackupLayoutError(ValueError):
 
     Raised only on the ``strict_layout=True`` path.  The message names every
     offending directory and restates both conventions, because the realistic
-    cause is a seventh producer flow whose backup node ids were never added here
+    cause is an eighth producer flow whose backup node ids were never added here
     -- and silently dropping its trials would produce an analysis that *looks*
     complete.
     """
@@ -86,7 +86,7 @@ class UnknownBackupLayoutError(ValueError):
 #: ``BaseS3Backup`` accepts a caller-supplied ``unique_hash``.
 RUN_GROUP_RE = re.compile(r"^(?P<sysname>.+)-(?P<hash>[^-]+)-(?P<date>\d{4}-\d{2}-\d{2})$")
 
-#: Every leg name the six production flows use.  ``binder_src`` / ``binder_dst`` come
+#: Every leg name the seven production flows use.  ``binder_src`` / ``binder_dst`` come
 #: from ``FlowCBFEProduction``'s two solvated-binder legs.
 LEGS: tuple[str, ...] = ("complex", "binder", "binder_src", "binder_dst")
 
@@ -116,13 +116,24 @@ ROLES: tuple[str, ...] = (ROLE_BULK, ROLE_ENDPOINT, ROLE_RESTART)
 CONVENTION_B = "B"
 CONVENTION_B_RE = re.compile(r"^t(?P<trial>\d+)_(?P<leg>complex|binder)(?:_(?P<role>equil2_rst7|shifted_rst7|trajs))?$")
 
-#: ``abfernaion`` (complex only) and ``cbfeproduction`` (which adds ``binder_src`` /
-#: ``binder_dst``).  The flow name is present in the node id, which is what makes the
-#: MD node id reconstructible without reading the captured script.
+#: ``abfernaion`` (complex only), ``cbfeproduction`` (which adds ``binder_src`` /
+#: ``binder_dst``) and ``cbfeoptproduction`` (which additionally backs up the shifted
+#: restarts its ``LambdaAnhilationShift`` produces).  The flow name is present in the node
+#: id, which is what makes the MD node id reconstructible without reading the captured
+#: script.
+#:
+#: The ``_shifted_rst7_backup`` alternative must come **before** the plain
+#: ``_rst7_backup`` one: the leg alternation is not anchored on its right, so
+#: ``filter_binder_src_shifted_rst7_backup_t1_x`` would otherwise have to be rejected by
+#: backtracking rather than matched by the more specific branch.  Both map to
+#: :data:`ROLE_RESTART`; two restart nodes per ``(trial, leg)`` is already the norm --
+#: convention B does the same for ``equil2_rst7`` / ``shifted_rst7`` -- and
+#: :class:`NodeKey` retains the full ``node_id``, so they do not collide.
 CONVENTION_A = "A"
 CONVENTION_A_RE = re.compile(
     r"^(?:"
     rf"filterout_(?P<leg_bulk>{_LEG_ALT})_trajs_backup"
+    rf"|filter_(?P<leg_shifted>{_LEG_ALT})_shifted_rst7_backup"
     rf"|filter_(?P<leg_rst7>{_LEG_ALT})_rst7_backup"
     rf"|endpoint_(?P<leg_endpoint>{_LEG_ALT})filter"
     r")_t(?P<trial>\d+)_(?P<flow>.+)$"
@@ -138,7 +149,7 @@ CONVENTIONS_HELP = (
     "Recognized backup node-id conventions:\n"
     "  B (abfeproduction, rbfeproduction, abfeoptproduction, rbfeoptproduction):\n"
     f"    {CONVENTION_B_RE.pattern}\n"
-    "  A (abfernaion, cbfeproduction):\n"
+    "  A (abfernaion, cbfeproduction, cbfeoptproduction):\n"
     f"    {CONVENTION_A_RE.pattern}\n"
     f"  Ignored, by design: node ids starting with {IGNORED_NODE_PREFIXES}."
 )
@@ -146,6 +157,7 @@ CONVENTIONS_HELP = (
 #: Convention-A node-id shape -> role.
 _A_ROLE_BY_GROUP = {
     "leg_bulk": ROLE_BULK,
+    "leg_shifted": ROLE_RESTART,
     "leg_rst7": ROLE_RESTART,
     "leg_endpoint": ROLE_ENDPOINT,
 }
