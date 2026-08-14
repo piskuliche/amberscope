@@ -11,7 +11,9 @@ import pytest
 from amberscope.injection.inject import dual_topology_ligands
 from amberscope.injection.spec import AnalysisSpec, LigandTarget
 from amberscope.rerun import runner as rr
+from amberscope.rerun.fetch import IncompleteDownloadError
 from amberscope.rerun.keys import UnknownBackupLayoutError
+from amberscope.rerun.ligands import check_leg_ligand_scope
 from amberscope.rerun.stage import TRIALS_DIRNAME
 from amberscope.worknodes.s3analysis import ScopeRerunS3AnalysisBackup
 
@@ -43,8 +45,10 @@ SPEC = AnalysisSpec.rmsd()
 class _RecordingMover(FakeS3Mover):
     """A backup mover that also records uploads."""
 
-    def __init__(self, root: Path) -> None:
-        super().__init__(root)
+    def __init__(self, root: Path, **kwargs: Any) -> None:
+        # `**kwargs` forwards FakeS3Mover's `drop=`/`truncate=` so a recording mover can
+        # also simulate a download failure -- needed to exercise keep-going on CBFE.
+        super().__init__(root, **kwargs)
         self.uploads: list[tuple[Any, str]] = []
 
     def upload(self, local_path: Any, remote_path: str, logger: Any = None, **kwargs: Any) -> None:
@@ -790,3 +794,435 @@ def test_dual_topology_ligands_on_the_edge_backup_satisfies_the_guard(tmp_path: 
         ligands=dual_topology_ligands(),
     )
     assert runner.plan()  # does not raise
+
+
+# ---------------------------------------------------------------------------
+# Campaign sweep: ligand-coherent leg partitioning
+# (amberscope_plans/scopererun-campaign-sweep-26-08-14.md)
+# ---------------------------------------------------------------------------
+
+CBFE_LEGS = ["complex", "binder_src", "binder_dst"]
+DUAL_LIGANDS = dual_topology_ligands()
+# A per-ligand factory, so the split is load-bearing: with a pooling-only spec
+# nothing downstream would distinguish a partitioned run from an unpartitioned one.
+CBFE_SPEC = AnalysisSpec.ligand_rmsd()
+
+
+def _cbfe_runner(cbfe_backup_root: Path, tmp_path: Path, **kwargs: Any) -> rr.S3BackupAnalysisRunner:
+    mover = kwargs.pop("s3_mover", None) or _RecordingMover(cbfe_backup_root)
+    kwargs.setdefault("legs", CBFE_LEGS)
+    kwargs.setdefault("ligands", DUAL_LIGANDS)
+    return rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=kwargs.pop("spec", CBFE_SPEC),
+        s3_client=FakeS3Client(cbfe_backup_root),
+        s3_mover=mover,
+        **kwargs,
+    )
+
+
+def test_a_mixed_selection_splits_into_three_ligand_coherent_units(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path)
+    units = runner.units()
+    assert [u.key for u in units] == [
+        GROUP_NAME,
+        f"{GROUP_NAME}_binder_src",
+        f"{GROUP_NAME}_binder_dst",
+    ]
+    assert [u.split for u in units] == [True, True, True]
+    assert [u.partition.legs for u in units] == [("complex",), ("binder_src",), ("binder_dst",)]
+    assert [u.subdir for u in units] == ["complex", "binder_src", "binder_dst"]
+
+
+def test_auto_legs_is_on_by_default(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    assert _cbfe_runner(cbfe_backup_root, tmp_path).auto_legs is True
+
+
+def test_a_selection_restricted_to_one_single_ligand_leg_still_carries_its_suffix(
+    cbfe_backup_root: Path, tmp_path: Path
+) -> None:
+    """``--leg binder_src --dual-topology`` was refused outright before ``auto_legs``.
+    It now yields exactly ONE partition that nonetheless carries a non-empty suffix, so
+    ``split`` is False (no staging subdirectory is needed -- there are no siblings to
+    disambiguate) while the publish destination still moves to ``rerun_binder_src``.
+
+    Pinning it because the two halves disagree by design: reading ``split`` alone would
+    say "unpartitioned", and a future simplification that gated the suffix on ``split``
+    would silently republish this run over a live ``rerun/`` prefix.
+    """
+    runner = _cbfe_runner(
+        cbfe_backup_root,
+        tmp_path,
+        legs=["binder_src"],
+        s3_analysis_url="s3://bucket/analysis",
+    )
+    (unit,) = runner.units()
+    assert unit.split is False
+    assert unit.subdir is None
+    assert unit.partition.suffix == "_binder_src"
+    assert [ligand.label for ligand in unit.partition.ligands] == ["lig1"]
+    assert runner._resolve_analysis_url(unit.partition.suffix) == "s3://bucket/analysis/rerun_binder_src"
+
+
+def test_one_edge_split_into_three_legs_stays_fail_fast(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    """``keep_going=None`` counts RUN GROUPS, not units.
+
+    Auto-partitioning turns one edge into three units, so counting units would flip a
+    deliberately narrowed single-edge run into keep-going and swallow a failed leg onto
+    ``failures`` -- where a library caller that never inspects it sees a normal return
+    with a third of the analysis quietly missing.
+    """
+    runner = _cbfe_runner(
+        cbfe_backup_root,
+        tmp_path,
+        s3_mover=_RecordingMover(cbfe_backup_root, drop=(GROUP_NAME,)),
+    )
+    assert len(runner.units()) == 3, "precondition: this really is a multi-unit, single-group run"
+    assert runner.keep_going is None
+    with pytest.raises(IncompleteDownloadError):
+        runner.analyze()
+    assert runner.failures == []
+
+
+def test_an_unsplit_run_group_produces_one_unit_whose_key_is_the_group_name(backup_root: Path, tmp_path: Path) -> None:
+    """The non-CBFE case: no leg in :data:`~amberscope.rerun.ligands.SINGLE_LIGAND_LEGS`
+    is selected, so ``units()`` degenerates to exactly one unit, and its key and
+    ``subdir`` reproduce a pre-partitioning run's identity exactly."""
+    runner = _runner(backup_root, tmp_path)
+    (unit,) = runner.units()
+    assert unit.key == GROUP_NAME
+    assert unit.split is False
+    assert unit.subdir is None
+
+
+def test_each_unit_stages_into_its_own_cwd(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path)
+    staged = runner.fetch()
+    cwds = {key: run.cwd for key, run in staged.items()}
+    assert len(set(cwds.values())) == 3, "every unit must occupy a distinct Pipeline.cwd"
+    assert cwds[GROUP_NAME].name == "complex"
+    assert cwds[f"{GROUP_NAME}_binder_src"].name == "binder_src"
+    assert cwds[f"{GROUP_NAME}_binder_dst"].name == "binder_dst"
+    # All three partitions still live under the same run-group directory.
+    assert len({cwd.parent for cwd in cwds.values()}) == 1
+
+
+def test_partitions_plan_disjoint_objects(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    """No backup object is ever planned into two partitions, even though every
+    partition is derived from the same run group's node listing."""
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path)
+    plans = runner.plan()
+    assert len(plans) == 3
+
+    claimed: dict[str, str] = {}
+    for unit_key, plan in plans.items():
+        assert plan, f"{unit_key} planned no objects at all"
+        for item in plan:
+            assert item.key not in claimed, f"{item.key} planned by both {claimed[item.key]!r} and {unit_key!r}"
+            claimed[item.key] = unit_key
+
+
+def test_the_subprefix_gains_each_partitions_suffix(
+    cbfe_backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL)
+    results = {r.unit_key: r for r in runner.analyze()}
+    assert results[GROUP_NAME].analysis_url == f"{ANALYSIS_URL}/rerun"
+    assert results[f"{GROUP_NAME}_binder_src"].analysis_url == f"{ANALYSIS_URL}/rerun_binder_src"
+    assert results[f"{GROUP_NAME}_binder_dst"].analysis_url == f"{ANALYSIS_URL}/rerun_binder_dst"
+
+
+def test_positional_ligand_assignment_reaches_the_published_node_ids(
+    cbfe_backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    """``binder_src`` gets ``dual_topology_ligands()[0]`` (``lig1``), ``binder_dst``
+    gets ``[1]`` (``lig2``) -- proven through the actually-injected node ids, not
+    just the ``LegPartition`` object the partitioner returned."""
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path)
+    results = {r.unit_key: r for r in runner.analyze()}
+    src_ids = results[f"{GROUP_NAME}_binder_src"].node_ids
+    dst_ids = results[f"{GROUP_NAME}_binder_dst"].node_ids
+    assert any(nid.endswith("_lig1") for nid in src_ids)
+    assert not any(nid.endswith("_lig2") for nid in src_ids)
+    assert any(nid.endswith("_lig2") for nid in dst_ids)
+    assert not any(nid.endswith("_lig1") for nid in dst_ids)
+
+
+def test_no_rerun_subprefix_with_a_split_group_and_a_destination_is_refused(
+    cbfe_backup_root: Path, tmp_path: Path
+) -> None:
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, rerun_subprefix=None)
+    with pytest.raises(ValueError) as excinfo:
+        runner.plan()
+    message = str(excinfo.value)
+    assert "rerun sub-prefix was disabled" in message
+    assert "--no-rerun-subprefix" in message
+    assert "--leg" in message
+
+
+def test_no_rerun_subprefix_with_a_split_group_and_no_destination_is_fine(
+    cbfe_backup_root: Path, tmp_path: Path
+) -> None:
+    """Silent in the absence of a destination: with no ``s3_analysis_url`` the
+    sub-prefix is never composed at all, so there is nothing to collide."""
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, rerun_subprefix=None)
+    assert runner.plan()  # does not raise
+
+
+def test_auto_legs_false_restores_guard_as_original_message_verbatim(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as expected:
+        check_leg_ligand_scope({"complex", "binder_src", "binder_dst"}, DUAL_LIGANDS)
+
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, auto_legs=False)
+    with pytest.raises(ValueError) as actual:
+        runner.plan()
+    assert str(actual.value) == str(expected.value)
+
+
+def test_auto_legs_false_never_reaches_the_partitioner(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    """``--no-auto-legs`` is a hard wall, not a partitioner that happens to return
+    one partition: ``plan()``/``units()`` must never succeed once guard A refuses."""
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, auto_legs=False)
+    with pytest.raises(ValueError):
+        runner.units()
+    assert runner._units is None
+
+
+# ---------------------------------------------------------------------------
+# --max-total-bytes
+# ---------------------------------------------------------------------------
+
+
+def test_max_total_bytes_defaults_to_50_gib() -> None:
+    assert rr.DEFAULT_MAX_TOTAL_BYTES == 50 * 1024**3
+
+
+def test_the_byte_cap_aborts_naming_the_number_and_the_flag(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, max_total_bytes=1)
+    with pytest.raises(rr.RerunTooLargeError) as excinfo:
+        runner.plan()
+    message = str(excinfo.value)
+    assert "--max-total-bytes 1" in message
+    assert rr.human_bytes(1) in message
+
+
+def test_the_byte_cap_fires_on_a_dry_run_before_anything_downloads(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    mover = FakeS3Mover(cbfe_backup_root)
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, max_total_bytes=1, s3_mover=mover, dry_run=True)
+    with pytest.raises(rr.RerunTooLargeError):
+        runner.run()
+    assert mover.calls == []
+
+
+def test_max_total_bytes_none_removes_the_cap(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, max_total_bytes=None)
+    assert runner.plan()  # does not raise regardless of size
+
+
+def test_a_generous_cap_is_not_tripped(cbfe_backup_root: Path, tmp_path: Path) -> None:
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path, max_total_bytes=rr.DEFAULT_MAX_TOTAL_BYTES)
+    assert runner.plan()
+
+
+# ---------------------------------------------------------------------------
+# --keep-going / --fail-fast
+# ---------------------------------------------------------------------------
+
+_GOOD_GROUP = f"{SYSNAME}-aaaaaaaa-2026-06-30"
+_BAD_GROUP = f"{SYSNAME}-bbbbbbbb-2026-06-30"
+
+
+def _two_groups_one_broken(tmp_path: Path, source_files: Path) -> tuple[Path, FakeS3Mover]:
+    """Two plain (non-CBFE) run groups; ``_BAD_GROUP``'s objects are never
+    delivered, so its download always ends in
+    :class:`~amberscope.rerun.fetch.IncompleteDownloadError`."""
+    root = tmp_path / "bucket"
+    build_backup_tree(root, source_files, group_name=_GOOD_GROUP, trials=(0,))
+    build_backup_tree(root, source_files, group_name=_BAD_GROUP, trials=(0,))
+    return root, FakeS3Mover(root, drop=(_BAD_GROUP,))
+
+
+def test_keep_going_collects_the_failure_and_still_returns_the_good_unit(
+    tmp_path: Path, source_files: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    root, mover = _two_groups_one_broken(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        s3_client=FakeS3Client(root),
+        s3_mover=mover,
+    )
+    results = runner.analyze()
+    assert [r.group_name for r in results] == [_GOOD_GROUP]
+    assert len(fake_pipeline.instances) == 1
+    assert [f.group_name for f in runner.failures] == [_BAD_GROUP]
+    assert [f.unit for f in runner.failures] == [_BAD_GROUP]
+    assert "IncompleteDownloadError" in runner.failures[0].error
+
+
+def test_multi_group_keep_going_is_the_default(
+    tmp_path: Path, source_files: Path, fake_pipeline: type[_FakePipeline], caplog: pytest.LogCaptureFixture
+) -> None:
+    """``keep_going=None`` (never set explicitly) resolves to ``True`` once there is
+    more than one unit -- proven by the fact that this run does *not* raise even
+    though nothing here passes ``keep_going`` at all."""
+    root, mover = _two_groups_one_broken(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        s3_client=FakeS3Client(root),
+        s3_mover=mover,
+    )
+    assert runner.keep_going is None
+    with caplog.at_level(logging.ERROR, logger="amberscope.rerun.runner"):
+        runner.analyze()
+    assert any("1 of 2 group/partition unit(s) failed" in record.message for record in caplog.records)
+
+
+def test_fail_fast_re_raises_instead_of_collecting(
+    tmp_path: Path, source_files: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    root, mover = _two_groups_one_broken(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        s3_client=FakeS3Client(root),
+        s3_mover=mover,
+        keep_going=False,
+    )
+    with pytest.raises(IncompleteDownloadError):
+        runner.analyze()
+    assert runner.failures == []
+
+
+def test_a_single_failing_unit_defaults_to_fail_fast(tmp_path: Path, source_files: Path) -> None:
+    """The other half of the ``keep_going=None`` default: exactly one unit resolves
+    to fail-fast, which is what a user debugging one edge wants."""
+    root = tmp_path / "bucket"
+    build_backup_tree(root, source_files, group_name=GROUP_NAME, trials=(0,))
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        s3_client=FakeS3Client(root),
+        s3_mover=FakeS3Mover(root, drop=(GROUP_NAME,)),
+    )
+    with pytest.raises(IncompleteDownloadError):
+        runner.analyze()
+    assert runner.failures == []
+
+
+def test_keep_going_true_overrides_the_single_unit_default(tmp_path: Path, source_files: Path) -> None:
+    root = tmp_path / "bucket"
+    build_backup_tree(root, source_files, group_name=GROUP_NAME, trials=(0,))
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        s3_client=FakeS3Client(root),
+        s3_mover=FakeS3Mover(root, drop=(GROUP_NAME,)),
+        keep_going=True,
+    )
+    results = runner.analyze()
+    assert results == []
+    assert [f.group_name for f in runner.failures] == [GROUP_NAME]
+
+
+# ---------------------------------------------------------------------------
+# --group / --exclude-group
+# ---------------------------------------------------------------------------
+
+
+def _three_groups(tmp_path: Path, source_files: Path) -> tuple[Path, str, str, str]:
+    root = tmp_path / "bucket"
+    a, b, c = (f"{SYSNAME}-aaaaaaaa-2026-06-30", f"{SYSNAME}-bbbbbbbb-2026-06-30", f"{SYSNAME}-cccccccc-2026-06-30")
+    build_backup_tree(root, source_files, group_name=a, trials=(0,))
+    build_backup_tree(root, source_files, group_name=b, trials=(0,))
+    build_backup_tree(root, source_files, group_name=c, trials=(0,))
+    return root, a, b, c
+
+
+def test_group_accepts_a_bare_string_for_one_group(tmp_path: Path, source_files: Path) -> None:
+    root, a, _b, _c = _three_groups(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        group=a,
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+    )
+    assert [g.name for g in runner.groups()] == [a]
+
+
+def test_a_bare_group_string_is_not_iterated_character_by_character(tmp_path: Path) -> None:
+    """The trap ``tuple(group)`` would fall into: ``str`` is a ``Sequence[str]``, so
+    a naive normalization would turn one group name into one selector per
+    character."""
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        group=GROUP_NAME,
+        s3_client=object(),
+        s3_mover=object(),
+    )
+    assert runner.group == (GROUP_NAME,)
+
+
+def test_group_accepts_a_list_and_keeps_the_callers_order(tmp_path: Path, source_files: Path) -> None:
+    root, a, b, _c = _three_groups(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        group=[b, a],
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+    )
+    assert [g.name for g in runner.groups()] == [b, a]
+
+
+def test_a_repeated_group_name_is_planned_once(tmp_path: Path, source_files: Path) -> None:
+    root, a, _b, _c = _three_groups(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        group=[a, a],
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+    )
+    assert [g.name for g in runner.groups()] == [a]
+
+
+def test_exclude_group_narrows_after_group_selection(tmp_path: Path, source_files: Path) -> None:
+    root, a, b, c = _three_groups(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        exclude_groups=[b],
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+    )
+    assert [g.name for g in runner.groups()] == [a, c]
+
+
+def test_excluding_every_selected_group_is_reported(tmp_path: Path, source_files: Path) -> None:
+    root, a, _b, _c = _three_groups(tmp_path, source_files)
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "stage",
+        spec=SPEC,
+        group=a,
+        exclude_groups=[a],
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+    )
+    with pytest.raises(FileNotFoundError, match="excluded"):
+        runner.groups()

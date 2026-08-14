@@ -339,6 +339,35 @@ def test_the_analysis_outputs_land_on_disk(synthetic_backup: Path, tmp_path: Pat
     assert trials_seen == {"1", "2"}, "one collector must span both archived trials"
 
 
+@pytest.mark.xfail(
+    reason=(
+        "Pre-existing bug, not introduced by the campaign-sweep change (verified "
+        "against a pristine `git archive HEAD` checkout): TrialPayload.is_complete "
+        "(rerun/stage.py) requires BOTH a topology and a trajectory, so "
+        "stage_run_group raises ValueError('...missing a trajectory...') under "
+        "strict_trials=True even though need_trajectories=False (e.g. `scopererun "
+        "--analysis rem --no-trajectories`) deliberately fetched no .nc. "
+        "test_a_rem_only_plan_fetches_no_trajectory only calls plan(), which never "
+        "reaches stage_run_group, so it does not exercise this path -- which is "
+        "exactly why it reads as if the REM-only path works end to end. Fixing this "
+        "needs its own plan (out of scope here: either TrialPayload.is_complete should "
+        "accept 'topology and (trajectory or a replica-exchange-only bundle)', or "
+        "roles_for(need_trajectories=False) needs a matching relaxation in "
+        "stage_run_group). This xfail(strict=True) is the trip wire that turns a "
+        "future fix into a loud, obvious failure (unexpected pass) instead of the bug "
+        "silently going unnoticed indefinitely."
+    ),
+    strict=True,
+)
+def test_a_rem_only_run_should_fetch_without_a_trajectory_but_currently_cannot(
+    synthetic_backup: Path, tmp_path: Path
+) -> None:
+    """The desired behaviour, not the current one -- see the ``xfail`` reason."""
+    runner = _runner(synthetic_backup, tmp_path, spec=AnalysisSpec.rem(), need_trajectories=False)
+    staged = runner.fetch()[GROUP_NAME]
+    assert staged.trials, "a REM-only rerun should stage its trials without ever fetching a trajectory"
+
+
 def test_two_labeled_ligands_produce_distinct_metrics_and_dat_files(synthetic_backup: Path, tmp_path: Path) -> None:
     """Proves labels traverse the whole path to the filesystem (ATTMOS/amberscope#28).
 
@@ -380,3 +409,184 @@ def test_two_labeled_ligands_produce_distinct_metrics_and_dat_files(synthetic_ba
     dat_files = {p.name for p in result.cwd.rglob("ligand-rmsd@*.dat")}
     assert any(name.startswith("ligand-rmsd@lig1") for name in dat_files), dat_files
     assert any(name.startswith("ligand-rmsd@lig2") for name in dat_files), dat_files
+
+
+# ---------------------------------------------------------------------------
+# A CBFE campaign sweep: three ligand-coherent partitions, one real Pipeline each
+# (amberscope_plans/scopererun-campaign-sweep-26-08-14.md)
+# ---------------------------------------------------------------------------
+
+#: A convention-A (CBFE) node-id shape carries the flow name inline, unlike the
+#: convention-B ``abfeproduction`` fixture above.
+CBFE_FLOW_NAME = "cbfeoptproduction"
+CBFE_LEGS = ("complex", "binder_src", "binder_dst")
+#: Both labels point at the fixture's one real ligand (``resname LIG``), the same
+#: compromise ``test_two_labeled_ligands_produce_distinct_metrics_and_dat_files``
+#: makes above: amberscope owns no dual-topology fixture with distinct ``L01``/
+#: ``L02`` residues, and none may be created under ``tests/data/integration/**``.
+#: What this proves is the *wiring* -- three partitions, three non-colliding
+#: published key sets, positional lig1/lig2 assignment -- not RBFE/CBFE's own
+#: dual-topology geometry (``tests/flows/test_rerun_key_equivalence.py`` covers
+#: that, node-id side, against a real ``FlowRBFEOptProduction``).
+CBFE_LIGANDS = (
+    LigandTarget(label="lig1", selection="resname LIG"),
+    LigandTarget(label="lig2", selection="resname LIG"),
+)
+
+
+def _renamed_for_env(filename: str, env: str) -> str:
+    """Swap a fixture filename's artifact-class prefix for ``env``.
+
+    Every file in ``abfe_complex_fixture`` is real ``complex``-prefixed
+    (``ComplexProteinLigandTopology.prefix == "complex"``, etc.) MD output. A
+    ``binder_src``/``binder_dst`` node directory needs ``binder``-prefixed names
+    instead, or ``assert_candidate_class`` refuses it at staging time -- the
+    artifact registry has no ``Binder*`` candidate for a ``complex_``-prefixed
+    file. Everything that is *not* ``complex``/``complexref``-prefixed (the
+    remlog, ``lambda.sch``, the groupfile, ``.mdin`` files, ...) is
+    prefix-independent and passes through unchanged.
+    """
+    if env != "binder":
+        return filename
+    if filename.startswith("complexref_"):
+        return "binderref_" + filename[len("complexref_") :]
+    if filename.startswith("complex_"):
+        return "binder_" + filename[len("complex_") :]
+    return filename
+
+
+def _wrap_renamed(source: Path, destination: Path, member_name: str) -> None:
+    """Like ``_wrap``, but the archived member is named ``member_name``."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    cctx = zstd.ZstdCompressor(level=1)
+    with open(destination, "wb") as out:
+        with cctx.stream_writer(out) as compressor:
+            with tarfile.open(fileobj=compressor, mode="w") as tar:
+                tar.add(source, arcname=member_name)
+
+
+@pytest.fixture
+def cbfe_synthetic_backup(abfe_complex_fixture: Path, tmp_path: Path) -> Path:
+    """A synthesized **three-leg, convention-A** CBFE run group.
+
+    Built from the same real ``lambda_t1_complex_abfeproduction/complex`` fixture
+    as :func:`synthetic_backup` above -- amberscope owns no dual-topology CBFE
+    fixture, and none may be created under ``tests/data/integration/**``
+    (``codebase-docs/testing.md``). The underlying MD content is identical across
+    all three legs; :func:`_renamed_for_env` gives ``binder_src``/``binder_dst``
+    artifact-class-correct filenames so they still stage (see its docstring),
+    which is the one thing a shared ``complex_``-prefixed source cannot do.
+
+    Node-id shapes follow :data:`~amberscope.rerun.keys.CONVENTION_A_RE`, matching
+    the live campaign the feature was built for
+    (``endpoint_binder_srcfilter_t1_cbfeoptproduction-...``,
+    ``filterout_binder_src_trajs_backup_t1_cbfeoptproduction-...``).
+    """
+    from amberscope.rerun.keys import env_for_leg
+
+    root = tmp_path / "cbfe_bucket"
+    group_dir = root / PREFIX / GROUP_NAME
+
+    bulk_sources = [
+        p for p in sorted(abfe_complex_fixture.iterdir()) if _is_backed_up(p) and p.suffix not in _RAW_SUFFIXES
+    ]
+    endpoint_sources = [abfe_complex_fixture / f"complex_{SYSNAME}_{lam}.nc" for lam in ENDPOINT_LAMBDAS]
+    assert bulk_sources, "the fixture should carry the non-trajectory artifacts"
+    assert all(path.is_file() for path in endpoint_sources)
+
+    for leg in CBFE_LEGS:
+        env = env_for_leg(leg)
+        for trial in TRIALS:
+            bulk = group_dir / f"filterout_{leg}_trajs_backup_t{trial}_{CBFE_FLOW_NAME}-{GROUP_NAME}"
+            for source in bulk_sources:
+                member_name = _renamed_for_env(source.name, env)
+                _wrap_renamed(source, bulk / f"{member_name}.tar.zst", member_name)
+
+            endpoint = group_dir / f"endpoint_{leg}filter_t{trial}_{CBFE_FLOW_NAME}-{GROUP_NAME}"
+            endpoint.mkdir(parents=True, exist_ok=True)
+            for source in endpoint_sources:
+                shutil.copy2(source, endpoint / _renamed_for_env(source.name, env))
+
+    (group_dir / f"optcbfetims-s3backup_{CBFE_FLOW_NAME}-{GROUP_NAME}.py").write_text(
+        "# captured invocation script\n", encoding="utf-8"
+    )
+    return root
+
+
+def _cbfe_runner(cbfe_synthetic_backup: Path, tmp_path: Path, **kwargs: Any) -> rr.S3BackupAnalysisRunner:
+    mover = kwargs.pop("s3_mover", None) or _DirectoryS3Mover(cbfe_synthetic_backup)
+    kwargs.setdefault("legs", list(CBFE_LEGS))
+    kwargs.setdefault("ligands", CBFE_LIGANDS)
+    kwargs.setdefault("states", ("first",))
+    return rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=tmp_path / "rerun",
+        spec=kwargs.pop("spec", AnalysisSpec.ligand_rmsd()),
+        s3_client=_DirectoryS3Client(cbfe_synthetic_backup),
+        s3_mover=mover,
+        s3_analysis_mover=kwargs.pop("s3_analysis_mover", mover),
+        **kwargs,
+    )
+
+
+def test_the_cbfe_group_splits_into_three_partitions_publishing_disjoint_key_sets(
+    cbfe_synthetic_backup: Path, tmp_path: Path
+) -> None:
+    """The scenario the campaign-sweep plan exists for: one CBFE run group,
+    ``--dual-topology``, no ``--leg`` -- guard A refused this outright before
+    auto-partitioning existed (``amberscope_plans/scopererun-campaign-sweep-26-08-14.md``
+    §Context). Now it launches three real pipelines that publish under ``rerun/``,
+    ``rerun_binder_src/`` and ``rerun_binder_dst/``, and no key lands in more than
+    one of them.
+    """
+    mover = _DirectoryS3Mover(cbfe_synthetic_backup)
+    runner = _cbfe_runner(cbfe_synthetic_backup, tmp_path, s3_mover=mover, s3_analysis_url=ANALYSIS_URL)
+    results = runner.run()
+
+    assert len(results) == 3
+    assert {r.unit_key for r in results} == {
+        GROUP_NAME,
+        f"{GROUP_NAME}_binder_src",
+        f"{GROUP_NAME}_binder_dst",
+    }
+    assert {r.analysis_url for r in results} == {
+        f"{ANALYSIS_URL}/rerun",
+        f"{ANALYSIS_URL}/rerun_binder_src",
+        f"{ANALYSIS_URL}/rerun_binder_dst",
+    }
+    assert all(r.launched for r in results)
+
+    remote_paths = [remote for _local, remote in mover.uploads]
+    assert remote_paths, "nothing was uploaded"
+    by_suffix = {
+        suffix: [remote for remote in remote_paths if remote.startswith(f"{ANALYSIS_URL}/rerun{suffix}/{GROUP_NAME}/")]
+        for suffix in ("", "_binder_src", "_binder_dst")
+    }
+    for suffix, keys in by_suffix.items():
+        assert keys, f"nothing published under the 'rerun{suffix}' sub-prefix"
+
+    # Disjoint: every uploaded key belongs to exactly one partition's sub-prefix.
+    every_key = [key for keys in by_suffix.values() for key in keys]
+    assert len(every_key) == len(remote_paths), "an uploaded key matched more than one partition's sub-prefix"
+    assert len(every_key) == len(set(every_key)), "the same key was published twice"
+
+
+def test_positional_ligand_assignment_through_a_real_pipeline(cbfe_synthetic_backup: Path, tmp_path: Path) -> None:
+    """The unit-level fake-pipeline assertion
+    (``tests/rerun/test_runner.py::test_positional_ligand_assignment_reaches_the_published_node_ids``),
+    reproduced here through a real ``Pipeline`` and real injection: ``complex``
+    keeps both ligands, ``binder_src`` keeps only ``lig1``
+    (``dual_topology_ligands()[0]``), ``binder_dst`` keeps only ``lig2``."""
+    runner = _cbfe_runner(cbfe_synthetic_backup, tmp_path)
+    results = {r.unit_key: r for r in runner.run()}
+
+    complex_ids = results[GROUP_NAME].node_ids
+    src_ids = results[f"{GROUP_NAME}_binder_src"].node_ids
+    dst_ids = results[f"{GROUP_NAME}_binder_dst"].node_ids
+
+    assert any(nid.endswith("_lig1") for nid in complex_ids)
+    assert any(nid.endswith("_lig2") for nid in complex_ids)
+    assert any(nid.endswith("_lig1") for nid in src_ids)
+    assert not any(nid.endswith("_lig2") for nid in src_ids)
+    assert any(nid.endswith("_lig2") for nid in dst_ids)
+    assert not any(nid.endswith("_lig1") for nid in dst_ids)

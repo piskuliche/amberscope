@@ -41,12 +41,20 @@ scopererun s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11 \
   - Comma-separated lambda windows to analyse. A backup only carries the **endpoint** windows, so
     this may name `first`/`last` or an endpoint lambda, never an intermediate one.
 
-- `--group GROUP` / `--trial N` / `--leg LEG`
-  - Narrow the rerun. `--group` restricts to one `<sysname>-<hash>-<date>` run group; `--trial` and
-    `--leg` are repeatable (legs are `complex`, `binder`, `binder_src`, `binder_dst`).
+- `--group GROUP`
+  - Restrict to this `<sysname>-<hash>-<date>` run group; repeatable. Default: every group found.
+    Useful for targeting one edge or resuming a partial campaign sweep.
+
+- `--exclude-group GROUP`
+  - Skip this run group; repeatable, applied after `--group`. Use it to resume a partial sweep
+    without enumerating the edges you want to keep.
+
+- `--trial N` / `--leg LEG`
+  - Narrow the rerun by trial or leg; repeatable. `--trial` takes a number, `--leg` takes one of
+    `complex`, `binder`, `binder_src`, `binder_dst`.
 
 - `--flow-name NAME`
-  - Amberstudio flow name (e.g. `abfeproduction`, `cbfeproduction`). Normally recovered
+  - Amberstudio flow name (e.g. `abfeproduction`, `abfeoptproduction`, `rbfeproduction`, `rbfeoptproduction`, `cbfeproduction`, `cbfeoptproduction`). Normally recovered
     automatically from the backup's script object. Use this if recovery fails or your flow is
     non-standard.
 
@@ -90,6 +98,29 @@ scopererun s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11 \
 - `--no-strict-trials`
   - Skip instead of raising on a staged trial missing a topology or trajectory.
 
+#### Campaign sweeps
+
+- `--auto-legs` / `--no-auto-legs` (default `--auto-legs`)
+  - When two or more ligands are selected with a CBFE edge that has single-ligand legs, split the
+    sweep into ligand-coherent partitions automatically (default), or refuse with a hard error
+    (`--no-auto-legs`). The split allows one invocation to re-analyze every leg and publish to
+    non-colliding keys.
+
+- `--max-total-bytes SIZE` (default `50GiB`, `0` = no cap)
+  - Abort if the planned aggregate would download more than this. Accepts `50GiB`, `50G`, `50GB`,
+    plain bytes, or `0` for no limit. Binary multiples (KiB, MiB, etc.), not decimal. Checked after
+    planning all groups and partitions, before any object is fetched, so `--dry-run` reports it.
+    A whole-campaign sweep with the default analysis preset is essentially the entire backup
+    (~90 GB on a 24-edge CBFE campaign), so this cap is deliberate and checked early.
+
+- `--keep-going` / `--fail-fast` (default auto)
+  - When analysing multiple run groups, continue after a unit fails, collecting failures to report
+    at the end (`--keep-going`), or stop at the first failure (`--fail-fast`). The default is:
+    - `--keep-going` for a multi-group sweep (one bad edge must not discard the others)
+    - `--fail-fast` for a single-group run (a user debugging that edge wants to fail where it broke)
+    - Counted over **run groups**, not units, so auto-partitioning one edge into three legs stays
+      fail-fast when you explicitly name `--group <edge>`.
+
 #### Execution
 
 - `--max-cores N` (default `1`)
@@ -102,8 +133,9 @@ scopererun s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11 \
   - Skip the trial collector / the trial report.
 
 - `--dry-run`
-  - Index and plan only: download nothing, launch nothing. The dual-topology guards below still
-    run, so this is the cheap way to check an invocation.
+  - Index and plan only: download nothing, launch nothing. The dual-topology guards, leg
+    partitioning, and byte-cap check all run, so this is the cheap way to check an invocation
+    before it starts downloading.
 
 - `-v` / `-vv`
   - INFO / DEBUG logging.
@@ -158,35 +190,40 @@ scopererun s3://bucket/rbfe-backup --out ./stage \
   --ligand "lig1=resid 1" --ligand "lig2=resid 2"
 ```
 
-### CBFE limitation and workarounds
+### CBFE auto-partitioning and single-leg analysis
 
 CBFE is **mixed**: the complex leg carries both ligands, but `binder_src` and `binder_dst` each hold
-only one. The `scopererun` command enforces a rule: you cannot give it two ligands when one of those
-single-ligand legs is selected. This prevents the second selection from silently matching a water
-molecule and publishing a plausible-looking (but wrong) series.
+only one. By default, `scopererun` automatically splits such a selection into ligand-coherent
+partitions, so one invocation re-analyzes every leg and publishes to non-colliding keys.
 
 ```bash
-# ✅ CORRECT: analyze only the dual-topology leg
+# ✅ RECOMMENDED: auto-partition the CBFE edge into three separate pipelines
+# One invocation, three outputs under rerun/, rerun_binder_src/, and rerun_binder_dst/
 scopererun s3://bucket/cbfe-backup --out ./stage \
-  --leg complex \
+  --s3-analysis-url s3://bucket/analysis \
   --dual-topology
-
-# WRONG: two ligands on a single-ligand leg
-scopererun s3://bucket/cbfe-backup --out ./stage \
-  --leg binder_src \
-  --dual-topology
-# Error (early): "2 ligands were requested, but the selection includes single-ligand leg(s): binder_src"
+  # By default --max-total-bytes is 50GiB; a whole-campaign sweep may require --max-total-bytes 0
 ```
 
-If you need to analyze the single-ligand legs, run them separately with one ligand and a distinct
-`--rerun-subprefix` each time (because the collector and reporter node ids are fixed strings
-`scope_trial_collect` / `scope_trial_report` with no leg component; two runs over one group would
-otherwise collide in S3):
+The partitioning is transparent: each partition gets its own staging directory and sub-prefix suffix,
+so the collector and reporter node ids (`scope_trial_collect` / `scope_trial_report`) do not collide.
+The `--rerun-subprefix` flag becomes the **base**, and each partition appends its own suffix:
+
+```
+--rerun-subprefix rerun     # default
+  -> rerun/                 # complex leg
+  -> rerun_binder_src/      # binder_src leg
+  -> rerun_binder_dst/      # binder_dst leg
+```
+
+If you need to analyze the legs manually (one at a time, or with different analysis presets),
+disable auto-partitioning and run them separately with distinct `--rerun-subprefix` values:
 
 ```bash
 # Run 1: analyze the complex leg with both ligands
 scopererun s3://bucket/cbfe-backup --out ./stage1 \
   --s3-analysis-url s3://bucket/analysis \
+  --rerun-subprefix "rerun" \
   --leg complex \
   --dual-topology
 
@@ -194,6 +231,7 @@ scopererun s3://bucket/cbfe-backup --out ./stage1 \
 scopererun s3://bucket/cbfe-backup --out ./stage2 \
   --s3-analysis-url s3://bucket/analysis \
   --rerun-subprefix "rerun_binder_src" \
+  --no-auto-legs \
   --leg binder_src \
   --ligand "lig1=resname L01"
 
@@ -201,6 +239,7 @@ scopererun s3://bucket/cbfe-backup --out ./stage2 \
 scopererun s3://bucket/cbfe-backup --out ./stage3 \
   --s3-analysis-url s3://bucket/analysis \
   --rerun-subprefix "rerun_binder_dst" \
+  --no-auto-legs \
   --leg binder_dst \
   --ligand "lig2=resname L02"
 ```
@@ -209,9 +248,13 @@ scopererun s3://bucket/cbfe-backup --out ./stage3 \
 
 Two preflight guards prevent wrong combinations:
 
-**Guard A: "2+ ligands on a single-ligand leg"** — Raises immediately if you pass two or more ligands
-and any selected leg is `binder_src` or `binder_dst`. There is no opt-out for this guard, because
-there is no correct reading of two ligands there.
+**Guard A: "2+ ligands on a single-ligand leg"** — By default (with `--auto-legs` on), this condition
+triggers an automatic partitioning into ligand-coherent runs instead of raising: the complex leg and
+all dual-topology legs keep both ligands, while `binder_src` keeps ligand 1 and `binder_dst` keeps
+ligand 2 (matched positionally). Each partition publishes to its own sub-prefix.
+
+If you pass `--no-auto-legs`, the command raises immediately with the same error message as before,
+restoring the pre-sweep behavior. This is useful when you are building a custom flow that cannot split.
 
 **Guard B: "Edge without ligands"** — Raises if the system name is an edge (contains `~`) and you have
 not specified any ligands, while a per-ligand analysis factory would actually be built. The check
@@ -221,16 +264,26 @@ requires protein+ligand and the ligand-only binder environment drops it. You can
 metric stays in the output, labeled with the shared `ligand_selection` default of `"resname LIG"`).
 
 ```bash
+# Auto-partition by default (new)
+scopererun s3://bucket/cbfe-backup --out ./stage \
+  --dual-topology
+
 # Raises on --dry-run before any download (guard B)
 scopererun s3://bucket/rbfe-backup --out ./stage --dry-run
 # Error: "ejm31~jmc27 is a dual-topology edge ... and 5 ligand-scoped analysis/analyses would run
 # without a ligand selection"
 
-# Opt out: analyse the edge with one pooled series (all metrics pooled, unlabeled)
+# Opt out of Guard B: analyse the edge with one pooled series (all metrics pooled, unlabeled)
 scopererun s3://bucket/rbfe-backup --out ./stage \
   --allow-pooled-ligands
 
-# Opt in: provide the ligands
+# Opt in to Guard A's hard error (pre-sweep behavior)
+scopererun s3://bucket/cbfe-backup --out ./stage \
+  --dual-topology \
+  --no-auto-legs
+# Error: "2 ligands were requested, but the selection includes single-ligand leg(s): binder_src, binder_dst"
+
+# Opt in to Guard B: provide the ligands
 scopererun s3://bucket/rbfe-backup --out ./stage \
   --dual-topology
 ```
@@ -242,17 +295,26 @@ depending on the flow that created the backup:
 
 ### Convention A (flow name in node id)
 
-Used by `abfernaion` and `cbfeproduction`:
+Used by `abfernaion`, `cbfeproduction`, and `cbfeoptproduction`:
 
 ```
-endpoint_complex_filter_t{trial}_{flow_name}
-endpoint_binder_src_filter_t{trial}_{flow_name}
-endpoint_binder_dst_filter_t{trial}_{flow_name}
+endpoint_complexfilter_t{trial}_{flow_name}
+endpoint_binder_srcfilter_t{trial}_{flow_name}
+endpoint_binder_dstfilter_t{trial}_{flow_name}
+filter_complex_shifted_rst7_backup_t{trial}_{flow_name}
+filter_binder_src_shifted_rst7_backup_t{trial}_{flow_name}
+filter_binder_dst_shifted_rst7_backup_t{trial}_{flow_name}
+filter_complex_rst7_backup_t{trial}_{flow_name}
+filter_binder_src_rst7_backup_t{trial}_{flow_name}
+filter_binder_dst_rst7_backup_t{trial}_{flow_name}
 filterout_complex_trajs_backup_t{trial}_{flow_name}
-...
+filterout_binder_src_trajs_backup_t{trial}_{flow_name}
+filterout_binder_dst_trajs_backup_t{trial}_{flow_name}
 ```
 
-Flow name is **recovered from the node id itself** (e.g., `cbfeproduction`).
+Flow name is **recovered from the node id itself** (e.g., `cbfeproduction` or `cbfeoptproduction`).
+The `_shifted_rst7_backup` variant (new in `cbfeoptproduction`) backs up the restart files that
+`LambdaAnnihilationShift` produces; they are an alternative to the standard `_rst7_backup` restart.
 
 ### Convention B (flow name not in node id)
 
@@ -302,7 +364,7 @@ s3://bucket/analysis/rerun/jmc28-a1b2c3d4-2024-08-11/
   scope_ligand_rmsd_t0_complex-jmc28-a1b2c3d4-2024-08-11/
     (per-analysis node results)
   ...
-  scopererun.py
+  scopererun-scope_s3_analysis-jmc28-a1b2c3d4-2024-08-11.py
     (the captured re-invocation script, for traceability)
 ```
 
@@ -319,12 +381,14 @@ keys will be updated in place).
 
 ### S3 object metadata
 
-Every uploaded object carries metadata markers:
+Every uploaded object carries metadata markers (queryable via S3 HEAD requests):
 
 - `amberscope-rerun=1` -- marks this as a rerun (vs a live run)
-- `amberscope-source-backup` -- the source S3Backup URL
-- `amberscope-run-date` -- ISO 8601 timestamp of the rerun
-- `amberscope-flow-name` -- the reconstructed or supplied flow name (for diagnostics)
+- `amberscope-rerun-source` -- the source S3Backup URL
+- `amberscope-rerun-group` -- the source run-group name (e.g., `jmc28-a1b2c3d4-2024-08-11`)
+- `amberscope-rerun-executed-at` -- date of the rerun (YYYY-MM-DD)
+- `amberscope-rerun-flow-name` -- the reconstructed or supplied flow name (e.g., `cbfeoptproduction`)
+- `amberscope-rerun-flow-name-source` -- where the flow name came from (e.g., `backup`, `cli`, or `live_run`)
 
 These are invisible to the key grammar but queryable via S3 HEAD requests or batch operations,
 so a downstream reader can distinguish reruns from live analyses without changing the key names.

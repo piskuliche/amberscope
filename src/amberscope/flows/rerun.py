@@ -187,7 +187,11 @@ class ScopeRerunFlow(BaseFlow):
 
         A list of two or more is refused up front for a selection that includes a
         CBFE ``binder_src``/``binder_dst`` leg -- see
-        :func:`~amberscope.rerun.ligands.check_leg_ligand_scope`.
+        :func:`~amberscope.rerun.ligands.check_leg_ligand_scope`.  Refused here and
+        not partitioned, because a flow *is* one graph: it is
+        :class:`~amberscope.rerun.runner.S3BackupAnalysisRunner` that splits such a
+        selection, and it does so by building one ``ScopeRerunFlow`` per
+        ligand-coherent partition -- each of which passes this check.
 
     Attributes
     ----------

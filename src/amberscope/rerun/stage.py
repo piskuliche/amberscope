@@ -5,12 +5,20 @@ Layout
 
 ::
 
-    <stage_root>/<sys>-<H>-<D>/          # Pipeline.cwd
+    <stage_root>/<sys>-<H>-<D>[/<part>]/ # Pipeline.cwd
       <sys>/                             # THE one system dir, named for the ORIGINAL sysname
         artifactmap.yaml
         __seed__/                        # one topology + trajectory (+ restarts, ref, remlog)
       __trials__/                        # invisible to scan_system_dirs
         t0_complex/  t1_complex/  t0_binder/ ...
+
+``<part>`` is present only when one run group is split into ligand-coherent leg
+partitions (:func:`~amberscope.rerun.ligands.partition_legs_for_ligands`), which a
+CBFE campaign sweep does and nothing else does.  It is a *separate tree*, not a
+shared one with per-partition subdirectories inside it: ``scope_trial_collect`` and
+``scope_trial_report`` are fixed node ids carrying no leg component, so two
+partitions sharing a ``cwd`` would collide on disk exactly as they would in S3.
+Partitions select disjoint legs, so nothing is downloaded or seeded twice.
 
 This shape is chosen against four hard constraints of the platform, and every one of
 them is the reason for exactly one thing above.
@@ -107,6 +115,7 @@ __all__ = (
     "classify_file",
     "collect_trial_payload",
     "lambda_label",
+    "run_group_cwd",
     "stage_run_group",
     "trials_root_for",
     "write_artifact_map",
@@ -622,7 +631,36 @@ class StagedRun:
         return {self.sysname}
 
 
-def trials_root_for(stage_root: Path, group: RunGroup) -> Path:
+def run_group_cwd(stage_root: Path, group: RunGroup, subdir: Optional[str] = None) -> Path:
+    """Return the ``Pipeline.cwd`` one staged run group (or partition) occupies.
+
+    Parameters
+    ----------
+    stage_root : Path
+        Where run groups are materialized.
+    group : RunGroup
+    subdir : str, optional
+        A per-partition subdirectory.  ``None`` -- the default, and the only value
+        a single-pipeline run ever uses -- reproduces the original layout exactly.
+
+    Returns
+    -------
+    Path
+        ``<stage_root>/<sysname>-<hash>-<date>[/<subdir>]``.
+
+    Examples
+    --------
+    >>> group = RunGroup(sysname="jmc28", unique_hash="a1b2c3d4", date_str="2026-06-30")
+    >>> run_group_cwd(Path("/stage"), group).as_posix()
+    '/stage/jmc28-a1b2c3d4-2026-06-30'
+    >>> run_group_cwd(Path("/stage"), group, "binder_src").as_posix()
+    '/stage/jmc28-a1b2c3d4-2026-06-30/binder_src'
+    """
+    cwd = Path(stage_root, group.name)
+    return cwd if not subdir else Path(cwd, subdir)
+
+
+def trials_root_for(stage_root: Path, group: RunGroup, subdir: Optional[str] = None) -> Path:
     """Return the ``__trials__`` root a download plan should target.
 
     Parameters
@@ -630,13 +668,18 @@ def trials_root_for(stage_root: Path, group: RunGroup) -> Path:
     stage_root : Path
         Where run groups are materialized.
     group : RunGroup
+    subdir : str, optional
+        See :func:`run_group_cwd`.  A run split into ligand-coherent leg partitions
+        gives each one its own tree, because ``scope_trial_collect`` /
+        ``scope_trial_report`` are fixed node ids that would otherwise collide on
+        disk as well as in S3.
 
     Returns
     -------
     Path
-        ``<stage_root>/<sysname>-<hash>-<date>/__trials__``.
+        ``<stage_root>/<sysname>-<hash>-<date>[/<subdir>]/__trials__``.
     """
-    return Path(stage_root, group.name, TRIALS_DIRNAME)
+    return Path(run_group_cwd(stage_root, group, subdir), TRIALS_DIRNAME)
 
 
 def stage_run_group(
@@ -644,6 +687,7 @@ def stage_run_group(
     *,
     stage_root: Path,
     flow_name: FlowName,
+    subdir: Optional[str] = None,
     trials: Optional[Iterable[tuple[int, str]]] = None,
     target: str = "protein",
     strict_trials: bool = True,
@@ -651,7 +695,7 @@ def stage_run_group(
     """Build the pipeline tree for one already-downloaded run group.
 
     Assumes :func:`~amberscope.rerun.fetch.run_download_plan` has populated
-    ``<stage_root>/<group>/__trials__/t{n}_{leg}/``.
+    ``<stage_root>/<group>[/<subdir>]/__trials__/t{n}_{leg}/``.
 
     Parameters
     ----------
@@ -660,9 +704,15 @@ def stage_run_group(
     stage_root : Path
     flow_name : FlowName
         Resolved by :meth:`~amberscope.rerun.index.BackupGroup.resolve_flow_name`.
+    subdir : str, optional
+        See :func:`run_group_cwd`.  Must match what
+        :func:`trials_root_for` was given for the same partition, since this is
+        where the already-downloaded payload is looked for.  Each partition gets
+        its own system directory, ``__seed__`` and ``artifactmap.yaml``, and its
+        seed links only into its *own* ``__trials__``.
     trials : Iterable[tuple[int, str]], optional
         Restrict to these ``(trial, leg)`` pairs.  Defaults to every pair the group
-        holds.
+        holds.  A partitioned run passes its own legs' pairs here.
     target : {"protein", "nucleic"}, default ``"protein"``
     strict_trials : bool, default True
         Raise when a staged trial directory lacks a topology or a trajectory.  With
@@ -682,7 +732,7 @@ def stage_run_group(
         :func:`write_artifact_map`.
     """
     group = backup_group.group
-    cwd = Path(stage_root, group.name)
+    cwd = run_group_cwd(stage_root, group, subdir)
     trials_root = Path(cwd, TRIALS_DIRNAME)
     wanted = sorted(set(trials)) if trials is not None else backup_group.trials
 

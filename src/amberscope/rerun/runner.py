@@ -34,6 +34,26 @@ A fourth marker rides in the captured script object, which this module also has 
 override for **correctness**: ``infer_invocation_script`` excludes only frames under
 *amberstudio's* root, so with no override ``scopererun`` would capture an amberscope
 source file and upload it as "the invocation script".
+
+Sweeping a whole campaign
+-------------------------
+
+The atom of a run is not a run group but a :class:`RerunUnit` -- a
+``(run group, leg partition)`` pair.  A CBFE campaign of 24 edges is 72 of them,
+because CBFE's ``complex`` leg is dual-topology while ``binder_src`` / ``binder_dst``
+each hold one ligand, and ``inject_analysis`` takes a single flat ligand list per
+call.  Three consequences, all of them here rather than in the flow:
+
+* **Each unit gets its own ``cwd`` and its own sub-prefix.**  Not cosmetic:
+  ``scope_trial_collect`` / ``scope_trial_report`` are fixed node ids with no leg
+  component, so a shared ``cwd`` collides on disk and a shared prefix collides in S3.
+* **The aggregate is capped before anything moves.**  ``--analysis default`` over a
+  whole CBFE backup is essentially the whole backup (~90 GB was measured on the
+  campaign this was built for), so :attr:`S3BackupAnalysisRunner.max_total_bytes` is
+  checked once every unit has been planned -- which happens on ``--dry-run`` too.
+* **One bad unit does not discard the other 71.**  A sweep over several run groups keeps
+  going by default, collects :class:`RerunFailure` per unit, and reports them at the end;
+  a run over one group stays fail-fast for debuggability, auto-partitioning or not.
 """
 
 from __future__ import annotations
@@ -44,7 +64,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from logging import Logger
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 from amberstudio import Pipeline
 from amberstudio.primitives import build_version_comment
@@ -62,8 +82,8 @@ from .index import (
     index_backup_url,
     summarize,
 )
-from .ligands import check_edge_ligands, check_leg_ligand_scope
-from .stage import StagedRun, stage_run_group, trials_root_for
+from .ligands import LegPartition, check_edge_ligands, check_leg_ligand_scope, partition_legs_for_ligands
+from .stage import StagedRun, run_group_cwd, stage_run_group, trials_root_for
 
 try:
     from amberstudio.execution import S3Config, S3Mover, S3URL
@@ -71,17 +91,23 @@ except ImportError:  # pragma: no cover - optional dependency
     S3Config = S3Mover = S3URL = None  # type: ignore[assignment,misc]
 
 __all__ = (
+    "DEFAULT_MAX_TOTAL_BYTES",
     "DEFAULT_RERUN_SUBPREFIX",
+    "DUAL_TOPOLOGY_DIRNAME",
     "HAS_S3_SUPPORT",
     "MISSING_S3_MSG",
     "RerunDestinationExistsError",
+    "RerunFailure",
     "RerunResult",
+    "RerunTooLargeError",
+    "RerunUnit",
     "S3BackupAnalysisRunner",
     "SCRIPT_OBJECT_NAME",
     "build_creation_script",
     "close_logger",
     "close_pipeline_loggers",
     "compose_analysis_url",
+    "human_bytes",
     "validate_states",
 )
 
@@ -94,6 +120,23 @@ MISSING_S3_MSG = "scopererun requires boto3, which is not installed. Install it 
 
 #: Appended to ``--s3-analysis-url`` unless the caller opts out.  See layer 1 above.
 DEFAULT_RERUN_SUBPREFIX = "rerun"
+
+#: Aggregate download budget for one invocation, in bytes (50 GiB).
+#:
+#: Deliberately a *default*, not a suggestion.  A whole-campaign CBFE sweep with the
+#: default analysis preset plans ~90 GB -- essentially the entire backup -- and the
+#: only place that is cheap to notice is before the first byte moves.  The cap is
+#: aggregate over every ``(run group x leg partition)`` unit, because a per-unit cap
+#: would pass 72 times and still pull 90 GB.
+DEFAULT_MAX_TOTAL_BYTES: int = 50 * 1024**3
+
+#: Staging subdirectory for the dual-topology partition of a split run group.
+#:
+#: Named for the leg CBFE actually puts both ligands on; its siblings are named
+#: ``binder_src`` / ``binder_dst`` after theirs.
+DUAL_TOPOLOGY_DIRNAME = "complex"
+
+_BYTE_UNITS = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
 
 #: The captured-script object name.
 #:
@@ -197,9 +240,81 @@ class RerunDestinationExistsError(RuntimeError):
     """
 
 
+class RerunTooLargeError(RuntimeError):
+    """The planned sweep would download more than the aggregate byte budget.
+
+    Raised from :meth:`S3BackupAnalysisRunner.plan`, so it fires on ``--dry-run``
+    and before any object is fetched.  Not a bug and not a layout problem: the
+    invocation is simply bigger than the operator asked to allow, and the message
+    names both the number and the flag that raises it.
+    """
+
+
+@dataclass(frozen=True)
+class RerunUnit:
+    """One ``(run group, leg partition)`` pair -- the atom a run iterates over.
+
+    A run group with no ligand split produces exactly one unit whose partition
+    carries every selected leg and an empty :attr:`LegPartition.suffix`, which is
+    what keeps an ABFE/RBFE rerun's paths and keys bit-identical to what they were
+    before partitioning existed.
+
+    Attributes
+    ----------
+    group : BackupGroup
+        The indexed run group.
+    partition : LegPartition
+        The legs and ligands this unit analyses.
+    split : bool
+        Whether the group produced more than one unit.  It is *not* derivable from
+        the suffix alone: the dual-topology partition of a split group also carries
+        the empty suffix, and it still needs its own staging directory.
+    """
+
+    group: BackupGroup
+    partition: LegPartition
+    split: bool = False
+
+    @property
+    def key(self) -> str:
+        """``<group name><partition suffix>`` -- this unit's identity in every dict.
+
+        Equal to the run-group name for an unsplit run, so the plan/stage mappings
+        keep the keys they had before.
+        """
+        return f"{self.group.name}{self.partition.suffix}"
+
+    @property
+    def subdir(self) -> Optional[str]:
+        """The staging subdirectory, or ``None`` when the group was not split."""
+        if not self.split:
+            return None
+        return self.partition.suffix.lstrip("_") or DUAL_TOPOLOGY_DIRNAME
+
+
+@dataclass(frozen=True)
+class RerunFailure:
+    """One unit that failed while the rest of the sweep kept going.
+
+    Attributes
+    ----------
+    unit : str
+        :attr:`RerunUnit.key`.
+    group_name : str
+        The run group, for an operator re-running just that edge.
+    error : str
+        ``"<ExceptionType>: <message>"``.  A string rather than the exception, so a
+        summary is printable without re-raising and a result is picklable.
+    """
+
+    unit: str
+    group_name: str
+    error: str
+
+
 @dataclass
 class RerunResult:
-    """What one run group produced.
+    """What one ``(run group, leg partition)`` unit produced.
 
     Attributes
     ----------
@@ -215,13 +330,18 @@ class RerunResult:
         Ids of every node whose outputs reach the uploader -- i.e. the published
         key set, minus the run-group prefix and the bare script object.
     analysis_url : str or None
-        The composed destination, including the ``rerun/`` sub-prefix.
+        The composed destination, including the ``rerun/`` sub-prefix and this
+        partition's own suffix.
     trials : list[tuple[int, str]]
         The ``(trial, leg)`` pairs analysed.
     skipped_trials : list[tuple[int, str]]
         Pairs dropped by ``strict_trials=False``.
     launched : bool
         ``False`` for a dry run.
+    partition_suffix : str
+        ``""`` unless the run group was split into ligand-coherent leg partitions.
+    legs : list[str]
+        The legs this unit analysed.
     """
 
     group_name: str
@@ -235,6 +355,13 @@ class RerunResult:
     trials: list[tuple[int, str]] = field(default_factory=list)
     skipped_trials: list[tuple[int, str]] = field(default_factory=list)
     launched: bool = False
+    partition_suffix: str = ""
+    legs: list[str] = field(default_factory=list)
+
+    @property
+    def unit_key(self) -> str:
+        """``<group name><partition suffix>``; see :attr:`RerunUnit.key`."""
+        return f"{self.group_name}{self.partition_suffix}"
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +397,42 @@ def compose_analysis_url(base_url: str, subprefix: Optional[str] = DEFAULT_RERUN
     if not subprefix:
         return trimmed
     return f"{trimmed}/{subprefix.strip('/')}"
+
+
+def human_bytes(size: int) -> str:
+    """Render a byte count with a binary prefix, for logs and error messages.
+
+    Binary (``KiB``) rather than decimal (``kB``) because
+    :data:`DEFAULT_MAX_TOTAL_BYTES` is a power of two and the two must agree: a cap
+    reported as "50 GB" that trips at 53,687,091,200 bytes is a message that costs
+    its reader a calculation.
+
+    Parameters
+    ----------
+    size : int
+        A byte count.
+
+    Returns
+    -------
+    str
+
+    Examples
+    --------
+    >>> human_bytes(0)
+    '0 B'
+    >>> human_bytes(1536)
+    '1.5 KiB'
+    >>> human_bytes(50 * 1024**3)
+    '50.0 GiB'
+    """
+    value = float(size)
+    index = 0
+    while abs(value) >= 1024.0 and index < len(_BYTE_UNITS) - 1:
+        value /= 1024.0
+        index += 1
+    if index == 0:
+        return f"{int(value)} B"
+    return f"{value:.1f} {_BYTE_UNITS[index]}"
 
 
 def validate_states(states: Sequence[Union[str, float]], available: Sequence[str], *, where: str) -> None:
@@ -430,6 +593,31 @@ def _amberscope_version() -> str:
         return "unknown"
 
 
+def _as_group_names(group: Optional[Union[str, Sequence[str]]]) -> Optional[tuple[str, ...]]:
+    """Normalize the ``group`` argument to a tuple of names, or ``None`` for "all".
+
+    A bare string is one name, not four characters -- ``str`` is a ``Sequence[str]``,
+    so the ordinary ``tuple(...)`` would turn ``"jmc28-…"`` into a per-character
+    selection that then fails with an unhelpful ``KeyError`` on ``'j'``.
+    """
+    if group is None:
+        return None
+    if isinstance(group, str):
+        return (group,)
+    names = tuple(group)
+    return names or None
+
+
+def _nodes_for_partition(nodes: Sequence[BackupNode], partition: LegPartition) -> list[BackupNode]:
+    """Return the node directories belonging to one partition's legs.
+
+    An unsplit partition holds every selected leg, so this is the identity on the
+    single-pipeline path.
+    """
+    wanted = set(partition.legs)
+    return [node for node in nodes if node.key is not None and node.key.leg in wanted]
+
+
 # ---------------------------------------------------------------------------
 # The runner
 # ---------------------------------------------------------------------------
@@ -449,8 +637,14 @@ class S3BackupAnalysisRunner:
         Defaults to ``AnalysisSpec.default()``.
     states : Sequence[str or float], default ``("first", "last")``
         Validated against each trial's actual windows before anything is staged.
-    group : str, optional
-        Restrict to one run group by name.  Default: every group found.
+    group : str or Sequence[str], optional
+        Restrict to these run groups by name.  Default: every group found.  A bare
+        string is accepted for the one-group case, which is what it was before a
+        sweep could name several.
+    exclude_groups : Iterable[str], optional
+        Run groups to skip, applied *after* ``group``.  Together the two are what
+        lets a 24-edge sweep be resumed or narrowed without falling back to hand-
+        written per-edge invocations.
     trials, legs : Iterable, optional
         Restrict the ``(trial, leg)`` selection.
     flow_name : str, optional
@@ -491,6 +685,26 @@ class S3BackupAnalysisRunner:
         (:func:`~amberscope.rerun.ligands.check_edge_ligands`) and analyse an edge
         with one pooled, unlabeled ligand series.  Does **not** relax the
         single-ligand-leg refusal, which has no legitimate use.
+    auto_legs : bool, default True
+        Split a selection that mixes a dual-topology leg with a single-ligand CBFE
+        leg into one unit per ligand-coherent partition
+        (:func:`~amberscope.rerun.ligands.partition_legs_for_ligands`), instead of
+        refusing it.  ``False`` restores the refusal verbatim
+        (:func:`~amberscope.rerun.ligands.check_leg_ligand_scope`).
+
+        The default is what makes a CBFE campaign re-analyzable in one invocation,
+        and it is safe to default *on* because the only invocations whose behaviour
+        it changes are the ones that exit 1 today.
+    max_total_bytes : int or None, default :data:`DEFAULT_MAX_TOTAL_BYTES`
+        Aggregate download budget across every unit, checked once planning is done.
+        ``None`` removes the cap.
+    keep_going : bool, optional
+        Continue after a unit fails, collecting :class:`RerunFailure` on
+        :attr:`failures` instead of raising.  ``None`` (the default) resolves to
+        ``True`` when more than one **run group** is selected and ``False`` otherwise
+        -- one bad edge must not discard 23 good ones, but a run narrowed to a single
+        edge is being debugged and should raise where it broke.  Counted over groups,
+        not units, so auto-partitioning one edge into three legs stays fail-fast.
     ignore_checkpoint, validate_checkpoint : bool
         Forwarded to :class:`~amberstudio.pipeline.Pipeline`.
     dry_run : bool, default False
@@ -498,6 +712,12 @@ class S3BackupAnalysisRunner:
     argv : Sequence[str], optional
         Recorded in the captured script object.
     node_logger : logging.Logger, optional
+
+    Attributes
+    ----------
+    failures : list[RerunFailure]
+        Populated by :meth:`analyze` when ``keep_going`` is in effect.  Empty means
+        every unit succeeded; a caller returning an exit code should check it.
 
     Raises
     ------
@@ -522,7 +742,8 @@ class S3BackupAnalysisRunner:
         output_root: Path,
         spec: Optional[AnalysisSpec] = None,
         states: Sequence[Union[str, float]] = ("first", "last"),
-        group: Optional[str] = None,
+        group: Optional[Union[str, Sequence[str]]] = None,
+        exclude_groups: Optional[Iterable[str]] = None,
         trials: Optional[Iterable[int]] = None,
         legs: Optional[Iterable[str]] = None,
         flow_name: Optional[str] = None,
@@ -548,6 +769,9 @@ class S3BackupAnalysisRunner:
         validate_checkpoint: bool = False,
         ligands: Sequence[LigandTarget] = (),
         allow_pooled_ligands: bool = False,
+        auto_legs: bool = True,
+        max_total_bytes: Optional[int] = DEFAULT_MAX_TOTAL_BYTES,
+        keep_going: Optional[bool] = None,
         dry_run: bool = False,
         argv: Optional[Sequence[str]] = None,
         node_logger: Optional[logging.Logger] = None,
@@ -564,7 +788,10 @@ class S3BackupAnalysisRunner:
         self.output_root = Path(output_root).resolve()
         self.spec = AnalysisSpec.default() if spec is None else spec
         self.states = tuple(states)
-        self.group = group
+        # Normalized to a tuple so `--group` can be repeated; a bare string still
+        # means one group, which is what every existing library caller passes.
+        self.group = _as_group_names(group)
+        self.exclude_groups = frozenset(exclude_groups or ())
         self.trials = None if trials is None else sorted(set(trials))
         self.legs = None if legs is None else sorted(set(legs))
         self.flow_name = flow_name
@@ -585,18 +812,26 @@ class S3BackupAnalysisRunner:
         self.wnid_prefix = wnid_prefix
         self.ligands = tuple(ligands)
         self.allow_pooled_ligands = allow_pooled_ligands
+        self.auto_legs = auto_legs
+        self.max_total_bytes = max_total_bytes
+        self.keep_going = keep_going
         self.ignore_checkpoint = ignore_checkpoint
         self.validate_checkpoint = validate_checkpoint
         self.dry_run = dry_run
         self.argv = list(argv) if argv is not None else []
         self.node_logger = node_logger if node_logger is not None else logger
+        self.failures: list[RerunFailure] = []
 
         self._s3_client = s3_client
         self._s3_mover = s3_mover
         self._s3_analysis_mover = s3_analysis_mover
         self._index: Optional[BackupIndex] = None
         self._plans: Optional[dict[str, DownloadPlan]] = None
-        self._staged: Optional[dict[str, StagedRun]] = None
+        self._units: Optional[list[RerunUnit]] = None
+        # Keyed by `RerunUnit.key` and filled incrementally, so `analyze()` can stage
+        # one unit at a time (a 90 GB sweep must not download everything before the
+        # first analysis runs) while `fetch()` keeps meaning "stage them all".
+        self._staged: dict[str, StagedRun] = {}
 
     # -- S3 plumbing ------------------------------------------------------
 
@@ -658,22 +893,57 @@ class S3BackupAnalysisRunner:
         return self._index
 
     def groups(self) -> list[BackupGroup]:
-        """Return the run groups this run will process, sorted by name."""
+        """Return the run groups this run will process.
+
+        Sorted by name when the whole backup is taken, and in the caller's own order
+        when ``group`` named them -- an operator who listed the edges to redo gets
+        them back in that order.
+
+        ``group`` selects, ``exclude_groups`` then removes -- in that order, so a
+        sweep can be resumed with ``--exclude-group`` for the edges already done
+        without having to enumerate the ones that remain.
+
+        Returns
+        -------
+        list[BackupGroup]
+
+        Raises
+        ------
+        KeyError
+            From :meth:`~amberscope.rerun.index.BackupIndex.group_for`, for a name
+            that is not in the backup.
+        FileNotFoundError
+            When the backup holds no run group at all, or when the exclusions
+            removed every one of them.
+        """
         index = self.index()
         if self.group is not None:
-            return [index.group_for(self.group)]
-        selected = sorted(index.groups.values(), key=lambda g: g.name)
-        if not selected:
-            raise FileNotFoundError(
-                f"No backup run groups found under {self.s3_backup_url}. "
-                "Expected at least one '<sysname>-<hash>-<date>/' directory."
-            )
+            # `dict.fromkeys` de-duplicates while keeping the caller's order, so a
+            # repeated `--group` does not plan (and publish) the same unit twice.
+            selected = [index.group_for(name) for name in dict.fromkeys(self.group)]
+        else:
+            selected = sorted(index.groups.values(), key=lambda g: g.name)
+            if not selected:
+                raise FileNotFoundError(
+                    f"No backup run groups found under {self.s3_backup_url}. "
+                    "Expected at least one '<sysname>-<hash>-<date>/' directory."
+                )
+
+        if self.exclude_groups:
+            kept = [group for group in selected if group.name not in self.exclude_groups]
+            if not kept:
+                raise FileNotFoundError(
+                    f"Every selected run group under {self.s3_backup_url} was excluded. "
+                    f"Excluded: {', '.join(sorted(self.exclude_groups))}. "
+                    f"Selected before exclusion: {', '.join(group.name for group in selected)}."
+                )
+            selected = kept
         return selected
 
     # -- stage 2: plan ----------------------------------------------------
 
     def plan(self) -> dict[str, DownloadPlan]:
-        """Build one explicit :class:`DownloadPlan` per run group.
+        """Build one explicit :class:`DownloadPlan` per ``(run group, partition)``.
 
         Both ligand-scoping guards run here, per group, **before** the group's
         download plan is built.  The placement is load-bearing: ``run()`` returns
@@ -681,20 +951,25 @@ class S3BackupAnalysisRunner:
         guard living in ``_analyze_one`` or ``ScopeRerunFlow.__init__`` could never
         fire on ``--dry-run`` -- the one command a user runs to check an invocation
         before paying for it.  Here they fire on a dry run *and* before a single byte
-        moves.
+        moves.  The same argument applies to the leg partitioning and to the
+        aggregate byte cap, which is why both also live here.
 
         Returns
         -------
         dict[str, DownloadPlan]
-            Keyed by group name.
+            Keyed by :attr:`RerunUnit.key`, which *is* the group name whenever the
+            group was not split.
 
         Raises
         ------
         FileNotFoundError
             When a run group has no node directory matching the selection.
         ValueError
-            When the ligand list does not fit the selected legs, or an edge would be
-            analysed with no ligand selections at all.
+            When the ligand list does not fit the selected legs (``auto_legs=False``),
+            when an edge would be analysed with no ligand selections at all, or when
+            a split group would publish its partitions on top of each other.
+        RerunTooLargeError
+            When the planned total exceeds ``max_total_bytes``.
         """
         if self._plans is not None:
             return self._plans
@@ -702,6 +977,7 @@ class S3BackupAnalysisRunner:
         index = self.index()
         roles = roles_for(need_trajectories=self.need_trajectories, need_restarts=self.need_restarts)
         plans: dict[str, DownloadPlan] = {}
+        units: list[RerunUnit] = []
         for group in self.groups():
             nodes = group.select(trials=self.trials, legs=self.legs, roles=roles)
             if not nodes:
@@ -710,23 +986,43 @@ class S3BackupAnalysisRunner:
                     f"(trials={self.trials}, legs={self.legs}, roles={roles}). "
                     f"Available: {group.trials}."
                 )
-            self._check_ligand_scope(group, nodes)
-            plan = build_download_plan(
-                nodes,
-                index=index,
-                dest_root=trials_root_for(self.output_root, group.group),
-            )
-            self.node_logger.info("Run group %s: %s", group.name, plan.describe())
-            plans[group.name] = plan
+            for unit in self._units_for(group, nodes):
+                plan = build_download_plan(
+                    _nodes_for_partition(nodes, unit.partition),
+                    index=index,
+                    dest_root=trials_root_for(self.output_root, group.group, unit.subdir),
+                )
+                self.node_logger.info("Run group %s: %s", unit.key, plan.describe())
+                plans[unit.key] = plan
+                units.append(unit)
+
+        self._check_total_bytes(plans)
+        self._units = units
         self._plans = plans
         return plans
 
-    def _check_ligand_scope(self, group: BackupGroup, nodes: Sequence[BackupNode]) -> None:
-        """Run both ligand guards for one run group, before anything is downloaded.
+    def units(self) -> list[RerunUnit]:
+        """Return the ``(run group, leg partition)`` units this run will process.
+
+        Planning is what discovers them -- the partitioning depends on which legs
+        the selection actually matched -- so this triggers :meth:`plan`.
+
+        Returns
+        -------
+        list[RerunUnit]
+            In group-name order, each group's partitions in dual-topology,
+            ``binder_src``, ``binder_dst`` order.
+        """
+        self.plan()
+        assert self._units is not None  # `plan()` always sets it
+        return self._units
+
+    def _units_for(self, group: BackupGroup, nodes: Sequence[BackupNode]) -> list[RerunUnit]:
+        """Guard one run group's ligand scope, then split it into units.
 
         The legs come from the *selected* node directories rather than from
-        ``group.trials``, so ``--leg complex`` narrows what the guards see exactly as
-        it narrows what the run analyses.
+        ``group.trials``, so ``--leg complex`` narrows what the guards and the
+        partitioner see exactly as it narrows what the run analyses.
 
         Parameters
         ----------
@@ -734,9 +1030,48 @@ class S3BackupAnalysisRunner:
             The run group about to be planned.
         nodes : Sequence[BackupNode]
             The node directories ``group.select`` returned.
+
+        Returns
+        -------
+        list[RerunUnit]
         """
         legs = {node.key.leg for node in nodes if node.key is not None}
-        check_leg_ligand_scope(legs, self.ligands)
+        self._check_ligand_scope(group, legs)
+
+        partitions = partition_legs_for_ligands(legs, self.ligands)
+        split = len(partitions) > 1
+        if split:
+            self._check_partition_destination(group, partitions)
+            self.node_logger.info(
+                "Run group %s: %d ligand-coherent leg partition(s) -- %s. Each gets its own "
+                "pipeline, staging tree and analysis sub-prefix.",
+                group.name,
+                len(partitions),
+                "; ".join(
+                    f"{'+'.join(part.legs)} -> {', '.join(ligand.label for ligand in part.ligands) or '<no ligand>'}"
+                    for part in partitions
+                ),
+            )
+        return [RerunUnit(group=group, partition=partition, split=split) for partition in partitions]
+
+    def _check_ligand_scope(self, group: BackupGroup, legs: Iterable[str]) -> None:
+        """Run the ligand guards for one run group, before anything is downloaded.
+
+        Guard A (:func:`~amberscope.rerun.ligands.check_leg_ligand_scope`) only fires
+        when ``auto_legs`` is off; with it on, the same condition forks into
+        :func:`~amberscope.rerun.ligands.partition_legs_for_ligands` instead.  Guard B
+        (:func:`~amberscope.rerun.ligands.check_edge_ligands`) is unconditional and
+        sees the *whole* leg selection: it refuses an edge analysed with no ligands
+        at all, and there is nothing to partition when there are no ligands.
+
+        Parameters
+        ----------
+        group : BackupGroup
+        legs : Iterable[str]
+            The legs the selected node directories cover.
+        """
+        if not self.auto_legs:
+            check_leg_ligand_scope(legs, self.ligands)
         check_edge_ligands(
             sysname=group.sysname,
             legs=legs,
@@ -745,43 +1080,147 @@ class S3BackupAnalysisRunner:
             allow_pooled_ligands=self.allow_pooled_ligands,
         )
 
+    def _check_partition_destination(self, group: BackupGroup, partitions: Sequence[LegPartition]) -> None:
+        """Refuse a split run group that would publish its partitions on top of itself.
+
+        ``rerun_subprefix=None`` is the documented opt-out from the ``rerun/``
+        sub-prefix, and it is exactly what makes the per-partition suffix vanish --
+        at which point all the partitions share one prefix and, since
+        ``scope_trial_collect`` / ``scope_trial_report`` carry no leg component,
+        overwrite each other.  Silent in the absence of a destination: with no
+        ``s3_analysis_url`` the sub-prefix is never composed at all.
+        """
+        if self.s3_analysis_url is None or self.rerun_subprefix:
+            return
+        labels = ", ".join(part.suffix.lstrip("_") or DUAL_TOPOLOGY_DIRNAME for part in partitions)
+        raise ValueError(
+            f"Run group '{group.name}' splits into {len(partitions)} ligand-coherent leg "
+            f"partitions ({labels}), but the rerun sub-prefix was disabled. Every partition "
+            "publishes the same 'scope_trial_collect' / 'scope_trial_report' node ids -- they "
+            "carry no leg component -- so with one shared prefix they would overwrite each "
+            "other, and `S3Mover.upload` is mode='sync', delete=False, so the survivors would "
+            "still look like one coherent result.\n"
+            "Either:\n"
+            "  * drop --no-rerun-subprefix: the base ('rerun') gains each partition's suffix, "
+            "giving rerun/, rerun_binder_src/ and rerun_binder_dst/; or\n"
+            "  * restrict this invocation to a single leg with --leg, which leaves nothing to "
+            "partition."
+        )
+
+    def _check_total_bytes(self, plans: Mapping[str, DownloadPlan]) -> None:
+        """Log the planned aggregate, and abort when it exceeds the budget.
+
+        Aggregate rather than per-unit: a per-unit cap on a 72-unit sweep passes 72
+        times and still downloads the whole backup.
+        """
+        total = sum(plan.total_bytes for plan in plans.values())
+        objects = sum(len(plan) for plan in plans.values())
+        self.node_logger.info(
+            "Planned %d group/partition unit(s): %d object(s), %s.",
+            len(plans),
+            objects,
+            human_bytes(total),
+        )
+        if self.max_total_bytes is None or total <= self.max_total_bytes:
+            return
+        raise RerunTooLargeError(
+            f"This invocation would download {human_bytes(total)} ({total} bytes) in "
+            f"{objects} object(s) across {len(plans)} group/partition unit(s), which is more "
+            f"than the {human_bytes(self.max_total_bytes)} budget "
+            f"(--max-total-bytes {self.max_total_bytes}).\n"
+            "A whole-campaign sweep with the default analysis preset is essentially the entire "
+            "backup, so the total is checked here -- before the first byte moves, and on "
+            "--dry-run too.\n"
+            "Either raise the budget (--max-total-bytes, or 0 for no cap), or narrow the sweep:\n"
+            "  * --group / --exclude-group  select run groups;\n"
+            "  * --leg                      selects legs.\n"
+            "--no-trajectories is deliberately NOT suggested here: it does shrink the download, but "
+            "staging then fails anyway because TrialPayload.is_complete requires a trajectory, so "
+            "the run dies after paying the download cost. See the xfail regression test "
+            "`test_a_rem_only_run_should_fetch_without_a_trajectory_but_currently_cannot`."
+        )
+
     # -- stage 3: fetch ---------------------------------------------------
 
     def fetch(self) -> dict[str, StagedRun]:
-        """Execute every plan and stage each group as a pipeline tree.
+        """Execute every plan and stage each unit as its own pipeline tree.
 
         Returns
         -------
         dict[str, StagedRun]
-            Keyed by group name.
+            Keyed by :attr:`RerunUnit.key`.  Already-staged units are returned from
+            the cache rather than downloaded again.
         """
-        if self._staged is not None:
-            return self._staged
-
         plans = self.plan()
-        staged: dict[str, StagedRun] = {}
-        for group in self.groups():
-            run_download_plan(plans[group.name], self._mover(), node_logger=self.node_logger)
-            staged_run = stage_run_group(
-                group,
-                stage_root=self.output_root,
-                flow_name=group.resolve_flow_name(self.flow_name),
-                trials=None if self.trials is None and self.legs is None else self._wanted_pairs(group),
-                target=self.target,
-                strict_trials=self.strict_trials,
-            )
-            self._validate_states(staged_run)
-            staged[group.name] = staged_run
-        self._staged = staged
-        return staged
+        for unit in self.units():
+            self._fetch_one(unit, plans[unit.key])
+        return self._staged
 
-    def _wanted_pairs(self, group: BackupGroup) -> list[tuple[int, str]]:
-        """Return the ``(trial, leg)`` pairs left after the trial/leg filters."""
+    def _fetch_one(self, unit: RerunUnit, plan: DownloadPlan) -> StagedRun:
+        """Download and stage one unit, memoized on :attr:`RerunUnit.key`.
+
+        Called per unit from :meth:`analyze` rather than through :meth:`fetch`, so a
+        sweep interleaves fetching and analysing instead of pulling every byte of
+        every group up front.
+
+        Parameters
+        ----------
+        unit : RerunUnit
+        plan : DownloadPlan
+            ``self.plan()[unit.key]``, passed in so the caller's lookup is not
+            repeated.
+
+        Returns
+        -------
+        StagedRun
+        """
+        cached = self._staged.get(unit.key)
+        if cached is not None:
+            return cached
+
+        run_download_plan(plan, self._mover(), node_logger=self.node_logger)
+        staged_run = stage_run_group(
+            unit.group,
+            stage_root=self.output_root,
+            subdir=unit.subdir,
+            flow_name=unit.group.resolve_flow_name(self.flow_name),
+            trials=self._staged_pairs(unit),
+            target=self.target,
+            strict_trials=self.strict_trials,
+        )
+        self._validate_states(staged_run)
+        self._staged[unit.key] = staged_run
+        return staged_run
+
+    def _staged_pairs(self, unit: RerunUnit) -> Optional[list[tuple[int, str]]]:
+        """Return the ``(trial, leg)`` pairs to stage, or ``None`` for "all of them".
+
+        ``None`` is not the same as the full list to
+        :func:`~amberscope.rerun.stage.stage_run_group`, which reads
+        ``trials is not None`` to decide whether it was given a restriction -- so the
+        unrestricted case keeps taking the branch it always took.
+        """
+        if self.trials is None and self.legs is None and not unit.split:
+            return None
+        return self._wanted_pairs(unit.group, legs=unit.partition.legs if unit.split else None)
+
+    def _wanted_pairs(self, group: BackupGroup, *, legs: Optional[Sequence[str]] = None) -> list[tuple[int, str]]:
+        """Return the ``(trial, leg)`` pairs left after the trial/leg filters.
+
+        Parameters
+        ----------
+        group : BackupGroup
+        legs : Sequence[str], optional
+            Overrides ``self.legs``.  A partitioned unit passes its own legs, which
+            are already a subset of ``self.legs`` -- the partitioner is fed the legs
+            ``group.select`` returned, and those have been filtered already.
+        """
+        wanted_legs = self.legs if legs is None else list(legs)
         pairs = group.trials
         if self.trials is not None:
             pairs = [pair for pair in pairs if pair[0] in set(self.trials)]
-        if self.legs is not None:
-            pairs = [pair for pair in pairs if pair[1] in set(self.legs)]
+        if wanted_legs is not None:
+            pairs = [pair for pair in pairs if pair[1] in set(wanted_legs)]
         return pairs
 
     def _validate_states(self, staged: StagedRun) -> None:
@@ -796,29 +1235,95 @@ class S3BackupAnalysisRunner:
     # -- stage 4: analyze -------------------------------------------------
 
     def analyze(self) -> list[RerunResult]:
-        """Build and launch one pipeline per staged run group.
+        """Stage and launch one pipeline per ``(run group, leg partition)`` unit.
+
+        Fetching happens per unit here rather than through :meth:`fetch`, so a
+        90 GB sweep is not fully downloaded before the first analysis starts, and so
+        a unit that fails to download is one failed unit rather than a dead sweep.
 
         Returns
         -------
         list[RerunResult]
-            One per run group, in group-name order.
-        """
-        return [self._analyze_one(staged) for _group_name, staged in sorted(self.fetch().items())]
+            One per **successful** unit, in unit order.  Failures, when
+            ``keep_going`` is in effect, land on :attr:`failures` instead; a caller
+            producing an exit code must check it, since an all-failed sweep still
+            returns normally.
 
-    def _analyze_one(self, staged: StagedRun) -> RerunResult:
-        """Run one staged group end to end."""
+        Raises
+        ------
+        Exception
+            Whatever a unit raised, when ``keep_going`` resolves to ``False``.
+        """
+        plans = self.plan()
+        units = self.units()
+        keep_going = self._should_keep_going(units)
+
+        results: list[RerunResult] = []
+        self.failures = []
+        for unit in units:
+            try:
+                staged = self._fetch_one(unit, plans[unit.key])
+                results.append(self._analyze_one(unit, staged))
+            except Exception as exc:
+                if not keep_going:
+                    raise
+                # `exc_info` on purpose: the summary carries one line per failure, and
+                # the traceback is the only way to tell a missing object from a broken
+                # artifact map after a 72-unit sweep has finished.
+                self.node_logger.error("Unit %s failed: %s: %s", unit.key, type(exc).__name__, exc, exc_info=True)
+                self.failures.append(
+                    RerunFailure(unit=unit.key, group_name=unit.group.name, error=f"{type(exc).__name__}: {exc}")
+                )
+        self._log_outcome(len(results), keep_going)
+        return results
+
+    def _should_keep_going(self, units: Sequence[RerunUnit]) -> bool:
+        """Resolve the keep-going policy for a run over ``units``.
+
+        ``None`` means "whatever fits this run": a sweep keeps going because one bad
+        edge must not discard the others, while a run over a single edge raises where
+        it broke, which is what a user debugging that edge wants.
+
+        Counted over **run groups, not units**.  Auto-partitioning turns one CBFE edge
+        into three units, so counting units would silently flip a deliberately narrowed
+        ``--group <edge> --dual-topology`` into keep-going and swallow a failed leg into
+        :attr:`failures` -- where a library caller that does not inspect it sees a normal
+        return with a third of the analysis quietly missing.  The operator's unit of
+        intent is the edge they asked for, so that is what decides.
+        """
+        if self.keep_going is not None:
+            return self.keep_going
+        return len({unit.group.name for unit in units}) > 1
+
+    def _log_outcome(self, succeeded: int, keep_going: bool) -> None:
+        """Log the per-unit summary a sweep ends with."""
+        if not self.failures:
+            if succeeded > 1:
+                self.node_logger.info("All %d group/partition unit(s) completed.", succeeded)
+            return
+        listed = "\n".join(f"  - {failure.unit}: {failure.error}" for failure in self.failures)
+        self.node_logger.error(
+            "%d of %d group/partition unit(s) failed (keep_going=%s):\n%s",
+            len(self.failures),
+            succeeded + len(self.failures),
+            keep_going,
+            listed,
+        )
+
+    def _analyze_one(self, unit: RerunUnit, staged: StagedRun) -> RerunResult:
+        """Run one staged unit end to end."""
         # Deferred so `amberscope.flows` can import `close_pipeline_loggers` from this
         # module without a cycle. `flows/__init__` also orders `.rerun` first, but this
         # is the guarantee.
         from amberscope.flows.rerun import ScopeRerunFlow, build_rerun_sources
 
-        analysis_url = self._resolve_analysis_url()
+        analysis_url = self._resolve_analysis_url(unit.partition.suffix)
         if analysis_url is not None:
             self._check_destination(staged, analysis_url)
 
         sources = build_rerun_sources(staged, target=self.target)
         flow = ScopeRerunFlow(
-            f"scopererun_{staged.sysname}",
+            self._pipeline_name(unit, staged),
             sources=sources,
             spec=self.spec,
             states=self.states,
@@ -831,7 +1336,10 @@ class S3BackupAnalysisRunner:
             s3_analysis_url=analysis_url,
             s3_mover=self._s3_analysis_mover,
             s3_analysis_kwargs=self._analysis_kwargs(staged),
-            ligands=self.ligands,
+            # This partition's ligands, not the runner's: the whole point of the split
+            # is that `binder_src` gets one of them. For an unsplit run the two are the
+            # same object contents, so nothing about the existing graph moves.
+            ligands=unit.partition.ligands,
         )
 
         result = RerunResult(
@@ -845,29 +1353,42 @@ class S3BackupAnalysisRunner:
             analysis_url=analysis_url,
             trials=[(t.trial, t.leg) for t in staged.trials],
             skipped_trials=list(staged.skipped),
+            partition_suffix=unit.partition.suffix,
+            legs=list(unit.partition.legs),
         )
 
         if self.dry_run:
             self.node_logger.info(
                 "[DRY RUN] %s would publish %d node director(ies) under %s",
-                staged.group.name,
+                unit.key,
                 len(result.node_ids),
                 analysis_url or "<no destination>",
             )
             return result
 
-        pipeline = self._build_pipeline(staged, flow, result)
+        pipeline = self._build_pipeline(unit, staged, flow, result)
         try:
             pipeline.launch()
         finally:
+            # Per unit, not per sweep. FD growth is per *node run*, and a 72-pipeline
+            # sweep is exactly where an un-closed handler per node exhausts the limit.
             close_pipeline_loggers(pipeline)
         result.launched = True
         return result
 
-    def _build_pipeline(self, staged: StagedRun, flow: Any, result: RerunResult) -> Pipeline:
+    def _pipeline_name(self, unit: RerunUnit, staged: StagedRun) -> str:
+        """Name the pipeline (and its flow) after the unit, not just the system.
+
+        The suffix is empty for an unsplit run, so this is the name it always had.
+        It is legibility only: ``ScopeRerunFlow``'s name reaches no work node id, so
+        it cannot change the published key set.
+        """
+        return f"scopererun_{staged.sysname}{unit.partition.suffix}"
+
+    def _build_pipeline(self, unit: RerunUnit, staged: StagedRun, flow: Any, result: RerunResult) -> Pipeline:
         """Construct the pipeline and override its captured script before wiring."""
         pipeline = Pipeline(
-            f"scopererun_{staged.sysname}",
+            self._pipeline_name(unit, staged),
             cwd=staged.cwd,
             scheduler=ReferenceScheduler(
                 max_cores=self.analysis_max_cores,
@@ -903,11 +1424,18 @@ class S3BackupAnalysisRunner:
 
     # -- overwrite safety -------------------------------------------------
 
-    def _resolve_analysis_url(self) -> Optional[str]:
-        """Return the composed destination URL, sub-prefix included."""
+    def _resolve_analysis_url(self, partition_suffix: str = "") -> Optional[str]:
+        """Return the composed destination URL, sub-prefix included.
+
+        ``rerun_subprefix`` is the **base**; a partition appends its own suffix to
+        it, so one sweep publishes under ``rerun/``, ``rerun_binder_src/`` and
+        ``rerun_binder_dst/``.  An unsplit run passes the empty suffix and lands
+        exactly where it did before.
+        """
         if self.s3_analysis_url is None:
             return None
-        return compose_analysis_url(self.s3_analysis_url, self.rerun_subprefix)
+        subprefix = f"{self.rerun_subprefix}{partition_suffix}" if self.rerun_subprefix else self.rerun_subprefix
+        return compose_analysis_url(self.s3_analysis_url, subprefix)
 
     def _analysis_kwargs(self, staged: StagedRun) -> dict[str, Any]:
         """Build the pinned-identity kwargs forwarded to the uploader.
@@ -997,28 +1525,32 @@ class S3BackupAnalysisRunner:
     # -- the whole thing --------------------------------------------------
 
     def run(self) -> list[RerunResult]:
-        """Index, plan, fetch and analyse every selected run group.
+        """Index, plan, fetch and analyse every selected unit.
 
         Returns
         -------
         list[RerunResult]
-            One per run group.  A ``dry_run`` returns results with
-            ``launched=False`` and downloads nothing.
+            One per ``(run group, leg partition)`` unit.  A ``dry_run`` returns
+            results with ``launched=False`` and downloads nothing; a keep-going
+            sweep returns only the units that succeeded, with the rest on
+            :attr:`failures`.
         """
         self.index()
         plans = self.plan()
         if self.dry_run:
-            return [self._dry_run_result(group, plans[group.name]) for group in self.groups()]
+            return [self._dry_run_result(unit, plans[unit.key]) for unit in self.units()]
         return self.analyze()
 
-    def _dry_run_result(self, group: BackupGroup, plan: DownloadPlan) -> RerunResult:
-        """Report what a run would fetch and publish, without touching anything."""
+    def _dry_run_result(self, unit: RerunUnit, plan: DownloadPlan) -> RerunResult:
+        """Report what a unit would fetch and publish, without touching anything."""
+        group = unit.group
         resolved_flow = group.resolve_flow_name(self.flow_name)
-        analysis_url = self._resolve_analysis_url()
+        analysis_url = self._resolve_analysis_url(unit.partition.suffix)
         self.node_logger.info(
-            "[DRY RUN] %s: %s; flow name %r (from %s); destination %s",
-            group.name,
+            "[DRY RUN] %s: %s; legs %s; flow name %r (from %s); destination %s",
+            unit.key,
             plan.describe(),
+            ", ".join(unit.partition.legs) or "<none>",
             resolved_flow.name,
             resolved_flow.source,
             analysis_url or "<none>",
@@ -1029,9 +1561,11 @@ class S3BackupAnalysisRunner:
             unique_hash=group.group.unique_hash,
             date_str=group.group.date_str,
             flow_name=resolved_flow,
-            cwd=Path(self.output_root, group.name),
+            cwd=run_group_cwd(self.output_root, group.group, unit.subdir),
             node_ids=[],
             analysis_url=analysis_url,
-            trials=self._wanted_pairs(group),
+            trials=self._wanted_pairs(group, legs=unit.partition.legs if unit.split else None),
             launched=False,
+            partition_suffix=unit.partition.suffix,
+            legs=list(unit.partition.legs),
         )

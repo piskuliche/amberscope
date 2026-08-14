@@ -48,36 +48,56 @@ def write_multi_file_archive(sources: list[Path], destination: Path) -> None:
                     tar.add(source, arcname=source.name)
 
 
-def bulk_files(sysname: str = SYSNAME) -> dict[str, str]:
+def bulk_files(sysname: str = SYSNAME, *, prefix: str = "complex") -> dict[str, str]:
     """Filename -> content for one trial's "out" filter node.
 
     Mirrors what ``Filter(artifact_types=(BaseTrajectoryStatesFile, RunConfigFile),
     in_or_out="out")`` passes to the uploader: everything a ``LambdaMDRun`` emitted
     except the trajectories.
+
+    Parameters
+    ----------
+    sysname : str
+    prefix : str, default ``"complex"``
+        The artifact-class filename prefix -- ``"complex"`` or ``"binder"``, i.e.
+        :func:`~amberscope.rerun.keys.env_for_leg`'s return value.  Every default
+        caller in this module is a ``complex``-leg fixture, so the default
+        reproduces exactly what every existing test built before this parameter
+        existed.  A ``binder_src``/``binder_dst`` fixture must pass ``"binder"``, or
+        staging fails at ``assert_candidate_class`` -- the artifact registry has no
+        ``Binder*`` candidate for a ``complex_``-prefixed filename (and vice versa).
+        The reference restart follows the same rule with an extra ``ref`` token
+        (``f"{prefix}ref_{sysname}.rst7"``): ``BinderLigandReferenceRestart.prefix``
+        is ``"binderref"``, ``ComplexProteinLigandReferenceRestart.prefix`` is
+        ``"complexref"``.  The remlog is prefix-independent (``Remlog.prefix`` is
+        always ``"remd"``, both legs).
     """
     files: dict[str, str] = {
-        f"complex_{sysname}.parm7": "%VERSION fake topology\n",
-        f"complexref_{sysname}.rst7": "reference\n  3\n",
+        f"{prefix}_{sysname}.parm7": "%VERSION fake topology\n",
+        f"{prefix}ref_{sysname}.rst7": "reference\n  3\n",
         f"remd_{sysname}.log": "# Replica Exchange log\n",
         "lambda.sch": "0.00000\n1.00000\n",
         f"{sysname}.groupfile": "-O -i x.mdin\n",
         "rest.in": "&rst iat=1,2 /\n",
     }
     for clambda in LAMBDAS:
-        files[f"complex_{sysname}_{clambda}.rst7"] = f"restart {clambda}\n  3\n"
+        files[f"{prefix}_{sysname}_{clambda}.rst7"] = f"restart {clambda}\n  3\n"
         # `BaseMdoutStates(check=True)` greps for this marker; a live run always has it.
-        files[f"complex_{sysname}_{clambda}.mdout"] = f"mdout {clambda}\n|  Total wall time:  12\n"
+        files[f"{prefix}_{sysname}_{clambda}.mdout"] = f"mdout {clambda}\n|  Total wall time:  12\n"
         files[f"LambdaMDRun_{clambda}.mdin"] = f"&cntrl clambda={clambda} /\n"
     return files
 
 
-def write_source_files(directory: Path, sysname: str = SYSNAME) -> Path:
-    """Write the uncompressed originals every backup node is built from."""
+def write_source_files(directory: Path, sysname: str = SYSNAME, *, prefix: str = "complex") -> Path:
+    """Write the uncompressed originals every backup node is built from.
+
+    See :func:`bulk_files` for ``prefix``.
+    """
     directory.mkdir(parents=True, exist_ok=True)
-    for name, content in bulk_files(sysname).items():
+    for name, content in bulk_files(sysname, prefix=prefix).items():
         (directory / name).write_text(content, encoding="utf-8")
     for clambda in LAMBDAS:
-        (directory / f"complex_{sysname}_{clambda}.nc").write_bytes(b"CDF\x01fake-trajectory")
+        (directory / f"{prefix}_{sysname}_{clambda}.nc").write_bytes(b"CDF\x01fake-trajectory")
     return directory
 
 
@@ -118,6 +138,99 @@ def build_backup_tree(
 
     if include_script:
         script = group_dir / f"run-s3backup_{FLOW_NAME}-{group_name}.py"
+        script.write_text("# captured invocation script\n", encoding="utf-8")
+    return group_dir
+
+
+#: A CBFE (opt-)production flow name, for the convention-A node ids below.
+CBFE_FLOW_NAME = "cbfeoptproduction"
+
+#: The three legs a real CBFE campaign edge carries -- one dual-topology
+#: (``complex``, both ligands) and two single-ligand ones.
+CBFE_LEGS: tuple[str, ...] = ("complex", "binder_src", "binder_dst")
+
+
+def build_cbfe_backup_tree(
+    root: Path,
+    source_root: Path,
+    *,
+    trials: tuple[int, ...] = (0,),
+    legs: tuple[str, ...] = CBFE_LEGS,
+    group_name: str = GROUP_NAME,
+    prefix: str = PREFIX,
+    sysname: str = SYSNAME,
+    flow_name: str = CBFE_FLOW_NAME,
+    include_script: bool = True,
+) -> Path:
+    """Materialize a **convention-A** (CBFE) backup tree under ``root``.
+
+    ``build_backup_tree`` above writes convention-B node ids
+    (``t{trial}_{leg}[-{group}]``), whose leg alternation
+    (:data:`~amberscope.rerun.keys.CONVENTION_B_RE`) is only ``complex|binder`` --
+    it has no ``binder_src``/``binder_dst`` branch at all. A CBFE-shaped tree needs
+    the *other* grammar, :data:`~amberscope.rerun.keys.CONVENTION_A_RE`, which
+    carries the leg **and** the flow name in the node id:
+
+    - the "out" filter (topology, restarts, remlog, ``.mdout``, ...):
+      ``filterout_{leg}_trajs_backup_t{trial}_{flow_name}``
+    - the endpoint filter (the per-lambda ``.nc`` trajectories):
+      ``endpoint_{leg}filter_t{trial}_{flow_name}``
+
+    No dedicated restart node is written (:data:`~amberscope.rerun.keys.ROLE_RESTART`
+    is off by default in :func:`~amberscope.rerun.fetch.roles_for`, same as
+    :func:`build_backup_tree`).
+
+    Unlike :func:`build_backup_tree` -- whose fixed ``complex_``-prefixed content
+    is a documented harness limitation for a ``binder`` leg
+    (``tests/rerun/test_runner.py::test_a_legs_only_filter_takes_the_wanted_pairs_branch``) --
+    this builder writes each leg its **own** source tree, prefixed for the
+    artifact class :func:`~amberscope.rerun.keys.env_for_leg` actually resolves it
+    to (``complex`` or ``binder``; see :func:`bulk_files`). So content built here
+    stages all the way through :func:`~amberscope.rerun.stage.stage_run_group`,
+    which a shared ``complex_``-prefixed source cannot for ``binder_src`` /
+    ``binder_dst``.
+
+    Parameters
+    ----------
+    root : Path
+        Stand-in for a bucket.
+    source_root : Path
+        Scratch directory; one leg-prefixed source subdirectory is written under
+        it per leg (``source_root/<leg>/``).
+    trials : tuple[int, ...], default ``(0,)``
+    legs : tuple[str, ...], default :data:`CBFE_LEGS`
+    group_name, prefix, sysname : str
+    flow_name : str, default :data:`CBFE_FLOW_NAME`
+        Embedded in every node id, so it needs no captured-script recovery --
+        convention A resolves it in-band (``FlowName(..., FLOW_NAME_FROM_NODE_ID)``).
+    include_script : bool, default True
+        Also write the bare captured-script object, named the way a real
+        ``optcbfetims`` capture is (``amberscope_plans/scopererun-campaign-sweep-26-08-14.md``).
+
+    Returns
+    -------
+    Path
+        The run-group directory.
+    """
+    from amberscope.rerun.keys import env_for_leg
+
+    group_dir = root / prefix / group_name
+    for leg in legs:
+        env = env_for_leg(leg)
+        source = write_source_files(source_root / leg, sysname, prefix=env)
+        for trial in trials:
+            bulk = group_dir / f"filterout_{leg}_trajs_backup_t{trial}_{flow_name}-{group_name}"
+            for name in bulk_files(sysname, prefix=env):
+                write_single_file_archive(source / name, bulk / f"{name}.tar.zst")
+
+            endpoint = group_dir / f"endpoint_{leg}filter_t{trial}_{flow_name}-{group_name}"
+            endpoint.mkdir(parents=True, exist_ok=True)
+            for clambda in LAMBDAS:
+                name = f"{env}_{sysname}_{clambda}.nc"
+                shutil.copy2(source / name, endpoint / name)
+
+    if include_script:
+        script = group_dir / f"optcbfetims-s3backup_{flow_name}-{group_name}.py"
         script.write_text("# captured invocation script\n", encoding="utf-8")
     return group_dir
 

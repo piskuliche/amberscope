@@ -20,6 +20,14 @@ getting it wrong both fail *late* and *quietly*:
 Both live here rather than in the flow or the runner so the two callers share one
 implementation, and so the whole policy is testable with no I/O.
 
+Guard A is also a **fork**, not only a wall.  :func:`partition_legs_for_ligands`
+answers the question the refusal poses -- "what would a ligand-coherent selection
+have been?" -- so :class:`~amberscope.rerun.runner.S3BackupAnalysisRunner` can split
+one invocation into several ligand-coherent runs instead of exiting.  The refusal
+stays reachable (``--no-auto-legs``) and stays the *only* correct answer for a caller
+that cannot split: :class:`~amberscope.flows.rerun.ScopeRerunFlow` builds exactly one
+graph, so it still calls :func:`check_leg_ligand_scope` directly.
+
 Import direction
 ----------------
 ``injection/*`` must never import from ``rerun/``.  This module depends on
@@ -30,6 +38,7 @@ direction.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 from amberstudio.systems import EDGE_SEPARATOR
@@ -37,7 +46,14 @@ from amberstudio.systems import EDGE_SEPARATOR
 from amberscope.injection.spec import AnalysisSpec, LigandTarget, is_per_ligand
 from amberscope.rerun.keys import env_for_leg
 
-__all__ = ("SINGLE_LIGAND_LEGS", "is_edge_sysname", "check_leg_ligand_scope", "check_edge_ligands")
+__all__ = (
+    "SINGLE_LIGAND_LEGS",
+    "LegPartition",
+    "is_edge_sysname",
+    "check_leg_ligand_scope",
+    "check_edge_ligands",
+    "partition_legs_for_ligands",
+)
 
 #: Legs that hold exactly **one** ligand even on a dual-topology edge.
 #:
@@ -46,6 +62,20 @@ __all__ = ("SINGLE_LIGAND_LEGS", "is_edge_sysname", "check_leg_ligand_scope", "c
 #: ``binder_dst`` each hold their own single ligand in water.  RBFE is uniform --
 #: both of its legs are dual-topology -- so it never appears here.
 SINGLE_LIGAND_LEGS = frozenset({"binder_src", "binder_dst"})
+
+#: Which ligand of a dual-topology pair each single-ligand leg holds, **by position**
+#: in the ligand list.
+#:
+#: Positional rather than by label, because the pair comes from
+#: :func:`~amberscope.injection.inject.dual_topology_ligands`, whose own labels are
+#: documented as positional: ``lig1`` is the *source* ligand (``resname L01``) and
+#: ``lig2`` the *destination* one (``resname L02``) -- exactly what ``binder_src``
+#: and ``binder_dst`` respectively hold.  Matching on the label text would break the
+#: moment a caller passes ``--ligand`` with names of its own.
+#:
+#: The insertion order (src, then dst) is also the order
+#: :func:`partition_legs_for_ligands` emits its single-ligand partitions in.
+_LIGAND_INDEX_BY_LEG: dict[str, int] = {"binder_src": 0, "binder_dst": 1}
 
 
 def is_edge_sysname(sysname: str) -> bool:
@@ -87,6 +117,12 @@ def check_leg_ligand_scope(legs: Iterable[str], ligands: Sequence[LigandTarget])
     is exactly the right thing to ask for -- that leg has one ligand and it needs a
     selection -- so there is deliberately no opt-out for this guard.
 
+    A caller that *can* split the run calls :func:`partition_legs_for_ligands`
+    instead, which answers this refusal rather than raising it.  This message stays
+    reachable behind ``scopererun --no-auto-legs``, and stays the only correct
+    outcome for :class:`~amberscope.flows.rerun.ScopeRerunFlow`, which builds one
+    graph and has nothing to split it into.
+
     Parameters
     ----------
     legs : Iterable[str]
@@ -125,6 +161,117 @@ def check_leg_ligand_scope(legs: Iterable[str], ligands: Sequence[LigandTarget])
         "'scope_trial_report') carry no leg component, so two runs over one group would "
         "otherwise overwrite each other in S3."
     )
+
+
+@dataclass(frozen=True)
+class LegPartition:
+    """One ligand-coherent slice of a leg selection.
+
+    The unit a campaign sweep iterates over together with a run group: a set of
+    legs, the ligands that are physically present on *all* of them, and the suffix
+    that keeps this slice's outputs from colliding with its siblings'.
+
+    Attributes
+    ----------
+    legs : tuple[str, ...]
+        The legs this partition analyses, sorted.  Disjoint from every sibling
+        partition's, so no payload byte is ever downloaded twice.
+    ligands : tuple[LigandTarget, ...]
+        The ligand list to forward to ``inject_analysis`` **for these legs only**.
+        The injector takes one flat list per call, which is precisely why the legs
+        have to be split before it is reached rather than after.
+    suffix : str
+        ``""`` for the dual-topology partition, ``"_binder_src"`` /
+        ``"_binder_dst"`` for the single-ligand ones.  It is appended to the S3
+        sub-prefix and to the staging directory, because ``scope_trial_collect``
+        and ``scope_trial_report`` are fixed node ids carrying no leg component --
+        two partitions publishing under one prefix would overwrite each other, and
+        two partitions staging into one ``cwd`` would collide on disk first.
+
+        The empty string is deliberate: a run that does *not* split keeps exactly
+        the keys and paths it has today.
+
+    Examples
+    --------
+    >>> LegPartition(legs=("complex",), ligands=(), suffix="").suffix
+    ''
+    """
+
+    legs: tuple[str, ...]
+    ligands: tuple[LigandTarget, ...]
+    suffix: str = ""
+
+
+def partition_legs_for_ligands(
+    legs: Iterable[str],
+    ligands: Sequence[LigandTarget],
+) -> tuple[LegPartition, ...]:
+    """Split a leg selection into ligand-coherent partitions (guard A's fork).
+
+    The rule is guard A's condition, answered instead of refused: when two or more
+    ligands were requested **and** the selection includes a member of
+    :data:`SINGLE_LIGAND_LEGS`, the legs are split so that every partition carries
+    only ligands its legs actually hold.  The dual-topology legs keep the whole
+    list; ``binder_src`` keeps ligand 1 and ``binder_dst`` keeps ligand 2, matched
+    **positionally** (see :data:`_LIGAND_INDEX_BY_LEG`).
+
+    In every other case exactly one partition comes back, carrying the selection
+    unchanged.  That is the load-bearing half of this function: ABFE and RBFE never
+    reach the split branch (RBFE's two legs are both dual-topology), so their graphs,
+    their staging paths and their published S3 keys are bit-identical to what they
+    were before this function existed.
+
+    Note the condition is guard A's, *not* "a dual-topology leg is also present":
+    ``--leg binder_src --leg binder_dst --dual-topology`` selects no dual-topology
+    leg at all and is refused today, so it must be partitioned too -- otherwise the
+    fork would leave the one invocation shape guard A exists for unhandled.  The
+    result of that is two single-ligand partitions and no base one.
+
+    Parameters
+    ----------
+    legs : Iterable[str]
+        The legs this run will analyse, e.g. ``{"complex", "binder_src"}``.
+    ligands : Sequence[LigandTarget]
+        The flat ligand list the caller asked for.  A list longer than two is
+        passed through whole to the dual-topology partition; only positions 0 and 1
+        are meaningful to a single-ligand leg.
+
+    Returns
+    -------
+    tuple[LegPartition, ...]
+        At least one, ordered dual-topology first, then ``binder_src``, then
+        ``binder_dst``.  Every partition satisfies :func:`check_leg_ligand_scope`.
+
+    Examples
+    --------
+    >>> from amberscope.injection.inject import dual_topology_ligands
+    >>> mixed = partition_legs_for_ligands(("complex", "binder_src", "binder_dst"), dual_topology_ligands())
+    >>> [(part.legs, part.suffix) for part in mixed]
+    [(('complex',), ''), (('binder_src',), '_binder_src'), (('binder_dst',), '_binder_dst')]
+    >>> [[ligand.label for ligand in part.ligands] for part in mixed]
+    [['lig1', 'lig2'], ['lig1'], ['lig2']]
+
+    An RBFE edge holds both ligands on both legs, so nothing is split:
+
+    >>> rbfe = partition_legs_for_ligands(("complex", "binder"), dual_topology_ligands())
+    >>> [(part.legs, part.suffix) for part in rbfe]
+    [(('binder', 'complex'), '')]
+    """
+    selected = tuple(sorted(set(legs)))
+    requested = tuple(ligands)
+    single = [leg for leg in selected if leg in SINGLE_LIGAND_LEGS]
+
+    if len(requested) < 2 or not single:
+        return (LegPartition(legs=selected, ligands=requested, suffix=""),)
+
+    partitions: list[LegPartition] = []
+    dual_topology = tuple(leg for leg in selected if leg not in SINGLE_LIGAND_LEGS)
+    if dual_topology:
+        partitions.append(LegPartition(legs=dual_topology, ligands=requested, suffix=""))
+    for leg, index in _LIGAND_INDEX_BY_LEG.items():
+        if leg in single:
+            partitions.append(LegPartition(legs=(leg,), ligands=(requested[index],), suffix=f"_{leg}"))
+    return tuple(partitions)
 
 
 def check_edge_ligands(
