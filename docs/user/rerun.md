@@ -123,8 +123,20 @@ scopererun s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11 \
 
 #### Execution
 
-- `--max-cores N` (default `1`)
-  - Scheduler cores.
+- `--max-cores N` (default `4`)
+  - Scheduler cores. **Do not lower this below `AnalysisSpec.contacts_min_cores` (4).** The ProLIF
+    contacts node that `--analysis default` puts on every *complex* leg declares `min_cores=4`, and
+    the scheduler allocates `max_cores // node.min_cores` workers — so `--max-cores 1` gives it zero
+    and kills the whole unit with:
+
+    ```
+    Not enough resources to run <node>, asking for 0 GPUs and 4 CPUs. Available GPUs: 0 and CPUS: 1.
+    ```
+
+    The GPU half of that message is a red herring: it asks for 0 and gets 0. Only the CPU half fails.
+    Because `contacts` requires a protein, the failure hits **complex legs only** — every binder leg
+    of the same sweep publishes normally, so the run looks partly successful. Raise the flag to give
+    ProLIF more concurrency (`--max-cores 12` runs three contacts nodes at once).
 
 - `--link-trajectory {auto,always,never}` (default `auto`)
   - How `ScopeStateSlice` materializes the sliced trajectory.

@@ -32,6 +32,7 @@ from amberscope.injection.spec import AnalysisSpec, LigandTarget
 
 __all__ = (
     "ANALYSIS_PRESETS",
+    "DEFAULT_MAX_CORES",
     "build_parser",
     "main",
     "parse_byte_size",
@@ -43,6 +44,18 @@ __all__ = (
 )
 
 logger = logging.getLogger("amberscope.cli.rerun")
+
+#: ``--max-cores`` default; mirrors ``runner.DEFAULT_ANALYSIS_MAX_CORES``.
+#:
+#: Derived from the same source rather than imported, because importing it would pull
+#: the whole S3 stack into ``build_parser`` and ``--help`` must work on an install
+#: without the ``aws`` extra -- the same reason ``--max-total-bytes`` defaults to
+#: ``None`` here and takes the runner's value in :func:`main`. That trick does not
+#: work for this flag: ``None`` is a legitimate-looking core count and would have to
+#: be special-cased at every read. Deriving both ends from
+#: ``AnalysisSpec.contacts_min_cores`` is what keeps them from drifting;
+#: ``test_the_max_cores_default_can_schedule_the_default_analysis`` is the trip wire.
+DEFAULT_MAX_CORES: int = AnalysisSpec.contacts_min_cores
 
 #: ``--analysis`` values, mapped onto :class:`AnalysisSpec` presets.  Composed with
 #: ``|`` when given more than once, exactly as a library caller would.
@@ -506,7 +519,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     execution = parser.add_argument_group("execution")
-    execution.add_argument("--max-cores", type=int, default=1, help="Scheduler cores (default: 1).")
+    execution.add_argument(
+        "--max-cores",
+        type=int,
+        default=DEFAULT_MAX_CORES,
+        help=(
+            f"Scheduler cores (default: {DEFAULT_MAX_CORES}). Must be at least "
+            "AnalysisSpec.contacts_min_cores, or the ProLIF contacts node -- which `--analysis "
+            "default` includes on every complex leg -- can never be scheduled and the whole unit "
+            "dies with 'Not enough resources'."
+        ),
+    )
     execution.add_argument(
         "--link-trajectory",
         choices=("auto", "always", "never"),

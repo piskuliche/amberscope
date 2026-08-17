@@ -120,6 +120,7 @@ except ImportError:  # pragma: no cover - optional dependency
     S3Config = S3Mover = S3URL = None  # type: ignore[assignment,misc]
 
 __all__ = (
+    "DEFAULT_ANALYSIS_MAX_CORES",
     "DEFAULT_MAX_TOTAL_BYTES",
     "DEFAULT_RERUN_SUBPREFIX",
     "DUAL_TOPOLOGY_DIRNAME",
@@ -158,6 +159,22 @@ DEFAULT_RERUN_SUBPREFIX = "rerun"
 #: aggregate over every ``(run group x leg partition)`` unit, because a per-unit cap
 #: would pass 72 times and still pull 90 GB.
 DEFAULT_MAX_TOTAL_BYTES: int = 50 * 1024**3
+
+#: Default scheduler core budget for the analysis pipelines.
+#:
+#: **Derived from** ``AnalysisSpec.contacts_min_cores`` rather than restated as a
+#: literal, because that is the whole reason it is not ``1``.  ``_contacts`` is
+#: ``@requires("protein", "ligand")``, so ``--analysis default`` puts a
+#: ``min_cores=4`` ProLIF node on every **complex** leg -- and
+#: ``BaseScheduler.get_workers`` computes ``max_cores // node.min_cores``, which is
+#: ``0`` for a budget of ``1``, raising "Not enough resources to run <node>, asking
+#: for 0 GPUs and 4 CPUs. Available GPUs: 0 and CPUS: 1."
+#:
+#: A default that cannot schedule the *default* analysis is a trap, and it is not a
+#: hypothetical one: it cost a 33-edge CBFE campaign sweep its entire complex leg
+#: while both binder legs -- where the factory is gated out for want of a protein --
+#: published normally, so the run looked two-thirds successful.
+DEFAULT_ANALYSIS_MAX_CORES: int = AnalysisSpec.contacts_min_cores
 
 #: Staging subdirectory for the dual-topology partition of a split run group.
 #:
@@ -714,7 +731,10 @@ class S3BackupAnalysisRunner:
     strict_trials : bool, default True
         Raise on a staged trial missing a topology or a trajectory.
     target : {"protein", "nucleic"}, default ``"protein"``
-    analysis_max_cores : int, default 1
+    analysis_max_cores : int, default :data:`DEFAULT_ANALYSIS_MAX_CORES`
+        Scheduler core budget. Must be at least the largest ``min_cores`` any factory
+        in ``spec`` declares, or that node can never be scheduled and takes its whole
+        unit down -- see :data:`DEFAULT_ANALYSIS_MAX_CORES` for the case that matters.
     collect, report, fails_system, skippable, link_trajectory, wnid_prefix
         Forwarded to :class:`~amberscope.flows.rerun.ScopeRerunFlow`.
     ligands : Sequence[LigandTarget], default ``()``
@@ -807,7 +827,7 @@ class S3BackupAnalysisRunner:
         strict_layout: bool = True,
         strict_trials: bool = True,
         target: str = "protein",
-        analysis_max_cores: int = 1,
+        analysis_max_cores: int = DEFAULT_ANALYSIS_MAX_CORES,
         collect: bool = True,
         report: bool = True,
         skippable: bool = True,

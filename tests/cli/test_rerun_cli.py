@@ -613,3 +613,31 @@ def test_a_retained_tree_is_reported_as_retained(
     out = capsys.readouterr().out
     assert "retained in" in out
     assert "of downloads" in out
+
+
+def test_the_max_cores_default_can_schedule_the_default_analysis() -> None:
+    """The trip wire for the trap this default exists to close.
+
+    `_contacts` is `@requires("protein", "ligand")`, so `--analysis default` puts a
+    `min_cores=AnalysisSpec.contacts_min_cores` ProLIF node on every **complex** leg.
+    `BaseScheduler.get_workers` computes `max_cores // node.min_cores`, so a budget
+    below that minimum yields zero workers and raises "Not enough resources to run
+    <node>, asking for 0 GPUs and 4 CPUs. Available GPUs: 0 and CPUS: 1." -- taking
+    the whole unit with it, while every binder leg (no protein, factory gated out)
+    publishes normally and the sweep looks two-thirds successful.
+
+    Both defaults derive from `contacts_min_cores`, so this asserts the derivation
+    rather than a literal: raising that knob without raising the budget re-arms the
+    trap, and this fails when it does.
+    """
+    args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
+    assert args.max_cores == cli.DEFAULT_MAX_CORES
+    assert args.max_cores >= AnalysisSpec.contacts_min_cores
+
+
+@pytest_s3
+def test_the_cli_and_runner_defaults_for_max_cores_agree() -> None:
+    """Two spellings of one default; a library caller must not get the broken one."""
+    from amberscope.rerun.runner import DEFAULT_ANALYSIS_MAX_CORES
+
+    assert cli.DEFAULT_MAX_CORES == DEFAULT_ANALYSIS_MAX_CORES
