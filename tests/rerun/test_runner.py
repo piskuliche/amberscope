@@ -1226,3 +1226,232 @@ def test_excluding_every_selected_group_is_reported(tmp_path: Path, source_files
     )
     with pytest.raises(FileNotFoundError, match="excluded"):
         runner.groups()
+
+
+# ---------------------------------------------------------------------------
+# Local disk: unpublished_node_ids and the reap
+# ---------------------------------------------------------------------------
+
+
+class _ExplodingPipeline(_FakePipeline):
+    """A pipeline that fails at ``launch()``, i.e. *after* the unit was staged.
+
+    The download-failure fixtures above never get that far, so they cannot exercise
+    the failed-unit reap: `analyze()` has no `StagedRun` to reap when `_fetch_one`
+    is what raised.
+    """
+
+    def launch(self) -> None:
+        raise RuntimeError("the pipeline exploded")
+
+
+@pytest.fixture
+def exploding_pipeline(monkeypatch: pytest.MonkeyPatch) -> type[_ExplodingPipeline]:
+    _FakePipeline.instances.clear()
+    monkeypatch.setattr(rr, "Pipeline", _ExplodingPipeline)
+    return _ExplodingPipeline
+
+
+def _publish(destination_root: Path, result: rr.RerunResult, *, withhold: tuple[str, ...] = ()) -> None:
+    """Write what ``ScopeRerunS3AnalysisBackup`` would have written for ``result``.
+
+    ``_FakePipeline`` runs no nodes, so a destination stays empty however successful
+    ``analyze()`` looks -- which is precisely the fail-open case
+    :meth:`S3BackupAnalysisRunner.unpublished_node_ids` exists to catch, and therefore
+    also the reason the *verified* branch needs the destination populated by hand.
+    One directory per uploading node id, named the way
+    ``BaseS3Backup._build_backup_name`` names it.
+    """
+    assert result.analysis_url is not None
+    prefix = result.analysis_url.split(f"s3://{BUCKET}/", 1)[1]
+    for node_id in result.node_ids:
+        if node_id in withhold:
+            continue
+        directory = destination_root / prefix / result.group_name / f"{node_id}-{result.group_name}"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "summary.csv.tar.zst").write_bytes(b"published")
+
+
+def test_unpublished_node_ids_reports_everything_when_there_is_no_destination(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    """A run that publishes nowhere has published nothing -- so nothing is verified,
+    and the analysis output is the only copy there is."""
+    runner = _runner(backup_root, tmp_path)
+    (result,) = runner.analyze()
+    assert runner.unpublished_node_ids(result) == sorted(result.node_ids)
+
+
+def test_unpublished_node_ids_is_empty_once_every_directory_is_present(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL)
+    (result,) = runner.analyze()
+    _publish(backup_root, result)
+    assert runner.unpublished_node_ids(result) == []
+
+
+def test_unpublished_node_ids_names_exactly_what_the_uploader_dropped(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    """The failure this guards: ``ReferenceScheduler`` overwrites a node's ``FAILED``
+    status with ``COMPLETED`` in the same loop body, and ``fails_system`` is ``False``
+    here, so ``Pipeline.launch`` returns cleanly from a run that published a subset."""
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL)
+    (result,) = runner.analyze()
+    _publish(backup_root, result, withhold=("scope_trial_report",))
+    assert runner.unpublished_node_ids(result) == ["scope_trial_report"]
+
+
+def test_a_verified_unit_leaves_nothing_behind_but_the_output_root(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    """The whole point: once the analysis is provably in S3, the tree goes.
+
+    Two passes because ``_FakePipeline`` uploads nothing -- the first learns the key
+    set, the second runs against a destination that already holds it. That second run
+    needs ``allow_overwrite=True`` to get past the pre-flight guard, which also makes
+    this the test of the documented presence-only degradation.
+    """
+    probe = _runner(backup_root, tmp_path / "probe", s3_analysis_url=ANALYSIS_URL, keep_local=True)
+    (expected,) = probe.analyze()
+    _publish(backup_root, expected)
+
+    runner = _runner(backup_root, tmp_path / "real", s3_analysis_url=ANALYSIS_URL, allow_overwrite=True)
+    (result,) = runner.analyze()
+
+    assert result.published_verified is True
+    assert result.local_removed is True
+    assert result.freed_bytes > 0
+    assert not result.cwd.exists()
+    assert runner.output_root.is_dir(), "--out itself belongs to the caller"
+    assert not list(runner.output_root.iterdir())
+
+
+def test_a_verified_unit_is_evicted_from_the_staging_cache(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    """A ``StagedRun`` whose ``__trials__`` is gone is a broken handle: neither
+    ``stage_run_group`` nor ``ScopeRerunSource`` can use it again."""
+    probe = _runner(backup_root, tmp_path / "probe", s3_analysis_url=ANALYSIS_URL, keep_local=True)
+    (expected,) = probe.analyze()
+    _publish(backup_root, expected)
+
+    runner = _runner(backup_root, tmp_path / "real", s3_analysis_url=ANALYSIS_URL, allow_overwrite=True)
+    runner.analyze()
+    assert runner._staged == {}
+
+
+def test_an_unverified_publication_drops_the_downloads_and_keeps_the_output(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline], caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL)
+    with caplog.at_level(logging.ERROR):
+        (result,) = runner.analyze()
+
+    assert result.published_verified is False
+    assert result.local_removed is False
+    assert result.cwd.is_dir(), "the unverified analysis output is the evidence"
+    assert not (result.cwd / TRIALS_DIRNAME).exists()
+    assert result.freed_bytes > 0
+    assert "scope_trial_collect" in caplog.text
+
+
+def test_publishing_nowhere_drops_the_downloads_and_keeps_the_only_copy(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    runner = _runner(backup_root, tmp_path)
+    (result,) = runner.analyze()
+
+    assert result.local_removed is False
+    assert result.cwd.is_dir()
+    assert not (result.cwd / TRIALS_DIRNAME).exists()
+    assert result.freed_bytes > 0
+
+
+def test_a_unit_that_failed_after_staging_still_loses_its_downloads(
+    backup_root: Path, tmp_path: Path, exploding_pipeline: type[_ExplodingPipeline]
+) -> None:
+    """A 72-unit sweep in which every failure keeps its payload is the disk problem
+    all over again; the analysis output stays for debugging."""
+    runner = _runner(backup_root, tmp_path, keep_going=True)
+    assert runner.analyze() == []
+    assert [f.unit for f in runner.failures] == [GROUP_NAME]
+
+    cwd = tmp_path / "stage" / GROUP_NAME
+    assert cwd.is_dir()
+    assert not (cwd / TRIALS_DIRNAME).exists()
+
+
+def test_a_fail_fast_unit_keeps_everything_for_the_operator_debugging_it(
+    backup_root: Path, tmp_path: Path, exploding_pipeline: type[_ExplodingPipeline]
+) -> None:
+    """``keep_going=False`` re-raises, and the staged tree is the evidence."""
+    runner = _runner(backup_root, tmp_path, keep_going=False)
+    with pytest.raises(RuntimeError, match="exploded"):
+        runner.analyze()
+    assert (tmp_path / "stage" / GROUP_NAME / TRIALS_DIRNAME).is_dir()
+
+
+def test_keep_local_reproduces_the_pre_reap_behaviour(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, keep_local=True)
+    (result,) = runner.analyze()
+
+    assert result.local_removed is False
+    assert result.freed_bytes == 0
+    assert (result.cwd / TRIALS_DIRNAME).is_dir()
+    assert list((result.cwd / TRIALS_DIRNAME).iterdir())
+    assert runner._staged, "keep_local must leave a usable StagedRun behind"
+
+
+def test_a_sweep_never_holds_two_units_of_downloads_at_once(
+    tmp_path: Path, source_files: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk bound itself, asserted rather than inferred from the log.
+
+    ``__trials__`` is observed from inside ``launch()``, i.e. at the one moment each
+    unit's payload is fully staged. Every observation must see exactly one unit's --
+    which is what "one group/partition at a time" means on disk.
+    """
+    root, a, b, c = _three_groups(tmp_path, source_files)
+    output_root = tmp_path / "stage"
+    observed: list[list[str]] = []
+
+    class _ObservingPipeline(_FakePipeline):
+        def launch(self) -> None:
+            super().launch()
+            observed.append(sorted(p.name for p in output_root.glob(f"*/{TRIALS_DIRNAME}/*")))
+
+    _FakePipeline.instances.clear()
+    monkeypatch.setattr(rr, "Pipeline", _ObservingPipeline)
+
+    runner = rr.S3BackupAnalysisRunner(
+        s3_backup_url=BACKUP_URL,
+        output_root=output_root,
+        spec=SPEC,
+        s3_client=FakeS3Client(root),
+        s3_mover=_RecordingMover(root),
+    )
+    assert [r.group_name for r in runner.analyze()] == [a, b, c]
+    assert observed == [["t0_complex"]] * 3, observed
+
+
+def test_the_group_directory_is_pruned_only_after_its_last_partition(
+    cbfe_backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline]
+) -> None:
+    """Three partitions share ``<out>/<group>/``, so the first two reaps must not
+    prune it out from under the third."""
+    probe = _cbfe_runner(cbfe_backup_root, tmp_path / "probe", s3_analysis_url=ANALYSIS_URL, keep_local=True)
+    for expected in probe.analyze():
+        _publish(cbfe_backup_root, expected)
+
+    runner = _cbfe_runner(cbfe_backup_root, tmp_path / "real", s3_analysis_url=ANALYSIS_URL, allow_overwrite=True)
+    results = runner.analyze()
+
+    assert len(results) == 3
+    assert all(r.local_removed for r in results), [r.unit_key for r in results if not r.local_removed]
+    assert not (runner.output_root / GROUP_NAME).exists()
+    assert runner.output_root.is_dir()
+    assert not list(runner.output_root.iterdir())

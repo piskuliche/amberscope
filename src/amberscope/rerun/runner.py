@@ -54,6 +54,34 @@ call.  Three consequences, all of them here rather than in the flow:
 * **One bad unit does not discard the other 71.**  A sweep over several run groups keeps
   going by default, collects :class:`RerunFailure` per unit, and reports them at the end;
   a run over one group stays fail-fast for debuggability, auto-partitioning or not.
+
+Local disk
+----------
+
+A unit's staged tree is reaped as soon as its analysis is **verified** in S3, so peak
+local usage is one unit rather than the whole sweep.  ``--max-total-bytes`` cannot do
+this job: it refuses to start an oversized sweep and frees nothing once one is running.
+
+Verification is a destination listing (:meth:`S3BackupAnalysisRunner.unpublished_node_ids`),
+not a return code, because neither says the same thing.  ``ReferenceScheduler.launch``
+catches a node's exception, sets ``node.status = FAILED``, keeps going, and then
+overwrites the status with ``COMPLETED`` at the end of the same loop body
+(``amberstudio/src/amberstudio/schedulers/schedulers.py:426-441``) -- and
+``fails_system`` defaults to ``False`` here.  So ``Pipeline.launch`` can return cleanly
+from a run whose uploader never wrote an object.
+
+The two halves of the tree are therefore treated differently, and only one of them
+depends on that check:
+
+* ``__trials__`` is a verbatim copy of the source backup, re-derivable by re-running.
+  It is dropped whatever happened -- including for a unit that failed, which is where a
+  keep-going sweep would otherwise accumulate the most bytes.
+* Everything else is the analysis output, and it is dropped **only** once every id in
+  :attr:`RerunResult.node_ids` has been seen at the destination.  With no
+  ``s3_analysis_url``, with a key missing, or on a raising unit, it stays and the
+  retained path is logged.
+
+``keep_local=True`` disables all of it.  See :meth:`S3BackupAnalysisRunner._reap_unit`.
 """
 
 from __future__ import annotations
@@ -83,6 +111,7 @@ from .index import (
     summarize,
 )
 from .ligands import LegPartition, check_edge_ligands, check_leg_ligand_scope, partition_legs_for_ligands
+from .reap import prune_empty_parents, reap_tree
 from .stage import StagedRun, run_group_cwd, stage_run_group, trials_root_for
 
 try:
@@ -342,6 +371,17 @@ class RerunResult:
         ``""`` unless the run group was split into ligand-coherent leg partitions.
     legs : list[str]
         The legs this unit analysed.
+    published_verified : bool
+        Every id in :attr:`node_ids` was found at the destination after the launch.
+        ``False`` also covers "not checked": a dry run, or a run with no
+        ``s3_analysis_url`` to check against.
+    local_removed : bool
+        :attr:`cwd` was reaped.  When ``False``, :attr:`cwd` still holds the analysis
+        output -- which for a run without an ``s3_analysis_url`` is the only copy of
+        it, so a caller reporting where the results are must read this.
+    freed_bytes : int
+        Local bytes released for this unit, downloads included.  Nonzero even when
+        :attr:`local_removed` is ``False``, because ``__trials__`` is reaped either way.
     """
 
     group_name: str
@@ -357,6 +397,9 @@ class RerunResult:
     launched: bool = False
     partition_suffix: str = ""
     legs: list[str] = field(default_factory=list)
+    published_verified: bool = False
+    local_removed: bool = False
+    freed_bytes: int = 0
 
     @property
     def unit_key(self) -> str:
@@ -698,6 +741,12 @@ class S3BackupAnalysisRunner:
     max_total_bytes : int or None, default :data:`DEFAULT_MAX_TOTAL_BYTES`
         Aggregate download budget across every unit, checked once planning is done.
         ``None`` removes the cap.
+    keep_local : bool, default False
+        Leave every staged tree under ``output_root`` in place.  The default reaps each
+        unit once its analysis is verified at the destination, which is what bounds a
+        90 GB sweep to one unit's worth of disk -- see the module docstring for the
+        retention rules and :meth:`_reap_unit` for the mechanics.  ``True`` is the
+        pre-reap behaviour, for an operator who wants to inspect the tree.
     keep_going : bool, optional
         Continue after a unit fails, collecting :class:`RerunFailure` on
         :attr:`failures` instead of raising.  ``None`` (the default) resolves to
@@ -771,6 +820,7 @@ class S3BackupAnalysisRunner:
         allow_pooled_ligands: bool = False,
         auto_legs: bool = True,
         max_total_bytes: Optional[int] = DEFAULT_MAX_TOTAL_BYTES,
+        keep_local: bool = False,
         keep_going: Optional[bool] = None,
         dry_run: bool = False,
         argv: Optional[Sequence[str]] = None,
@@ -814,6 +864,7 @@ class S3BackupAnalysisRunner:
         self.allow_pooled_ligands = allow_pooled_ligands
         self.auto_legs = auto_legs
         self.max_total_bytes = max_total_bytes
+        self.keep_local = keep_local
         self.keep_going = keep_going
         self.ignore_checkpoint = ignore_checkpoint
         self.validate_checkpoint = validate_checkpoint
@@ -1145,6 +1196,12 @@ class S3BackupAnalysisRunner:
     def fetch(self) -> dict[str, StagedRun]:
         """Execute every plan and stage each unit as its own pipeline tree.
 
+        Stages without reaping, whatever ``keep_local`` says: its contract is to
+        return a live :class:`~amberscope.rerun.stage.StagedRun` per unit, and a
+        reaped one would point at a deleted tree.  So this is the one path on which
+        the whole sweep lands on disk at once -- :meth:`analyze` is what a
+        disk-bounded run goes through.
+
         Returns
         -------
         dict[str, StagedRun]
@@ -1235,11 +1292,13 @@ class S3BackupAnalysisRunner:
     # -- stage 4: analyze -------------------------------------------------
 
     def analyze(self) -> list[RerunResult]:
-        """Stage and launch one pipeline per ``(run group, leg partition)`` unit.
+        """Stage, launch and reap one pipeline per ``(run group, leg partition)`` unit.
 
         Fetching happens per unit here rather than through :meth:`fetch`, so a
         90 GB sweep is not fully downloaded before the first analysis starts, and so
         a unit that fails to download is one failed unit rather than a dead sweep.
+        The reap closes the same loop at the other end: without it, "not downloaded
+        up front" only means the disk fills up in instalments.
 
         Returns
         -------
@@ -1252,7 +1311,9 @@ class S3BackupAnalysisRunner:
         Raises
         ------
         Exception
-            Whatever a unit raised, when ``keep_going`` resolves to ``False``.
+            Whatever a unit raised, when ``keep_going`` resolves to ``False``.  That
+            path deliberately does **not** reap: a fail-fast run is being debugged,
+            and its staged tree is the evidence.
         """
         plans = self.plan()
         units = self.units()
@@ -1261,9 +1322,12 @@ class S3BackupAnalysisRunner:
         results: list[RerunResult] = []
         self.failures = []
         for unit in units:
+            staged: Optional[StagedRun] = None
             try:
                 staged = self._fetch_one(unit, plans[unit.key])
-                results.append(self._analyze_one(unit, staged))
+                result = self._analyze_one(unit, staged)
+                self._reap_unit(unit, staged, result=result)
+                results.append(result)
             except Exception as exc:
                 if not keep_going:
                     raise
@@ -1274,6 +1338,11 @@ class S3BackupAnalysisRunner:
                 self.failures.append(
                     RerunFailure(unit=unit.key, group_name=unit.group.name, error=f"{type(exc).__name__}: {exc}")
                 )
+                # The downloads still go, even here -- a 72-unit sweep in which every
+                # failure keeps its payload is exactly the disk problem the reap exists
+                # to solve. The analysis output stays for debugging.
+                if staged is not None:
+                    self._reap_unit(unit, staged, result=None)
         self._log_outcome(len(results), keep_going)
         return results
 
@@ -1521,6 +1590,133 @@ class S3BackupAnalysisRunner:
                 if not key.endswith("/"):
                     keys.append(key)
         return sorted(keys)
+
+    # -- local disk -------------------------------------------------------
+
+    def unpublished_node_ids(self, result: RerunResult) -> list[str]:
+        """Return the ids of ``result`` that are **not** present at the destination.
+
+        ``BaseS3Backup`` names each uploading node's directory
+        ``f"{node_id}-{sysname}-{hash}-{date}"`` (``_build_backup_name``), and its
+        trailing three components are exactly :attr:`RerunResult.group_name`.  So one
+        listing of the composed group prefix answers the question for every node at
+        once.
+
+        This is the post-condition that gates the reap, and it exists because nothing
+        cheaper is trustworthy: ``ReferenceScheduler.launch`` overwrites a node's
+        ``FAILED`` status with ``COMPLETED`` at the end of the same loop body that set
+        it, and ``fails_system`` defaults to ``False``, so a clean return from
+        ``Pipeline.launch`` is compatible with an uploader that wrote nothing.
+
+        Parameters
+        ----------
+        result : RerunResult
+
+        Returns
+        -------
+        list[str]
+            Sorted.  Empty means every node's directory was found -- and therefore
+            that the analysis output is safe to delete locally.
+
+        Notes
+        -----
+        With ``allow_overwrite=True`` this degrades to a presence check: the
+        pre-flight guard has already been told that objects may be there, so a
+        directory found here could be a survivor of the run being overwritten rather
+        than something this invocation wrote.  Distinguishing them would mean
+        snapshotting the prefix before the launch and comparing ``LastModified``,
+        which buys nothing an operator who passed ``--allow-overwrite`` has not
+        already accepted.
+        """
+        if result.analysis_url is None or not result.node_ids:
+            return sorted(result.node_ids)
+        keys = self._existing_keys(result.analysis_url, result.group_name)
+        return sorted(
+            node_id for node_id in result.node_ids if not any(f"/{node_id}-{result.group_name}/" in key for key in keys)
+        )
+
+    def _reap_unit(self, unit: RerunUnit, staged: StagedRun, *, result: Optional[RerunResult]) -> None:
+        """Take one unit's staged tree back off local disk.
+
+        Downloads always go; the analysis output goes only once it has been seen at
+        the destination.  See the module docstring for why the two halves differ, and
+        :meth:`unpublished_node_ids` for what "seen" means.
+
+        Parameters
+        ----------
+        unit : RerunUnit
+            Only its :attr:`~RerunUnit.key`, to evict the staging cache.
+        staged : StagedRun
+            Supplies both paths that get removed: :attr:`~StagedRun.trials_root` and
+            :attr:`~StagedRun.cwd`.
+        result : RerunResult or None
+            ``None`` for a unit that raised.  Reaps the downloads and keeps the rest.
+            Otherwise stamped in place with what was done.
+        """
+        if self.keep_local:
+            self.node_logger.info("keep_local=True: leaving %s in place.", staged.cwd)
+            return
+
+        # Evicted whatever happens next. A `StagedRun` whose `__trials__` is gone
+        # cannot be handed to `stage_run_group` or `ScopeRerunSource` again, so keeping
+        # it reachable through `self._staged` only offers a caller a broken handle.
+        self._staged.pop(unit.key, None)
+
+        if result is None:
+            freed = reap_tree(staged.trials_root, node_logger=self.node_logger)
+            self.node_logger.info(
+                "Unit %s failed: freed %s of downloads, keeping its analysis output in %s.",
+                unit.key,
+                human_bytes(freed),
+                staged.cwd,
+            )
+            return
+
+        if result.analysis_url is None:
+            result.freed_bytes = reap_tree(staged.trials_root, node_logger=self.node_logger)
+            self.node_logger.info(
+                "Unit %s published nowhere (no s3_analysis_url): freed %s of downloads and kept its "
+                "analysis output in %s, which is the only copy of it.",
+                unit.key,
+                human_bytes(result.freed_bytes),
+                staged.cwd,
+            )
+            return
+
+        missing = self.unpublished_node_ids(result)
+        if missing:
+            result.freed_bytes = reap_tree(staged.trials_root, node_logger=self.node_logger)
+            self.node_logger.error(
+                "Unit %s is missing %d of %d node director(ies) under %s/%s, so its analysis output "
+                "stays in %s: %s.\n"
+                "`Pipeline.launch` returns cleanly from a failed node (ReferenceScheduler overwrites "
+                "its FAILED status with COMPLETED, and fails_system is False), so the destination "
+                "listing is the only thing that catches this. Freed %s of downloads.",
+                unit.key,
+                len(missing),
+                len(result.node_ids),
+                result.analysis_url,
+                result.group_name,
+                staged.cwd,
+                ", ".join(missing),
+                human_bytes(result.freed_bytes),
+            )
+            return
+
+        result.published_verified = True
+        result.freed_bytes = reap_tree(staged.cwd, node_logger=self.node_logger)
+        result.local_removed = True
+        pruned = prune_empty_parents(staged.cwd.parent, stop=self.output_root, node_logger=self.node_logger)
+        self.node_logger.info(
+            "Unit %s: all %d node director(ies) verified under %s/%s; removed %s, freeing %s%s.",
+            unit.key,
+            len(result.node_ids),
+            result.analysis_url,
+            result.group_name,
+            staged.cwd,
+            human_bytes(result.freed_bytes),
+            f" and pruning {pruned} empty parent director(ies)" if pruned else "",
+        )
 
     # -- the whole thing --------------------------------------------------
 

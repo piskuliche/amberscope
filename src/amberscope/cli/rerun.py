@@ -516,6 +516,16 @@ def build_parser() -> argparse.ArgumentParser:
     execution.add_argument("--no-collect", dest="collect", action="store_false", help="Skip the trial collector.")
     execution.add_argument("--no-report", dest="report", action="store_false", help="Skip the trial report.")
     execution.add_argument(
+        "--keep-local",
+        action="store_true",
+        help=(
+            "Keep every staged tree under --out. By default each group/partition is removed once its "
+            "analysis is verified at the destination, which is what bounds a campaign sweep to one "
+            "unit's worth of disk instead of the whole ~90 GB backup. Downloads are always dropped; "
+            "analysis output is kept whenever it could not be verified in S3."
+        ),
+    )
+    execution.add_argument(
         "--dry-run",
         action="store_true",
         help="Index and plan only: download nothing, launch nothing.",
@@ -574,6 +584,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         RerunDestinationExistsError,
         RerunTooLargeError,
         S3BackupAnalysisRunner,
+        human_bytes,
     )
     from amberscope.rerun.keys import UnknownBackupLayoutError
 
@@ -611,6 +622,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         allow_pooled_ligands=args.allow_pooled_ligands,
         auto_legs=args.auto_legs,
         max_total_bytes=max_total_bytes or None,
+        keep_local=args.keep_local,
         keep_going=args.keep_going,
         dry_run=args.dry_run,
         argv=raw_argv,
@@ -635,11 +647,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for result in results:
         prefix = "[DRY RUN] " if not result.launched else ""
+        # A retained tree has to be as visible as a removed one: without an
+        # --s3-analysis-url it holds the only copy of the analysis, and after a failed
+        # verification it is the evidence.
+        if not result.launched:
+            local = f"staged in {result.cwd}"
+        elif result.local_removed:
+            local = f"removed {result.cwd} (freed {human_bytes(result.freed_bytes)})"
+        else:
+            local = f"retained in {result.cwd} (freed {human_bytes(result.freed_bytes)} of downloads)"
         print(
             f"{prefix}{result.unit_key}: {len(result.trials)} trial(s), "
             f"flow name {result.flow_name.name!r} (from {result.flow_name.source}), "
-            f"staged in {result.cwd}"
-            + (f", published to {result.analysis_url}/{result.group_name}" if result.analysis_url else "")
+            f"{local}" + (f", published to {result.analysis_url}/{result.group_name}" if result.analysis_url else "")
         )
         if result.skipped_trials:
             print(f"  skipped trials: {result.skipped_trials}", file=sys.stderr)

@@ -440,6 +440,7 @@ def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str
             "--no-auto-legs",
             "--max-total-bytes",
             "10GiB",
+            "--keep-local",
             "--keep-going",
             "--dry-run",
         ]
@@ -460,6 +461,7 @@ def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str
     assert kwargs["collect"] is False
     assert kwargs["report"] is False
     assert kwargs["target"] == "nucleic"
+    assert kwargs["keep_local"] is True
     assert kwargs["dry_run"] is True
     # `LigandTarget` is a frozen dataclass, so `==` is structural.
     assert kwargs["ligands"] == (
@@ -591,3 +593,23 @@ def test_an_existing_destination_returns_one_naming_the_escape_hatch(
     err = capsys.readouterr().err
     assert "scopererun:" in err
     assert "--allow-overwrite" in err
+
+
+@pytest_s3
+def test_keep_local_is_off_by_default(patched_runner: list[dict[str, Any]], tmp_path: Path) -> None:
+    """The behaviour change: an operator who passes nothing gets the reap."""
+    cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd", "--dry-run"])
+    assert patched_runner[0]["keep_local"] is False
+
+
+@pytest_s3
+def test_a_retained_tree_is_reported_as_retained(
+    patched_runner: list[dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without an ``--s3-analysis-url`` the retained tree holds the only copy of the
+    analysis, so the summary line has to say where it is rather than claim a removal."""
+    code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd", "--max-cores", "1"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "retained in" in out
+    assert "of downloads" in out

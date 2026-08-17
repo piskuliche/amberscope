@@ -132,6 +132,10 @@ scopererun s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11 \
 - `--no-collect` / `--no-report`
   - Skip the trial collector / the trial report.
 
+- `--keep-local`
+  - Keep every staged tree under `--out`. By default each group/partition is removed once its
+    analysis is verified at the destination — see [Local disk](#local-disk) below.
+
 - `--dry-run`
   - Index and plan only: download nothing, launch nothing. The dual-topology guards, leg
     partitioning, and byte-cap check all run, so this is the cheap way to check an invocation
@@ -203,6 +207,7 @@ scopererun s3://bucket/cbfe-backup --out ./stage \
   --s3-analysis-url s3://bucket/analysis \
   --dual-topology
   # By default --max-total-bytes is 50GiB; a whole-campaign sweep may require --max-total-bytes 0
+  # Peak local disk is one partition, not the whole sweep -- see "Local disk" below
 ```
 
 The partitioning is transparent: each partition gets its own staging directory and sub-prefix suffix,
@@ -392,6 +397,74 @@ Every uploaded object carries metadata markers (queryable via S3 HEAD requests):
 
 These are invisible to the key grammar but queryable via S3 HEAD requests or batch operations,
 so a downstream reader can distinguish reruns from live analyses without changing the key names.
+
+(local-disk)=
+## Local disk
+
+`--out` is scratch space, not an output directory. Each group/partition is staged there, analyzed,
+and then **removed** — so peak local usage is one unit, not the whole sweep. On a 24-edge CBFE
+campaign that is the difference between ~1 GB and the ~90 GB the whole backup occupies.
+
+`--max-total-bytes` does not do this job: it refuses to *start* an oversized sweep, and frees
+nothing once one is running.
+
+### What gets removed, and when
+
+The staged tree has two halves, and they are treated differently:
+
+| | Removed | Why |
+|---|---|---|
+| `__trials__/` (everything downloaded) | **always** | A verbatim copy of the source backup. Re-derivable by re-running, so there is never a reason to keep it. |
+| Everything else (the analysis output) | only once **verified** in S3 | Removing an unpublished result would destroy the only copy of it. |
+
+"Verified" means the destination prefix was listed and every uploading node's directory was found
+there. That check is not optional bookkeeping: `Pipeline.launch` returns cleanly from a run whose
+uploader failed (the scheduler overwrites a node's `FAILED` status with `COMPLETED`, and
+`fails_system` is off here), so the listing is the only thing that can tell the difference.
+
+So the analysis output is **kept** when:
+
+- no `--s3-analysis-url` was given — nothing was published, so `--out` holds the only copy;
+- a node's directory was missing at the destination — an `ERROR` names exactly which ones, and the
+  tree is the evidence;
+- the unit failed — under `--keep-going` its downloads still go, but its output and logs stay;
+- `--fail-fast` re-raised — nothing is reaped at all, because you are debugging that unit;
+- `--keep-local` was passed.
+
+`--out` itself is never removed, and neither is anything above it. Empty run-group directories are
+pruned, so after a clean sweep `--out` is empty.
+
+Each unit's line in the summary says which happened:
+
+```
+jmc28-a1b2c3d4-2026-06-30: 2 trial(s), flow name 'abfeproduction' (from script_object),
+  removed /scratch/stage/jmc28-a1b2c3d4-2026-06-30 (freed 3.7 GiB),
+  published to s3://bucket/analysis/rerun/jmc28-a1b2c3d4-2026-06-30
+```
+
+### Consequence: a reaped unit cannot be resumed
+
+Deleting the tree makes that unit's checkpoint unresumable — the staged trajectories are gone, and
+`ScopeRerunSource` re-materializes from them on every launch. This costs nothing in practice, since
+`scopererun` ignores checkpoints anyway and a re-invocation re-downloads and re-runs from scratch.
+If you see
+
+```
+<node id> cannot read its staged trial directory: <path> does not exist.
+```
+
+it means something is pointing at an already-reaped tree; re-run the group, or use `--keep-local`
+if you need the tree to persist between invocations.
+
+### Inspecting a staged tree
+
+```bash
+# Keep everything, e.g. to look at a node's work_dir or its node.log
+scopererun s3://bucket/backup --out ./stage \
+  --s3-analysis-url s3://bucket/analysis \
+  --group jmc28-a1b2c3d4-2026-06-30 \
+  --keep-local
+```
 
 ## Regex vs glob gotcha on include/exclude
 

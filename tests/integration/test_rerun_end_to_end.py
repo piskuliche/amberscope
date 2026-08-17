@@ -255,7 +255,13 @@ def test_the_runner_launches_a_real_pipeline_and_publishes(synthetic_backup: Pat
 
 
 def test_no_trajectory_is_ever_uploaded(synthetic_backup: Path, tmp_path: Path) -> None:
-    """``ScopeS3AnalysisBackup``'s two guards, exercised over real ``.nc`` files."""
+    """``ScopeS3AnalysisBackup``'s two guards, exercised over real ``.nc`` files.
+
+    ``keep_local=True`` is load-bearing here and not incidental: the second half
+    inspects the *local* staged directories the uploader was handed, and a reaped
+    tree would turn ``local.is_dir()`` false and silently skip every assertion in it
+    -- a test that passes while checking nothing.
+    """
     mover = _DirectoryS3Mover(synthetic_backup)
     runner = _runner(
         synthetic_backup,
@@ -264,14 +270,18 @@ def test_no_trajectory_is_ever_uploaded(synthetic_backup: Path, tmp_path: Path) 
         s3_analysis_mover=mover,
         s3_analysis_url=ANALYSIS_URL,
         states=("first",),
+        keep_local=True,
     )
     runner.run()
 
+    checked_locally = 0
     for local, remote in mover.uploads:
         assert not remote.endswith((".nc", ".dcd", ".rst7", ".parm7"))
         if local.is_dir():
+            checked_locally += 1
             for staged in local.rglob("*"):
                 assert staged.suffix.lower() not in (".nc", ".dcd", ".rst7", ".parm7"), staged
+    assert checked_locally, "keep_local=True should have left every staged upload directory in place"
 
 
 def test_the_captured_script_object_is_ours_and_is_valid_python(synthetic_backup: Path, tmp_path: Path) -> None:
@@ -298,6 +308,43 @@ def test_the_captured_script_object_is_ours_and_is_valid_python(synthetic_backup
     assert BACKUP_URL in text
     assert GROUP_NAME in text
     assert FLOW_NAME in text
+
+
+def test_a_published_unit_leaves_nothing_behind_on_local_disk(synthetic_backup: Path, tmp_path: Path) -> None:
+    """The disk fix, end to end through a real uploader.
+
+    Everything asserted here is real: a real ``Pipeline`` computed the analysis, a
+    real ``ScopeRerunS3AnalysisBackup`` uploaded it, and the destination listing that
+    gated the removal went through the same paginator the pre-flight guard uses. The
+    unit-level tests can only pre-seed the destination by hand; this one earns it.
+    """
+    mover = _DirectoryS3Mover(synthetic_backup)
+    runner = _runner(
+        synthetic_backup,
+        tmp_path,
+        s3_mover=mover,
+        s3_analysis_mover=mover,
+        s3_analysis_url=ANALYSIS_URL,
+        states=("first",),
+    )
+    (result,) = runner.run()
+
+    assert result.published_verified is True
+    assert result.local_removed is True
+    assert result.freed_bytes > 0
+    assert not result.cwd.exists()
+    assert runner.output_root.is_dir(), "--out itself belongs to the caller"
+    assert not list(runner.output_root.iterdir())
+
+    # ... and the analysis really is at the destination, not merely deleted locally.
+    published = sorted(
+        path.relative_to(synthetic_backup).as_posix()
+        for path in (synthetic_backup / "analysis" / "rerun" / GROUP_NAME).rglob("*")
+        if path.is_file()
+    )
+    assert published
+    assert any(f"scope_trial_collect-{GROUP_NAME}" in key for key in published)
+    assert not any(key.endswith((".nc", ".dcd", ".rst7", ".parm7")) for key in published)
 
 
 def test_a_second_run_into_the_same_destination_is_refused(synthetic_backup: Path, tmp_path: Path) -> None:
@@ -569,6 +616,12 @@ def test_the_cbfe_group_splits_into_three_partitions_publishing_disjoint_key_set
     every_key = [key for keys in by_suffix.values() for key in keys]
     assert len(every_key) == len(remote_paths), "an uploaded key matched more than one partition's sub-prefix"
     assert len(every_key) == len(set(every_key)), "the same key was published twice"
+
+    # Three partitions share `<out>/<group>/`, so the last reap has to prune it -- and
+    # the first two must not have pruned it out from under their successors.
+    assert all(r.local_removed for r in results), [r.unit_key for r in results if not r.local_removed]
+    assert not (runner.output_root / GROUP_NAME).exists()
+    assert not list(runner.output_root.iterdir())
 
 
 def test_positional_ligand_assignment_through_a_real_pipeline(cbfe_synthetic_backup: Path, tmp_path: Path) -> None:
