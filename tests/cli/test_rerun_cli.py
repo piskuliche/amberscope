@@ -18,7 +18,15 @@ from amberscope.injection import AnalysisSpec, LigandTarget
 from amberscope.injection.inject import dual_topology_ligands
 from amberscope.rerun import runner as rr
 
-from tests.rerun._backup_harness import BUCKET, GROUP_NAME, PREFIX, FakeS3Client, FakeS3Mover
+from tests.rerun._backup_harness import (
+    BUCKET,
+    GROUP_NAME,
+    PREFIX,
+    SYSNAME,
+    FakeS3Client,
+    FakeS3Mover,
+    build_backup_tree,
+)
 
 BACKUP_URL = f"s3://{BUCKET}/{PREFIX}"
 ANALYSIS_URL = f"s3://{BUCKET}/analysis"
@@ -48,6 +56,83 @@ def test_parse_states_converts_lambda_values() -> None:
 def test_parse_states_rejects_nonsense(raw: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError):
         cli.parse_states(raw)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1024", 1024),
+        ("0", 0),
+        ("50G", 50 * 1024**3),
+        ("50GiB", 50 * 1024**3),
+        ("50GB", 50 * 1024**3),
+        ("50gib", 50 * 1024**3),  # case-insensitive
+        ("1.5G", int(1.5 * 1024**3)),
+        ("1.5 G", int(1.5 * 1024**3)),  # a literal space, not just the docstring's
+        ("2K", 2 * 1024),
+        ("2M", 2 * 1024**2),
+        ("2T", 2 * 1024**4),
+        ("2_000", 2000),  # underscores as a numeric-literal separator
+    ],
+    ids=[
+        "plain-bytes",
+        "zero-is-no-cap",
+        "binary-G-suffix",
+        "GiB-suffix",
+        "GB-suffix-still-binary",
+        "case-insensitive",
+        "fractional",
+        "internal-space",
+        "K-suffix",
+        "M-suffix",
+        "T-suffix",
+        "underscore-separator",
+    ],
+)
+def test_parse_byte_size_accepts_every_documented_form(raw: str, expected: int) -> None:
+    assert cli.parse_byte_size(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "   ", "abc", "-5", "-1G", "G", "50X", "inf", "infinity", "nan", "9e400", "9e400G"],
+    ids=[
+        "empty",
+        "blank",
+        "not-a-number",
+        "negative-bare",
+        "negative-with-suffix",
+        "suffix-with-no-mantissa",
+        "unknown-suffix",
+        "infinity-word",
+        "infinity-spelled-out",
+        "nan",
+        "overflowing-exponent",
+        "overflowing-exponent-with-suffix",
+    ],
+)
+def test_parse_byte_size_rejects_nonsense(raw: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.parse_byte_size(raw)
+
+
+def test_a_non_finite_byte_size_exits_two_instead_of_raising_overflowerror() -> None:
+    """``float`` parses "inf" and overflows on a big exponent, and ``int(inf)`` raises
+    ``OverflowError`` -- which argparse does *not* catch (it handles only
+    ``ArgumentTypeError``/``TypeError``/``ValueError``), so without the finite check
+    this escaped as a raw traceback instead of a usage error."""
+    with pytest.raises(SystemExit) as excinfo:
+        cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--max-total-bytes", "inf"])
+    assert excinfo.value.code == 2
+
+
+def test_parse_byte_size_and_human_bytes_agree_on_the_default_cap() -> None:
+    """The flag and the message that reports what it refused must not disagree
+    about what "50GiB" means -- both are binary, deliberately."""
+    from amberscope.rerun.runner import DEFAULT_MAX_TOTAL_BYTES, human_bytes
+
+    assert cli.parse_byte_size("50GiB") == DEFAULT_MAX_TOTAL_BYTES
+    assert human_bytes(DEFAULT_MAX_TOTAL_BYTES) == "50.0 GiB"
 
 
 def test_resolve_spec_defaults_to_the_default_preset() -> None:
@@ -90,6 +175,70 @@ def test_repeatable_filters_accumulate() -> None:
     assert args.trials == [0, 2]
     assert args.legs == ["complex"]
     assert args.analysis == ["rem"]
+
+
+def test_group_is_repeatable_and_defaults_to_every_group() -> None:
+    default = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
+    assert default.group is None
+
+    repeated = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--group", "a", "--group", "b"])
+    assert repeated.group == ["a", "b"]
+
+
+def test_exclude_group_is_repeatable_and_defaults_to_none() -> None:
+    default = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
+    assert default.exclude_groups is None
+
+    repeated = cli.build_parser().parse_args(
+        [BACKUP_URL, "--out", "/tmp/x", "--exclude-group", "a", "--exclude-group", "b"]
+    )
+    assert repeated.exclude_groups == ["a", "b"]
+
+
+def test_auto_legs_defaults_to_true_and_the_negative_flips_it() -> None:
+    default = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
+    assert default.auto_legs is True
+
+    disabled = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--no-auto-legs"])
+    assert disabled.auto_legs is False
+
+
+def test_max_total_bytes_defaults_to_none_meaning_take_the_runners_default() -> None:
+    """``None`` is "flag not given"; the runner's own default is substituted in
+    ``main``, not restated here as a literal that could drift from it."""
+    args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
+    assert args.max_total_bytes is None
+
+
+def test_max_total_bytes_is_parsed_through_parse_byte_size() -> None:
+    args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--max-total-bytes", "10GiB"])
+    assert args.max_total_bytes == 10 * 1024**3
+
+
+def test_keep_going_and_fail_fast_default_to_none() -> None:
+    args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
+    assert args.keep_going is None
+
+
+def test_keep_going_sets_true_and_fail_fast_sets_false() -> None:
+    keep_going = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--keep-going"])
+    assert keep_going.keep_going is True
+
+    fail_fast = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--fail-fast"])
+    assert fail_fast.keep_going is False
+
+
+def test_keep_going_and_fail_fast_are_mutually_exclusive() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x", "--keep-going", "--fail-fast"])
+    assert excinfo.value.code == 2
+
+
+def test_keep_going_and_fail_fast_via_main_exits_two(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main([BACKUP_URL, "--out", "/tmp/x", "--keep-going", "--fail-fast"])
+    assert excinfo.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
 
 
 def test_parse_ligand_splits_on_the_first_equals_only() -> None:
@@ -284,6 +433,15 @@ def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str
             "--ligand",
             "lig2=resname L02",
             "--allow-pooled-ligands",
+            "--group",
+            GROUP_NAME,
+            "--exclude-group",
+            "some-other-group",
+            "--no-auto-legs",
+            "--max-total-bytes",
+            "10GiB",
+            "--keep-local",
+            "--keep-going",
             "--dry-run",
         ]
     )
@@ -303,6 +461,7 @@ def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str
     assert kwargs["collect"] is False
     assert kwargs["report"] is False
     assert kwargs["target"] == "nucleic"
+    assert kwargs["keep_local"] is True
     assert kwargs["dry_run"] is True
     # `LigandTarget` is a frozen dataclass, so `==` is structural.
     assert kwargs["ligands"] == (
@@ -310,6 +469,28 @@ def test_the_cli_forwards_every_flag_to_the_runner(patched_runner: list[dict[str
         LigandTarget(label="lig2", selection="resname L02"),
     )
     assert kwargs["allow_pooled_ligands"] is True
+    assert kwargs["group"] == [GROUP_NAME]
+    assert kwargs["exclude_groups"] == ["some-other-group"]
+    assert kwargs["auto_legs"] is False
+    assert kwargs["max_total_bytes"] == 10 * 1024**3
+    assert kwargs["keep_going"] is True
+
+
+@pytest_s3
+def test_max_total_bytes_defaults_to_the_runners_default_when_the_flag_is_omitted(
+    patched_runner: list[dict[str, Any]], tmp_path: Path
+) -> None:
+    cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--dry-run"])
+    assert patched_runner[0]["max_total_bytes"] == rr.DEFAULT_MAX_TOTAL_BYTES
+
+
+@pytest_s3
+def test_max_total_bytes_zero_forwards_as_no_cap(patched_runner: list[dict[str, Any]], tmp_path: Path) -> None:
+    """``0`` is the documented "no cap" spelling on the CLI; the runner spells the
+    same thing ``None``, so ``main`` must translate rather than forward ``0``
+    literally."""
+    cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--max-total-bytes", "0", "--dry-run"])
+    assert patched_runner[0]["max_total_bytes"] is None
 
 
 @pytest_s3
@@ -328,6 +509,50 @@ def test_an_expected_failure_returns_one_rather_than_a_traceback(
     code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--states", "0.5", "--analysis", "rmsd"])
     assert code == 1
     assert "scopererun:" in capsys.readouterr().err
+
+
+@pytest_s3
+def test_a_sweep_over_the_byte_cap_returns_one_naming_the_flag(
+    patched_runner: list[dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``RerunTooLargeError`` is caught at the CLI boundary exactly like the other
+    four expected-failure types."""
+    code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd", "--max-total-bytes", "1"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "scopererun:" in err
+    assert "--max-total-bytes 1" in err
+
+
+@pytest_s3
+def test_keep_going_end_to_end_reports_the_failed_unit_and_returns_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The one thing ``main`` must not get wrong: a ``keep_going`` sweep does not
+    raise, so ``runner.failures`` -- checked *after* ``run()`` returns -- is the
+    only thing standing between "some edges failed" and exit code ``0``."""
+    from tests.rerun._backup_harness import write_source_files
+
+    root = tmp_path / "bucket"
+    source = write_source_files(tmp_path / "_originals")
+    good = f"{SYSNAME}-aaaaaaaa-2026-06-30"
+    bad = f"{SYSNAME}-bbbbbbbb-2026-06-30"
+    build_backup_tree(root, source, group_name=good, trials=(0,))
+    build_backup_tree(root, source, group_name=bad, trials=(0,))
+
+    real_cls = rr.S3BackupAnalysisRunner
+
+    def _factory(**kwargs: Any) -> Any:
+        return real_cls(**kwargs, s3_client=FakeS3Client(root), s3_mover=FakeS3Mover(root, drop=(bad,)))
+
+    monkeypatch.setattr(rr, "S3BackupAnalysisRunner", _factory)
+
+    code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd"])
+    assert code == 1
+    out, err = capsys.readouterr()
+    assert good in out
+    assert "1 of 2 group/partition unit(s) failed" in err
+    assert bad in err
 
 
 @pytest_s3
@@ -368,3 +593,51 @@ def test_an_existing_destination_returns_one_naming_the_escape_hatch(
     err = capsys.readouterr().err
     assert "scopererun:" in err
     assert "--allow-overwrite" in err
+
+
+@pytest_s3
+def test_keep_local_is_off_by_default(patched_runner: list[dict[str, Any]], tmp_path: Path) -> None:
+    """The behaviour change: an operator who passes nothing gets the reap."""
+    cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd", "--dry-run"])
+    assert patched_runner[0]["keep_local"] is False
+
+
+@pytest_s3
+def test_a_retained_tree_is_reported_as_retained(
+    patched_runner: list[dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without an ``--s3-analysis-url`` the retained tree holds the only copy of the
+    analysis, so the summary line has to say where it is rather than claim a removal."""
+    code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd", "--max-cores", "1"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "retained in" in out
+    assert "of downloads" in out
+
+
+def test_the_max_cores_default_can_schedule_the_default_analysis() -> None:
+    """The trip wire for the trap this default exists to close.
+
+    `_contacts` is `@requires("protein", "ligand")`, so `--analysis default` puts a
+    `min_cores=AnalysisSpec.contacts_min_cores` ProLIF node on every **complex** leg.
+    `BaseScheduler.get_workers` computes `max_cores // node.min_cores`, so a budget
+    below that minimum yields zero workers and raises "Not enough resources to run
+    <node>, asking for 0 GPUs and 4 CPUs. Available GPUs: 0 and CPUS: 1." -- taking
+    the whole unit with it, while every binder leg (no protein, factory gated out)
+    publishes normally and the sweep looks two-thirds successful.
+
+    Both defaults derive from `contacts_min_cores`, so this asserts the derivation
+    rather than a literal: raising that knob without raising the budget re-arms the
+    trap, and this fails when it does.
+    """
+    args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
+    assert args.max_cores == cli.DEFAULT_MAX_CORES
+    assert args.max_cores >= AnalysisSpec.contacts_min_cores
+
+
+@pytest_s3
+def test_the_cli_and_runner_defaults_for_max_cores_agree() -> None:
+    """Two spellings of one default; a library caller must not get the broken one."""
+    from amberscope.rerun.runner import DEFAULT_ANALYSIS_MAX_CORES
+
+    assert cli.DEFAULT_MAX_CORES == DEFAULT_ANALYSIS_MAX_CORES

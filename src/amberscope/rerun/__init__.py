@@ -22,6 +22,11 @@ The modules are layered, bottom up:
     Materializes the fetched payload as a ``Pipeline``-shaped tree: one system
     directory carrying an explicit ``artifactmap.yaml``, plus a ``__trials__``
     sidecar that ``Pipeline.scan_system_dirs`` deliberately never sees.
+``reap``
+    Takes that tree back off local disk once the analysis is published.  A
+    whole-campaign sweep stages ~90 GB, so the teardown is part of the design rather
+    than a convenience: ``--max-total-bytes`` refuses to *start* an oversized sweep
+    but frees nothing once one is running.
 
 This package is **not** imported by ``amberscope/__init__.py``.  That barrel
 documents a strict ``artifacts -> worknodes -> flows -> injection`` import order

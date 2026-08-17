@@ -13,9 +13,11 @@ from amberscope.injection.inject import dual_topology_ligands
 from amberscope.injection.spec import AnalysisSpec, LigandTarget
 from amberscope.rerun.ligands import (
     SINGLE_LIGAND_LEGS,
+    LegPartition,
     check_edge_ligands,
     check_leg_ligand_scope,
     is_edge_sysname,
+    partition_legs_for_ligands,
 )
 
 EDGE = "ejm31~jmc27"
@@ -172,3 +174,112 @@ def test_allow_pooled_ligands_does_not_touch_guard_a() -> None:
     reading, so there is nothing to allow."""
     with pytest.raises(ValueError):
         check_leg_ligand_scope({"binder_src"}, TWO_LIGANDS)
+
+
+# ---------------------------------------------------------------------------
+# partition_legs_for_ligands -- guard A's fork
+# ---------------------------------------------------------------------------
+
+
+def test_the_cbfe_selection_splits_three_ways() -> None:
+    """The shape guard A exists for: a dual-topology leg plus both single-ligand
+    legs, two ligands requested. ``complex`` keeps both; each binder leg keeps
+    exactly the ligand it physically holds, matched positionally against
+    ``dual_topology_ligands()``'s own ``(lig1, lig2)`` order."""
+    partitions = partition_legs_for_ligands({"complex", "binder_src", "binder_dst"}, TWO_LIGANDS)
+    assert partitions == (
+        LegPartition(legs=("complex",), ligands=TWO_LIGANDS, suffix=""),
+        LegPartition(legs=("binder_src",), ligands=(TWO_LIGANDS[0],), suffix="_binder_src"),
+        LegPartition(legs=("binder_dst",), ligands=(TWO_LIGANDS[1],), suffix="_binder_dst"),
+    )
+
+
+@pytest.mark.parametrize(
+    "legs",
+    [
+        {"complex"},
+        {"binder"},
+        {"complex", "binder"},
+    ],
+    ids=["complex-only", "binder-only", "rbfe-both-dual-topology-legs"],
+)
+def test_a_selection_with_no_single_ligand_leg_never_splits(legs: set[str]) -> None:
+    """RBFE's two legs (``complex``, ``binder``) are both dual-topology -- neither is
+    in ``SINGLE_LIGAND_LEGS`` -- so this is the ABFE/RBFE case: exactly one
+    partition, unchanged, bit-identical to the pre-partitioning behaviour."""
+    sorted_legs = tuple(sorted(legs))
+    assert partition_legs_for_ligands(legs, TWO_LIGANDS) == (
+        LegPartition(legs=sorted_legs, ligands=TWO_LIGANDS, suffix=""),
+    )
+
+
+@pytest.mark.parametrize("ligands", [(), ONE_LIGAND], ids=["no-ligands", "one-ligand"])
+def test_fewer_than_two_ligands_never_splits_even_with_a_single_ligand_leg(
+    ligands: tuple[LigandTarget, ...],
+) -> None:
+    """The threshold is guard A's own: ``len(ligands) >= 2``. Below that there is
+    nothing to disambiguate, so the selection passes through unchanged even though
+    ``binder_src`` is present."""
+    legs = {"complex", "binder_src"}
+    assert partition_legs_for_ligands(legs, ligands) == (
+        LegPartition(legs=tuple(sorted(legs)), ligands=tuple(ligands), suffix=""),
+    )
+
+
+def test_two_single_ligand_legs_with_no_dual_topology_leg_still_splits() -> None:
+    """The motivating case for using guard A's own condition rather than "a
+    dual-topology leg is also present": ``--leg binder_src --leg binder_dst
+    --dual-topology`` selects no dual-topology leg at all, and is refused by guard A
+    today -- so it must be partitioned too, into two single-ligand partitions and no
+    base (``complex``/``binder``) partition."""
+    partitions = partition_legs_for_ligands({"binder_src", "binder_dst"}, TWO_LIGANDS)
+    assert partitions == (
+        LegPartition(legs=("binder_src",), ligands=(TWO_LIGANDS[0],), suffix="_binder_src"),
+        LegPartition(legs=("binder_dst",), ligands=(TWO_LIGANDS[1],), suffix="_binder_dst"),
+    )
+
+
+def test_every_partition_of_a_split_selection_satisfies_guard_a() -> None:
+    """The fork answers the refusal rather than merely avoiding it: each of the
+    partitions it returns must itself pass the very guard that split them out."""
+    partitions = partition_legs_for_ligands({"complex", "binder_src", "binder_dst"}, TWO_LIGANDS)
+    for partition in partitions:
+        check_leg_ligand_scope(partition.legs, partition.ligands)
+
+
+def test_ligand_leg_assignment_is_positional_not_by_label() -> None:
+    """Matched by *position* in the ligand list, per ``_LIGAND_INDEX_BY_LEG``'s own
+    docstring -- not by ``LigandTarget.label`` text, which would break the moment a
+    caller names their own labels via ``--ligand``."""
+    custom = (
+        LigandTarget(label="zzz", selection="resname AAA"),
+        LigandTarget(label="aaa", selection="resname ZZZ"),
+    )
+    partitions = partition_legs_for_ligands({"binder_src", "binder_dst"}, custom)
+    by_legs = {partition.legs: partition for partition in partitions}
+    assert by_legs[("binder_src",)].ligands == (custom[0],)
+    assert by_legs[("binder_dst",)].ligands == (custom[1],)
+
+
+def test_more_than_two_ligands_are_passed_through_whole_to_the_dual_topology_partition() -> None:
+    """Only positions 0 and 1 are meaningful to a single-ligand leg; the
+    dual-topology partition gets the full list regardless of its length."""
+    three = TWO_LIGANDS + (LigandTarget(label="lig3", selection="resname L03"),)
+    partitions = partition_legs_for_ligands({"complex", "binder_src", "binder_dst"}, three)
+    by_legs = {partition.legs: partition for partition in partitions}
+    assert by_legs[("complex",)].ligands == three
+    assert by_legs[("binder_src",)].ligands == (three[0],)
+    assert by_legs[("binder_dst",)].ligands == (three[1],)
+
+
+def test_the_legs_are_deduplicated_and_sorted() -> None:
+    partitions = partition_legs_for_ligands(["complex", "complex", "binder_src"], ONE_LIGAND)
+    assert partitions == (LegPartition(legs=("binder_src", "complex"), ligands=ONE_LIGAND, suffix=""),)
+
+
+def test_the_partition_order_is_dual_topology_then_src_then_dst() -> None:
+    """Order matters for readers of ``units()``/dry-run output, and is documented as
+    dual-topology-first, ``binder_src``, then ``binder_dst`` -- independent of the
+    order legs were passed in."""
+    partitions = partition_legs_for_ligands({"binder_dst", "binder_src", "complex"}, TWO_LIGANDS)
+    assert [p.suffix for p in partitions] == ["", "_binder_src", "_binder_dst"]
