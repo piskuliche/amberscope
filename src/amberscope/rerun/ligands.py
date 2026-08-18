@@ -32,8 +32,8 @@ Import direction
 ----------------
 ``injection/*`` must never import from ``rerun/``.  This module depends on
 ``injection.spec`` (for the env gating and the ``@per_ligand`` marker) and on
-``rerun.keys`` (for the leg vocabulary), and nothing depends on it in the other
-direction.
+``injection.legs`` (for the leg vocabulary, which the live injector shares) and on
+``rerun.keys``, and nothing depends on it in the other direction.
 """
 
 from __future__ import annotations
@@ -43,6 +43,11 @@ from typing import Iterable, Sequence
 
 from amberstudio.systems import EDGE_SEPARATOR
 
+from amberscope.injection.legs import (
+    SINGLE_LIGAND_LEGS,
+    check_leg_ligand_scope,
+    ligands_for_leg,
+)
 from amberscope.injection.spec import AnalysisSpec, LigandTarget, is_per_ligand
 from amberscope.rerun.keys import env_for_leg
 
@@ -55,27 +60,12 @@ __all__ = (
     "partition_legs_for_ligands",
 )
 
-#: Legs that hold exactly **one** ligand even on a dual-topology edge.
-#:
-#: CBFE splits the alchemical transformation across legs: the complex leg carries
-#: both ligands (``_CBFE_MASKS`` uses ``:1``/``:2``), while ``binder_src`` and
-#: ``binder_dst`` each hold their own single ligand in water.  RBFE is uniform --
-#: both of its legs are dual-topology -- so it never appears here.
-SINGLE_LIGAND_LEGS = frozenset({"binder_src", "binder_dst"})
-
-#: Which ligand of a dual-topology pair each single-ligand leg holds, **by position**
-#: in the ligand list.
-#:
-#: Positional rather than by label, because the pair comes from
-#: :func:`~amberscope.injection.inject.dual_topology_ligands`, whose own labels are
-#: documented as positional: ``lig1`` is the *source* ligand (``resname L01``) and
-#: ``lig2`` the *destination* one (``resname L02``) -- exactly what ``binder_src``
-#: and ``binder_dst`` respectively hold.  Matching on the label text would break the
-#: moment a caller passes ``--ligand`` with names of its own.
-#:
-#: The insertion order (src, then dst) is also the order
-#: :func:`partition_legs_for_ligands` emits its single-ligand partitions in.
-_LIGAND_INDEX_BY_LEG: dict[str, int] = {"binder_src": 0, "binder_dst": 1}
+# `SINGLE_LIGAND_LEGS`, `check_leg_ligand_scope` and the leg -> ligand mapping now
+# live in `amberscope.injection.legs` and are re-exported here unchanged. They moved
+# because the live injector needs the same vocabulary and `injection/*` must never
+# import from `rerun/` (see this module's "Import direction" section) -- so the
+# definition sits on the injection side and the dependency points the legal way.
+# Names, behaviour and `__all__` are untouched; there is still one definition of each.
 
 
 def is_edge_sysname(sysname: str) -> bool:
@@ -101,66 +91,6 @@ def is_edge_sysname(sysname: str) -> bool:
     False
     """
     return EDGE_SEPARATOR in sysname
-
-
-def check_leg_ligand_scope(legs: Iterable[str], ligands: Sequence[LigandTarget]) -> None:
-    """Refuse two or more ligands on a leg that physically holds one (guard A).
-
-    ``inject_analysis`` takes a **flat** ``Sequence[LigandTarget]`` and applies it to
-    every selected target: ``TargetNode`` has no ``leg`` field and ``_ENV_BY_LEG``
-    collapses ``binder_src``/``binder_dst`` into ``binder``, so the injector
-    structurally cannot vary the ligand list per leg.  ``ScopeRerunSource.leg`` does
-    keep the distinction, so the rerun layer can enforce the rule the injector
-    cannot express.
-
-    Note the ``>= 2`` threshold: a *single* ``LigandTarget`` on a ``binder_src`` leg
-    is exactly the right thing to ask for -- that leg has one ligand and it needs a
-    selection -- so there is deliberately no opt-out for this guard.
-
-    A caller that *can* split the run calls :func:`partition_legs_for_ligands`
-    instead, which answers this refusal rather than raising it.  This message stays
-    reachable behind ``scopererun --no-auto-legs``, and stays the only correct
-    outcome for :class:`~amberscope.flows.rerun.ScopeRerunFlow`, which builds one
-    graph and has nothing to split it into.
-
-    Parameters
-    ----------
-    legs : Iterable[str]
-        The legs this run will analyse, e.g. ``{"complex", "binder_src"}``.
-    ligands : Sequence[LigandTarget]
-        The flat ligand list about to be forwarded to ``inject_analysis``.
-
-    Raises
-    ------
-    ValueError
-        When ``len(ligands) >= 2`` and at least one selected leg is in
-        :data:`SINGLE_LIGAND_LEGS`.
-
-    Examples
-    --------
-    >>> check_leg_ligand_scope({"complex"}, [LigandTarget("lig1", "resname L01")])
-    >>> check_leg_ligand_scope({"binder_src"}, [LigandTarget("lig1", "resname L01")])
-    """
-    if len(ligands) < 2:
-        return
-    offending = sorted(set(legs) & SINGLE_LIGAND_LEGS)
-    if not offending:
-        return
-    labels = ", ".join(ligand.label for ligand in ligands)
-    raise ValueError(
-        f"{len(ligands)} ligands ({labels}) were requested, but the selection includes "
-        f"single-ligand leg(s): {', '.join(offending)}. A CBFE binder_src/binder_dst leg holds "
-        "exactly one ligand, so the second selection would most likely match a water molecule "
-        "and publish a plausible-looking series for it -- strictly worse than the failure it "
-        "replaces. The ligand list is flat and applies to every leg, because TargetNode carries "
-        "no leg and the injector collapses binder_src/binder_dst into one 'binder' environment.\n"
-        "Either:\n"
-        "  * restrict this invocation to the dual-topology leg, e.g. --leg complex; or\n"
-        "  * run the single-ligand legs separately with one --ligand, AND a distinct "
-        "--rerun-subprefix -- the collector/reporter node ids ('scope_trial_collect', "
-        "'scope_trial_report') carry no leg component, so two runs over one group would "
-        "otherwise overwrite each other in S3."
-    )
 
 
 @dataclass(frozen=True)
@@ -213,7 +143,8 @@ def partition_legs_for_ligands(
     :data:`SINGLE_LIGAND_LEGS`, the legs are split so that every partition carries
     only ligands its legs actually hold.  The dual-topology legs keep the whole
     list; ``binder_src`` keeps ligand 1 and ``binder_dst`` keeps ligand 2, matched
-    **positionally** (see :data:`_LIGAND_INDEX_BY_LEG`).
+    **positionally** by :func:`~amberscope.injection.legs.ligands_for_leg`, which the
+    live per-leg injector uses too.
 
     In every other case exactly one partition comes back, carrying the selection
     unchanged.  That is the load-bearing half of this function: ABFE and RBFE never
@@ -268,9 +199,12 @@ def partition_legs_for_ligands(
     dual_topology = tuple(leg for leg in selected if leg not in SINGLE_LIGAND_LEGS)
     if dual_topology:
         partitions.append(LegPartition(legs=dual_topology, ligands=requested, suffix=""))
-    for leg, index in _LIGAND_INDEX_BY_LEG.items():
+    # Src before dst, which is also the positional order `ligands_for_leg` reads the
+    # pair in -- shared with the live injector, so a partitioned rerun and a
+    # per-leg-scoped live run cannot disagree about which ligand a leg holds.
+    for leg in ("binder_src", "binder_dst"):
         if leg in single:
-            partitions.append(LegPartition(legs=(leg,), ligands=(requested[index],), suffix=f"_{leg}"))
+            partitions.append(LegPartition(legs=(leg,), ligands=ligands_for_leg(leg, requested), suffix=f"_{leg}"))
     return tuple(partitions)
 
 

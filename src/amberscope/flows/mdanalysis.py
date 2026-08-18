@@ -19,13 +19,13 @@ from typing import Any, Optional
 from amberstudio.flows import BaseFlow
 from amberstudio.worknodes import BaseWorkNode
 
-from amberscope.injection.inject import inject_analysis
+from amberscope.injection.inject import inject_analysis, inject_cbfe_analysis
 from amberscope.injection.selectors import TargetNode
 from amberscope.injection.spec import AnalysisSpec
 
 from amberscope.worknodes.s3analysis import build_s3_analysis_node
 
-__all__ = ("ScopeMDAnalysisFlow", "with_analysis")
+__all__ = ("ScopeMDAnalysisFlow", "with_analysis", "with_cbfe_analysis")
 
 logger = logging.getLogger(__name__)
 
@@ -175,4 +175,39 @@ def with_analysis(
         The same ``flow`` instance, now carrying the analysis subgraphs.
     """
     inject_analysis(flow, AnalysisSpec.default() if spec is None else spec, **kwargs)
+    return flow
+
+
+def with_cbfe_analysis(
+    flow: BaseFlow,
+    spec: Optional[AnalysisSpec] = None,
+    **kwargs: Any,
+) -> BaseFlow:
+    """Inject leg-scoped CBFE analysis into ``flow`` in place, for fluent composition.
+
+    The CBFE counterpart of :func:`with_analysis`.  Use it instead of
+    ``with_analysis(flow, spec, ligands=dual_topology_ligands())``, which applies one
+    flat ligand list to every leg and therefore builds ``resname L02`` analyses on a
+    ``binder_src`` box, where they match zero atoms.
+
+    Parameters
+    ----------
+    flow : BaseFlow
+        Flow to mutate.  A ``FlowCBFEProduction``, or anything whose production trial
+        ids follow ``t{trial}_{leg}_{flow}``.
+    spec : AnalysisSpec, optional
+        Passed to :func:`~amberscope.injection.inject.inject_cbfe_analysis`, which
+        defaults it to ``AnalysisSpec.default() | AnalysisSpec.report()``.  One spec
+        covers all three legs; the environment gating specialises it per leg.
+    **kwargs
+        Passed through to :func:`~amberscope.injection.inject.inject_cbfe_analysis`
+        (``ligands``, ``select``, ``states``, ``collect``, ``report``,
+        ``wnid_prefix``, ``skippable``, ``s3_analysis_url``).
+
+    Returns
+    -------
+    BaseFlow
+        The same ``flow`` instance, now carrying the analysis subgraphs.
+    """
+    inject_cbfe_analysis(flow, spec, **kwargs)
     return flow

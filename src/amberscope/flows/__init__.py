@@ -15,6 +15,7 @@ from .trajectoryanalysis import *  # noqa: F401,F403
 __all__: tuple[str, ...] = (
     "ScopeMDAnalysisFlow",
     "with_analysis",
+    "with_cbfe_analysis",
     "ScopeRerunFlow",
     "build_rerun_sources",
     "rerun_selector",
