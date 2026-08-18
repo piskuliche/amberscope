@@ -49,8 +49,10 @@ from .inject import (
     DUAL_TOPOLOGY_LIGAND1,
     DUAL_TOPOLOGY_LIGAND2,
     InjectionResult,
+    cbfe_leg_scoped,
     dual_topology_ligands,
     inject_analysis,
+    inject_cbfe_analysis,
     inject_dual_topology_analysis,
 )
 
@@ -63,8 +65,10 @@ __all__ = (
     "DUAL_TOPOLOGY_LABELS",
     "DUAL_TOPOLOGY_LIGAND1",
     "DUAL_TOPOLOGY_LIGAND2",
+    "cbfe_leg_scoped",
     "dual_topology_ligands",
     "inject_analysis",
+    "inject_cbfe_analysis",
     "inject_dual_topology_analysis",
     "TargetNode",
     "TRIAL_WNID_RE",

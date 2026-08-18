@@ -11,6 +11,7 @@ from amberstudio.worknodes.mdalchemical import BaseLambdaMDWorkNode, LambdaMDRun
 
 from amberscope.injection.selectors import (
     TargetNode,
+    parse_trial_leg,
     parse_trial_wnid,
     production_trials,
     select_lambda_nodes,
@@ -171,3 +172,61 @@ def test_production_trials_prefers_instance_attrs_over_the_wnid_regex(abfe_dag: 
         assert refreshed.trial == 999
     finally:
         node.trial = original_trial
+
+
+# ---------------------------------------------------------------------------
+# Leg recovery (CBFE)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("node_id", "leg"),
+    [
+        ("t1_complex_cbfeproduction", "complex"),
+        ("t1_binder_src_cbfeproduction", "binder_src"),
+        ("t1_binder_dst_cbfeproduction", "binder_dst"),
+        ("t3_complex_abfe", "complex"),
+        ("t1_binder_abfe", "binder"),
+        ("t12_target_my_flow", "target"),
+        ("equil2complex1_abfe", None),
+        ("t1_solvent_abfe", None),
+        ("", None),
+    ],
+)
+def test_parse_trial_leg_keeps_the_binder_legs_distinct(node_id: str, leg) -> None:
+    """``env`` cannot express this: both CBFE binder legs gate as plain ``binder``.
+
+    The leg is the only thing that says *which* ligand is physically in the box, and
+    no work node stores it -- ``node_system_label`` reaches the wnid f-string and
+    nothing else -- so this regex is the sole source.
+    """
+    assert parse_trial_leg(node_id) == leg
+
+
+@pytest.mark.parametrize("leg", ["binder_src", "binder_dst"])
+def test_a_cbfe_binder_leg_still_parses_as_the_binder_environment(leg: str) -> None:
+    """Gating must not change: a ligand in water is a ligand in water."""
+    trial, env, flow = parse_trial_wnid(f"t1_{leg}_cbfeproduction")
+    assert (trial, env) == (1, "binder")
+    assert flow == "cbfeproduction"
+
+
+def test_the_flow_name_of_a_cbfe_binder_leg_is_no_longer_truncated() -> None:
+    """Regression: the alternation used to match ``binder`` first.
+
+    ``t1_binder_src_cbfeproduction`` then yielded flow ``"src_cbfeproduction"`` --
+    the leg's own suffix eaten into the flow name. Longest-first ordering in
+    ``KNOWN_LEGS`` is what fixes it, and Python's ``|`` being first-match rather than
+    longest-match is why the ordering is load-bearing rather than cosmetic.
+    """
+    assert parse_trial_wnid("t1_binder_src_cbfeproduction")[2] == "cbfeproduction"
+    assert parse_trial_wnid("t1_binder_dst_cbfeproduction")[2] == "cbfeproduction"
+
+
+def test_targets_carry_their_leg_and_no_ligands_by_default(abfe_dag: nx.DiGraph) -> None:
+    """The default must stay empty: an empty ``ligands`` is what makes every
+    pre-CBFE caller take exactly the branch it always took."""
+    targets = production_trials(abfe_dag)
+    assert targets
+    assert all(target.ligands == () for target in targets)
+    assert {target.leg for target in targets} == {"complex", "binder"}

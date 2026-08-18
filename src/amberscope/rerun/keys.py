@@ -42,6 +42,8 @@ import re
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence
 
+from amberscope.injection.legs import ENV_BY_LEG
+
 __all__ = (
     "CONVENTION_A",
     "CONVENTION_A_RE",
@@ -177,12 +179,12 @@ _B_ROLE_BY_TOKEN = {
 #: environment absent from that mapping means *no gating at all* -- which would build
 #: ``_protein_rmsd`` on a ligand-in-water box and fail with
 #: ``Protein selection matched 0 atoms``.
-_ENV_BY_LEG = {
-    "complex": "complex",
-    "binder": "binder",
-    "binder_src": "binder",
-    "binder_dst": "binder",
-}
+#:
+#: Defined in :mod:`amberscope.injection.legs` and aliased here.  The live injector
+#: needs the same mapping and ``injection/*`` must never import from ``rerun/``, so
+#: the definition sits on the injection side and this module re-exports it -- one
+#: definition, two consumers, unchanged public name.
+_ENV_BY_LEG = ENV_BY_LEG
 
 #: How ``BaseS3Backup`` names the captured script object once the group suffix is off:
 #: ``<script-stem>-s3backup_<flowname>``.  Every production flow names its backup node

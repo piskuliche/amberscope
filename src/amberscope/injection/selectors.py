@@ -20,13 +20,18 @@ import logging
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Iterable, Literal, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Iterable, Literal, Mapping, Optional, Sequence
 
 import networkx as nx
 
 from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.md import MDRun
 from amberstudio.worknodes.mdalchemical import BaseLambdaMDWorkNode, LambdaMDRun
+
+from amberscope.injection.legs import KNOWN_LEGS, env_for_leg
+
+if TYPE_CHECKING:  # pragma: no cover - annotation only; `spec` imports this module
+    from amberscope.injection.spec import LigandTarget
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,7 @@ __all__ = (
     "TRIAL_WNID_RE",
     "KNOWN_ENVIRONMENTS",
     "ENV_CAPABILITIES",
+    "parse_trial_leg",
     "parse_trial_wnid",
     "select_md_nodes",
     "select_lambda_nodes",
@@ -62,8 +68,22 @@ ENV_CAPABILITIES: Mapping[str, frozenset[str]] = MappingProxyType(
     }
 )
 
-#: The production-trial work-node-id convention, ``t{trial}_{env}_{flow}``.
-TRIAL_WNID_RE = re.compile(rf"^t(?P<trial>\d+)_(?P<env>{'|'.join(KNOWN_ENVIRONMENTS)})_(?P<flow>.+)$")
+#: The production-trial work-node-id convention, ``t{trial}_{leg}_{flow}``.
+#:
+#: Matches the **leg**, not the environment.  ``FlowCBFEProduction`` names its
+#: production trials ``f"t{trial_num}_{node_system_label}_{name}"`` with
+#: ``node_system_label`` in ``complex`` / ``binder_src`` / ``binder_dst``
+#: (``amberstudio/src/amberstudio/flows/cbfeproduction.py:334,384,432,791``), and
+#: the leg is stored **nowhere else** -- no work node carries it as an attribute.
+#: Two legs, one environment: :func:`~amberscope.injection.legs.env_for_leg`
+#: collapses both binder legs to ``binder`` for gating, while the leg itself is what
+#: says which *ligand* is physically present.
+#:
+#: :data:`~amberscope.injection.legs.KNOWN_LEGS` is ordered longest-first because
+#: Python's ``|`` is first-match: with ``binder`` ahead of ``binder_src`` this would
+#: match the prefix of ``t1_binder_src_cbfeproduction`` and hand back leg
+#: ``"binder"`` plus the corrupted flow name ``"src_cbfeproduction"``.
+TRIAL_WNID_RE = re.compile(rf"^t(?P<trial>\d+)_(?P<leg>{'|'.join(KNOWN_LEGS)})_(?P<flow>.+)$")
 
 
 @dataclass(frozen=True)
@@ -80,12 +100,24 @@ class TargetNode:
         :class:`~amberscope.worknodes.stateslice.ScopeStateSlice` in between.
     env : str or None
         ``"complex"``, ``"binder"`` or ``"target"`` when it could be determined.
+        What the target physically *contains*, and therefore what gates the
+        factories.  Both CBFE binder legs collapse to ``"binder"``.
     trial : int or None
         Trial index when it could be determined.
     stage : str or None
         Alchemical stage label when the node carries one.
     reverse : bool
         Whether the node runs the reversed schedule.
+    leg : str or None
+        The **full** leg -- ``binder_src`` stays distinct from ``binder_dst``, which
+        :attr:`env` cannot express.  Two legs share one environment because they gate
+        the same, but they hold *different* ligands, so this is what
+        :func:`~amberscope.injection.legs.ligands_for_leg` scopes on.
+    ligands : tuple[LigandTarget, ...]
+        This target's own ligand list, overriding the call-wide one
+        ``inject_analysis`` was given.  Empty (the default) means "use the call-wide
+        list", which is every pre-CBFE caller and keeps their graphs identical.
+        :func:`~amberscope.injection.inject.inject_cbfe_analysis` is what fills it.
     """
 
     node: BaseWorkNode
@@ -94,6 +126,8 @@ class TargetNode:
     trial: Optional[int] = None
     stage: Optional[str] = None
     reverse: bool = False
+    leg: Optional[str] = None
+    ligands: tuple[LigandTarget, ...] = ()
 
     @property
     def id(self) -> str:
@@ -134,7 +168,37 @@ def parse_trial_wnid(node_id: str) -> tuple[Optional[int], Optional[str], Option
     match = TRIAL_WNID_RE.match(node_id)
     if match is None:
         return None, None, None
-    return int(match.group("trial")), match.group("env"), match.group("flow")
+    return int(match.group("trial")), env_for_leg(match.group("leg")), match.group("flow")
+
+
+def parse_trial_leg(node_id: str) -> Optional[str]:
+    """Return the **leg** a ``t{trial}_{leg}_{flow}`` work node id names.
+
+    The leg-preserving companion to :func:`parse_trial_wnid`, which collapses
+    ``binder_src``/``binder_dst`` to the ``binder`` *environment* they gate as.  Kept
+    separate rather than added as a fourth element of that tuple, because the tuple
+    is public API and callers unpack it positionally.
+
+    Parameters
+    ----------
+    node_id : str
+
+    Returns
+    -------
+    str or None
+        ``None`` when the id does not match the convention.
+
+    Examples
+    --------
+    >>> parse_trial_leg("t1_binder_src_cbfeproduction")
+    'binder_src'
+    >>> parse_trial_leg("t3_complex_abfe")
+    'complex'
+    >>> parse_trial_leg("equil2complex1_abfe") is None
+    True
+    """
+    match = TRIAL_WNID_RE.match(node_id)
+    return None if match is None else match.group("leg")
 
 
 def _matches(node_id: str, include: Optional[Sequence[str]], exclude: Optional[Sequence[str]]) -> bool:
@@ -153,9 +217,13 @@ def _describe(node: BaseWorkNode, kind: Literal["md", "lambda"]) -> TargetNode:
     if trial is None:
         trial = parsed_trial
     env = getattr(node, "env", None) or parsed_env
+    # No amberstudio work node stores its leg -- `node_system_label` reaches only the
+    # wnid f-string -- so the id is the sole source, and an instance attribute is
+    # honoured first purely so a caller can override it.
+    leg = getattr(node, "leg", None) or parse_trial_leg(node.id)
     stage = getattr(node, "stage", None)
     reverse = bool(getattr(node, "reverse", False))
-    return TargetNode(node=node, kind=kind, env=env, trial=trial, stage=stage, reverse=reverse)
+    return TargetNode(node=node, kind=kind, env=env, trial=trial, stage=stage, reverse=reverse, leg=leg)
 
 
 def _dag_nodes(dag: nx.DiGraph) -> Iterable[BaseWorkNode]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+from dataclasses import replace
 from pathlib import Path
 
 import networkx as nx
@@ -22,7 +23,7 @@ from amberscope.injection import (
     inject_analysis,
     inject_dual_topology_analysis,
 )
-from amberscope.injection.selectors import select_md_nodes
+from amberscope.injection.selectors import production_trials, select_md_nodes
 from amberscope.worknodes import ScopeStateSlice, ScopeTrialCollector, ScopeTrialReport
 
 ABFE_KWARGS = {"heating_restraint_mask": ":1-10"}
@@ -850,3 +851,91 @@ def test_per_ligand_nodes_carry_their_ligands_selection_and_label() -> None:
     lig2 = by_id["scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2"]
     assert (lig1.selection, lig1.analysis_label) == ("resid 1", "lig1")
     assert (lig2.selection, lig2.analysis_label) == ("resid 2", "lig2")
+
+
+# ---------------------------------------------------------------------------
+# Per-target ligands
+# ---------------------------------------------------------------------------
+
+
+_LIG1 = LigandTarget(label="lig1", selection="resname L01")
+_LIG2 = LigandTarget(label="lig2", selection="resname L02")
+
+
+def _scoped_selector(by_node_id: dict[str, tuple[LigandTarget, ...]]):
+    """A selector that stamps a different ligand list on each target."""
+
+    def _select(dag: nx.DiGraph):
+        return [replace(t, ligands=by_node_id.get(t.id, ())) for t in production_trials(dag)]
+
+    return _select
+
+
+def test_no_per_target_ligands_reproduces_todays_graph_exactly() -> None:
+    """The load-bearing regression pin for the whole per-target mechanism.
+
+    Every caller that predates per-leg scoping leaves ``TargetNode.ligands`` empty and
+    must fall through to the call-wide list. If this ever drifts, ABFE/RBFE node ids
+    move -- and with them every published S3 key and the live/rerun key equivalence
+    that ``tests/flows/test_rerun_key_equivalence.py`` pins.
+    """
+    spec = AnalysisSpec.rmsd()
+    # The SAME flow name for both: it is a component of every production trial id and
+    # therefore of every analysis id built from one, so differing names would make the
+    # comparison trivially false and this pin worthless.
+    flat = inject_analysis(_abfe_flow("abfe"), spec, ligands=(_LIG1, _LIG2))
+    stamped = inject_analysis(
+        _abfe_flow("abfe"),
+        spec,
+        select=_scoped_selector({}),  # every target keeps ligands=()
+        ligands=(_LIG1, _LIG2),
+    )
+    assert {n.id for n in stamped.analysis_nodes} == {n.id for n in flat.analysis_nodes}
+    assert stamped.analysis_nodes
+
+
+def test_each_target_gets_only_its_own_ligands() -> None:
+    """Two targets, two different lists, in ONE call -- what three calls cannot do
+    without colliding on ``scope_trial_collect``."""
+    flow = _abfe_flow("split")
+    only_lig1 = {t.id: (_LIG1,) for t in production_trials(flow.dag) if t.env == "binder"}
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.ligand_rmsd(),
+        select=_scoped_selector({**{t.id: (_LIG1, _LIG2) for t in production_trials(flow.dag)}, **only_lig1}),
+    )
+    binder = [n.id for n in result.analysis_nodes if "_binder_" in n.id]
+    complexed = [n.id for n in result.analysis_nodes if "_complex_" in n.id]
+
+    assert binder and complexed
+    assert all(n.endswith("_lig1") for n in binder), binder
+    assert any(n.endswith("_lig1") for n in complexed)
+    assert any(n.endswith("_lig2") for n in complexed)
+
+
+def test_a_single_collector_still_spans_every_target_when_ligands_differ() -> None:
+    """The reason per-target ligands exist at all: one call, one collector."""
+    flow = _abfe_flow("one_collector")
+    result = inject_analysis(
+        flow,
+        AnalysisSpec.ligand_rmsd(),
+        select=_scoped_selector({t.id: (_LIG1,) for t in production_trials(flow.dag) if t.env == "binder"}),
+        ligands=(_LIG1, _LIG2),
+    )
+    collectors = [n for n in flow.dag.nodes if isinstance(n, ScopeTrialCollector)]
+    assert len(collectors) == 1
+    assert result.collector is collectors[0]
+    assert len({n.id for n in flow.dag.nodes}) == len(list(flow.dag.nodes)), "duplicate work node id"
+
+
+def test_duplicate_labels_in_a_targets_own_ligands_are_rejected() -> None:
+    """Same rule as the call-wide list, applied where the list actually comes from --
+    the labels name the output files."""
+    flow = _abfe_flow("dupe")
+    first = production_trials(flow.dag)[0]
+    with pytest.raises(ValueError, match="labels must be unique"):
+        inject_analysis(
+            flow,
+            AnalysisSpec.ligand_rmsd(),
+            select=_scoped_selector({first.id: (_LIG1, LigandTarget(label="lig1", selection="resname L09"))}),
+        )

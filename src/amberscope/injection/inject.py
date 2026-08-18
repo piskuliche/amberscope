@@ -60,6 +60,7 @@ from amberstudio.pipeline import Pipeline
 from amberstudio.flows import BaseFlow
 from amberstudio.worknodes import BaseWorkNode
 
+from amberscope.injection.legs import check_leg_ligand_scope, ligands_for_leg
 from amberscope.injection.selectors import TargetNode, production_trials
 from amberscope.injection.spec import (
     AnalysisSpec,
@@ -79,6 +80,8 @@ __all__ = (
     "InjectionResult",
     "dual_topology_ligands",
     "inject_analysis",
+    "cbfe_leg_scoped",
+    "inject_cbfe_analysis",
     "inject_dual_topology_analysis",
 )
 
@@ -211,6 +214,46 @@ class _GraphWriter:
         if self._pipeline is None:
             return
         self._pipeline.leaves = [node for node in self.dag.nodes if self.dag.out_degree(node) == 0]
+
+
+def _check_unique_labels(ligands: Sequence[LigandTarget], *, where: str) -> None:
+    """Reject duplicate ligand labels; they name the outputs.
+
+    Applied per resolved pass-set rather than once per call, because with per-target
+    ligands a caller can hand two different targets two different lists.
+    """
+    labels = [ligand.label for ligand in ligands]
+    if len(set(labels)) != len(labels):
+        duplicates = sorted({label for label in labels if labels.count(label) > 1})
+        raise ValueError(f"{where} labels must be unique; they name the outputs. Duplicated: {duplicates}")
+
+
+def _passes_for(
+    target_node: TargetNode,
+    call_wide: tuple[Optional[LigandTarget], ...],
+) -> tuple[Optional[LigandTarget], ...]:
+    """Resolve which ligand passes one target gets.
+
+    A target's own :attr:`~amberscope.injection.selectors.TargetNode.ligands` wins over
+    the call-wide list; an empty one -- every caller that predates per-leg scoping --
+    falls through to it unchanged, so those graphs are built exactly as before.
+
+    Parameters
+    ----------
+    target_node : TargetNode
+    call_wide : tuple[LigandTarget or None, ...]
+        The call's own ``ligands``, already normalised to ``(None,)`` when empty.
+
+    Returns
+    -------
+    tuple[LigandTarget or None, ...]
+        Never empty: a target whose own list is empty takes ``call_wide``, and
+        ``call_wide`` is never empty either.
+    """
+    if not target_node.ligands:
+        return call_wide
+    _check_unique_labels(target_node.ligands, where=f"`TargetNode.ligands` for {target_node.id}")
+    return tuple(target_node.ligands)
 
 
 def _factory_name(factory: Callable[..., Any]) -> str:
@@ -359,14 +402,16 @@ def inject_analysis(
     if not wnid_prefix:
         raise ValueError("`wnid_prefix` must be a non-empty string.")
 
-    labels = [ligand.label for ligand in ligands]
-    if len(set(labels)) != len(labels):
-        duplicates = sorted({label for label in labels if labels.count(label) > 1})
-        raise ValueError(f"`ligands` labels must be unique; they name the outputs. Duplicated: {duplicates}")
+    _check_unique_labels(ligands, where="`ligands`")
 
     #: One pass per ligand, or a single ligand-free pass. `[None]` rather than an
     #: empty list so the build loop has exactly one shape: with no ligands it runs
     #: once with `spec.ligand` unset, which is byte-for-byte today's behaviour.
+    #:
+    #: This is the **call-wide** list. A target carrying its own `TargetNode.ligands`
+    #: overrides it -- see `_passes_for`, and `inject_cbfe_analysis` for the case that
+    #: needs it: CBFE's `binder_src` and `binder_dst` legs hold *different* single
+    #: ligands, and one flat list cannot say so.
     ligand_passes: tuple[Optional[LigandTarget], ...] = tuple(ligands) if ligands else (None,)
 
     writer = _GraphWriter(target)
@@ -380,6 +425,18 @@ def inject_analysis(
     collector_parents: list[BaseWorkNode] = []
 
     for target_node in result.targets:
+        # A target may carry its own ligand list, overriding the call-wide one. That is
+        # what lets ONE call cover all three CBFE legs: `binder_src` and `binder_dst`
+        # hold different single ligands, and the alternative -- one call per leg -- is
+        # unsound, because `scope_trial_collect` / `scope_trial_report` /
+        # `scope_s3_analysis` are fixed ids per `wnid_prefix`. Same prefix and the second
+        # call's collector is silently discarded (work nodes hash by id, so networkx
+        # keeps the first object) leaving a collector whose provenance covers one leg;
+        # different prefixes and you get N reporters whose `scope-trial-report.html`
+        # collide at `leaf`. Empty is every pre-CBFE caller, and takes the same branch it
+        # always did.
+        target_passes = _passes_for(target_node, ligand_passes)
+
         # Resolve gating once per target: it depends only on the environment, never
         # on the window, and `skipped` is keyed by target id.
         env = target_node.env if enforce_env else None
@@ -521,7 +578,7 @@ def inject_analysis(
             # were given, which reproduces the pre-`ligands` graph node for node,
             # wnid for wnid. All passes hang off the *same* `source`: the slice is per
             # (target, window) and is deliberately not duplicated per ligand.
-            for ligand in ligand_passes:
+            for ligand in target_passes:
                 ligand_suffix = suffix if ligand is None else f"{suffix}_{ligand.label}"
                 window_spec = replace(spec, ligand=ligand, window_label=ligand_suffix.lstrip("_"))
 
@@ -549,7 +606,7 @@ def inject_analysis(
                 for factory in source_derived:
                     # A shared derived factory is built on the first pass only; a
                     # per-ligand one on every pass.
-                    if not is_per_ligand(factory) and ligand is not ligand_passes[0]:
+                    if not is_per_ligand(factory) and ligand is not target_passes[0]:
                         continue
                     parent_factory = derived_parent(factory)
                     parent = node_by_factory.get(parent_factory)  # type: ignore[arg-type]
@@ -785,5 +842,140 @@ def inject_dual_topology_analysis(
         target,
         spec,
         ligands=dual_topology_ligands(ligand1, ligand2, labels),
+        **kwargs,
+    )
+
+
+def cbfe_leg_scoped(
+    select: Selector = production_trials,
+    ligands: Sequence[LigandTarget] = (),
+) -> Selector:
+    """Wrap a selector so each target carries the ligands its **leg** actually holds.
+
+    The whole mechanism behind :func:`inject_cbfe_analysis`, exposed separately
+    because a caller with its own selector should be able to reuse it rather than
+    reimplement the leg rule.
+
+    Parameters
+    ----------
+    select : Selector, default :func:`~amberscope.injection.selectors.production_trials`
+        The selector to wrap.  Whatever it returns is stamped; nothing is added or
+        removed.
+    ligands : Sequence[LigandTarget]
+        The full dual-topology list.  Fewer than two entries makes this a no-op --
+        there is nothing to scope.
+
+    Returns
+    -------
+    Selector
+        A selector whose ``TargetNode``s carry per-leg ``ligands``.
+
+    Raises
+    ------
+    ValueError
+        From :func:`~amberscope.injection.legs.check_leg_ligand_scope`, when a target
+        that arrived carrying its **own** ligands holds two of them on a single-ligand
+        leg.  Failing at DAG-build time beats failing mid-run with ``Ligand selection
+        matched 0 atoms`` once the trajectory has already been sliced.
+
+    Notes
+    -----
+    A target that already carries ligands keeps them: the wrapped selector is
+    presumed to know something this rule does not, and silently overwriting a
+    deliberate choice would be worse than either honouring or refusing it.  That is
+    also what makes the guard above reachable -- everything :func:`ligands_for_leg`
+    produces satisfies it by construction.
+    """
+    requested = tuple(ligands)
+
+    def _select(dag: "nx.DiGraph") -> list[TargetNode]:
+        scoped: list[TargetNode] = []
+        for target in select(dag):
+            if target.ligands:
+                if target.leg is not None:
+                    check_leg_ligand_scope((target.leg,), target.ligands)
+                scoped.append(target)
+                continue
+            scoped.append(replace(target, ligands=ligands_for_leg(target.leg, requested)))
+        return scoped
+
+    return _select
+
+
+def inject_cbfe_analysis(
+    target: Union[BaseFlow, Pipeline],
+    spec: Optional[AnalysisSpec] = None,
+    *,
+    ligands: Optional[Sequence[LigandTarget]] = None,
+    select: Selector = production_trials,
+    **kwargs: Any,
+) -> InjectionResult:
+    """Analyse all three legs of a live CBFE flow, each with the ligands it holds.
+
+    CBFE is **mixed**: the ``complex`` leg is dual-topology and carries both ligands,
+    while ``binder_src`` and ``binder_dst`` each hold a single one.
+    :func:`inject_dual_topology_analysis` is wrong for it -- one flat list applied to
+    every leg builds ``resname L02`` analyses on a ``binder_src`` box, where they
+    match zero atoms.
+
+    **One call, not three.**  Splitting the legs across several
+    :func:`inject_analysis` calls is unsound, whichever way it is spelled:
+    ``scope_trial_collect`` / ``scope_trial_report`` / ``scope_s3_analysis`` are fixed
+    ids per ``wnid_prefix``, so the same prefix silently merges every call onto the
+    *first* collector -- work nodes hash by id, and networkx keeps the object it
+    already stores -- and different prefixes produce N reporters whose
+    ``scope-trial-report.html`` collide at ``leaf``.  So the scoping happens *per
+    target* instead, via :func:`cbfe_leg_scoped`, and the graph keeps exactly one
+    collector, one reporter and one uploader.
+
+    ``scopererun`` solves the same problem the other way, by running one pipeline per
+    ligand-coherent partition.  It can: it stages each partition separately.  A live
+    flow cannot -- a flow is one graph with one leaf.  The consequence is that a live
+    CBFE run publishes **one** ``scope_trial_collect`` spanning all three legs where a
+    rerun publishes three, one per sub-prefix; see ``docs/user/injection.md``.
+
+    Parameters
+    ----------
+    target : BaseFlow or Pipeline
+        Graph to mutate **in place**.
+    spec : AnalysisSpec, optional
+        Defaults to ``AnalysisSpec.default() | AnalysisSpec.report()``.  Built on call
+        rather than as a default argument so the two presets are not merged once at
+        import time.  **One spec covers all three legs**: ``inject_analysis`` resolves
+        ``spec.factories_for(env)`` per target, so the protein-requiring factories
+        drop off both binder legs on their own.
+    ligands : Sequence[LigandTarget], optional
+        Defaults to :func:`dual_topology_ligands`.  Positional: entry 0 is what
+        ``binder_src`` holds, entry 1 what ``binder_dst`` holds.
+    select : Selector, default :func:`~amberscope.injection.selectors.production_trials`
+        Wrapped by :func:`cbfe_leg_scoped` before use.
+    **kwargs
+        Forwarded to :func:`inject_analysis` -- ``states``, ``collect``, ``report``,
+        ``wnid_prefix``, ``skippable``, ``s3_analysis_url``, and the rest.
+
+    Returns
+    -------
+    InjectionResult
+
+    Examples
+    --------
+    >>> from amberstudio.flows import FlowCBFEProduction  # doctest: +SKIP
+    >>> flow = FlowCBFEProduction(name="cbfe", ...)  # doctest: +SKIP
+    >>> result = inject_cbfe_analysis(flow)  # doctest: +SKIP
+    >>> # complex    -> ligand-rmsd@lig1 AND @lig2, plus the protein-requiring factories
+    >>> # binder_src -> ligand-rmsd@lig1 only, no protein factories
+    >>> # binder_dst -> ligand-rmsd@lig2 only, no protein factories
+    >>> # ... and exactly one scope_trial_collect / scope_trial_report over all three
+    """
+    if spec is None:
+        spec = AnalysisSpec.default() | AnalysisSpec.report()
+    requested = dual_topology_ligands() if ligands is None else tuple(ligands)
+    return inject_analysis(
+        target,
+        spec,
+        select=cbfe_leg_scoped(select, requested),
+        # Deliberately NOT forwarded as the call-wide list: `TargetNode.ligands` is
+        # what carries them now, and passing both would leave an unscoped fallback
+        # for any target whose leg did not parse.
         **kwargs,
     )

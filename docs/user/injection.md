@@ -352,6 +352,72 @@ trajectory slice and a duplicated protein RMSD. One injection with `ligands=` is
 correct: 16 nodes per (target, window) against 18, without the collisions.
 ```
 
+(three-legs-mixed-topology-cbfe)=
+## Three legs: mixed-topology CBFE
+
+`FlowCBFEProduction` is **mixed**, and this is the one case `inject_dual_topology_analysis` gets
+wrong. Its `complex` leg is dual-topology and carries both ligands, but `binder_src` and
+`binder_dst` each hold a *single* ligand in water. A flat ligand list applies to every selected
+target, so it builds `resname L02` analyses on a `binder_src` box that only contains `L01` — they
+match zero atoms, and they fail at run time, long after the injection that created them looked fine.
+
+Use `inject_cbfe_analysis` (or `with_cbfe_analysis`) instead:
+
+```python
+from amberscope.injection.inject import inject_cbfe_analysis
+
+result = inject_cbfe_analysis(flow, spec, states=("first", "last"))
+```
+
+Each leg is analysed with the ligands it physically holds:
+
+| leg | environment | ligands | example nodes |
+|---|---|---|---|
+| `complex` | `complex` | `lig1`, `lig2` | `ligand-rmsd@lig1`, `@lig2`, `protein-rmsd`, contacts, H-bonds |
+| `binder_src` | `binder` | `lig1` only | `ligand-rmsd@lig1` |
+| `binder_dst` | `binder` | `lig2` only | `ligand-rmsd@lig2` |
+
+Two axes are doing the work, and only one of them is new. The **environment** axis already gated
+the protein-requiring factories off both binder legs — `env_for_leg` collapses `binder_src` and
+`binder_dst` to plain `binder`, because for capability purposes a ligand in water is a ligand in
+water. The **leg** axis is what `inject_cbfe_analysis` adds: two legs share an environment but hold
+different ligands, so the leg is what says *which*.
+
+You still pass one `AnalysisSpec`. `inject_analysis` resolves `spec.factories_for(env)` per target,
+so the same spec specialises itself per leg with no help from you.
+
+The ligand pair is **positional**: entry 0 is what `binder_src` holds, entry 1 what `binder_dst`
+holds. The labels are never consulted, so `--ligand`-style custom names work unchanged.
+
+```{note}
+This is deliberately **one** injection, not one per leg. `scope_trial_collect`,
+`scope_trial_report` and `scope_s3_analysis` are fixed ids per `wnid_prefix`: reusing the prefix
+silently merges every call onto the *first* collector (work nodes hash by id, so networkx keeps the
+object it already stores, and that collector's provenance covers one leg), while varying the prefix
+gives you N reporters whose `scope-trial-report.html` collide at `leaf`. Per-target ligands keep the
+graph to exactly one collector, one reporter and one uploader.
+```
+
+### Live and rerun keys differ for CBFE
+
+`scopererun` solves the same problem the other way, by running one pipeline per ligand-coherent
+partition — it can, because it stages each partition separately. A live flow cannot: a flow is one
+graph with one leaf.
+
+The consequence is visible in S3. A **live** CBFE run publishes one `scope_trial_collect` spanning
+all three legs; a **rerun** of the same edge publishes three, one each under `rerun/`,
+`rerun_binder_src/` and `rerun_binder_dst/`. Per-analysis node ids are unaffected — they embed the
+production trial id, so they agree — but the collector and reporter do not. ABFE and RBFE are
+unaffected: neither has a single-ligand leg, so neither is ever partitioned.
+
+### Telling the binder legs apart in the output
+
+Both binder legs carry `env="binder"` in the trial summary CSV, and the leg deliberately does not
+appear as a column — the output contract stays `env,trial,stage,lambda,metric,frame,time_ps,value`.
+They are distinguished by their **metric label**: `ligand-rmsd@lig1` is `binder_src`,
+`ligand-rmsd@lig2` is `binder_dst`. Per-leg ligand scoping is exactly what makes that label
+unambiguous, so it is sufficient — but it is worth knowing when reading a CSV by hand.
+
 ### Acyclicity
 
 `inject_analysis()` asserts that the flow remains acyclic after injection. If this assertion fails, your selector or state configuration is invalid.

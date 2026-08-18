@@ -81,11 +81,18 @@ def rerun_selector(sources: Sequence[ScopeRerunSource]):
     window; a ``ScopeRerunSource`` emits ``BaseTrajectoryStatesFile``, exactly as
     a ``LambdaMDRun`` does, so the alchemical path is the correct one.
 
-    ``env`` is taken off the instance rather than parsed out of the node id.
-    ``TRIAL_WNID_RE`` only knows ``KNOWN_ENVIRONMENTS``, and CBFE's
-    ``binder_src`` / ``binder_dst`` legs are not in it -- an unparsed ``env`` is
-    ``None``, which means *no* environment gating and a protein RMSD built on a
-    ligand-in-water box.
+    ``env`` is taken off the instance rather than parsed out of the node id.  A
+    :class:`~amberscope.worknodes.rerunsource.ScopeRerunSource` id is the
+    *reconstructed* production id, so ``TRIAL_WNID_RE`` would in fact parse it --
+    but a rerun already knows the leg from the backup key it was staged from, and
+    reading a value it holds is strictly better than re-deriving it.
+
+    (An earlier version of this comment claimed the regex leaves CBFE's
+    ``binder_src`` / ``binder_dst`` legs unparsed with ``env=None``, and therefore
+    ungated.  That was wrong: the alternation matches, yielding ``env="binder"``.
+    The conclusion -- take ``env`` off the instance -- is unchanged; the reason was
+    not.  Leg-aware parsing now lives in
+    :func:`~amberscope.injection.selectors.parse_trial_leg`.)
     """
     ordered = tuple(sources)
 

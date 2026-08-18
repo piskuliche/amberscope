@@ -214,6 +214,23 @@ A thin fluent wrapper around `inject_analysis()` for convenient chaining.
 
 **Returns:** The same `flow` instance, now carrying the analysis subgraphs
 
+```{note}
+For a **CBFE** production flow use `with_cbfe_analysis()` instead. CBFE is mixed-topology: the
+`complex` leg carries both ligands while `binder_src` and `binder_dst` each hold one, and
+`with_analysis(flow, spec, ligands=...)` applies one flat list to every leg — building `resname L02`
+analyses on a `binder_src` box, where they match zero atoms.
+
+```python
+from amberscope.flows import with_cbfe_analysis
+
+flow = with_cbfe_analysis(FlowCBFEProduction(...), spec=AnalysisSpec.default())
+```
+
+It takes the same arguments, scopes the ligands per leg, and still produces exactly one collector
+and one reporter across all three. See
+[Three legs: mixed-topology CBFE](#three-legs-mixed-topology-cbfe).
+```
+
 **Example:**
 
 ```python
