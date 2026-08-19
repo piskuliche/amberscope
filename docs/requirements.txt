@@ -1,15 +1,14 @@
 # Sphinx toolchain only -- deliberately NOT `amberscope[docs]`.
 #
-# Installing the package would drag in amberstudio, which is published only to a
-# private GitLab package registry (it is not on PyPI), plus the whole scientific
-# stack. The GitLab Pages job has no credentials for that registry, so it installs
-# from this file and builds the guides that do not import amberscope.
+# This file builds the guides WITHOUT installing the package, for anyone who
+# wants the prose without amberstudio and the scientific stack behind it. Pair it
+# with AMBERSCOPE_DOCS_SKIP_API=1, which drops the dev guide's `python/` API
+# reference -- the only part of any guide that imports amberscope.
 #
-# The `user` and `admin` guides never import it. The `dev` guide imports it only
-# for the `python/` API reference, which the Pages job skips via
-# AMBERSCOPE_DOCS_SKIP_API=1 (see docs/dev/conf.py). The complete dev guide,
-# API reference included, is built by .github/workflows/docs-to-s3.yml, which
-# checks out amberstudio and installs it from source.
+# Neither CI job uses this file any more: both build the guides in full.
+# .github/workflows/docs-to-s3.yml checks out amberstudio and installs it from
+# source; .gitlab-ci.yml installs it from the GitLab package registry with the
+# job token.
 sphinx
 sphinx_rtd_theme
 myst_parser

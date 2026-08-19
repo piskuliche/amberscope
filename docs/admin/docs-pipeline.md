@@ -40,23 +40,38 @@ private GitLab package registry, not to PyPI, so `pip install amberscope` cannot
 clean runner. Checking out the sibling repository mirrors how the amberform worktrees already work
 locally and avoids putting registry credentials in a second CI system.
 
-**GitLab Pages** (`.gitlab-ci.yml`) is a second copy served from the RutgersLBSR mirror. It has no
-credentials for the private registry, so it installs only the Sphinx toolchain from
-`docs/requirements.txt` and sets `AMBERSCOPE_DOCS_SKIP_API=1`, which drops the `python/` API
-reference — the only part of any guide that imports amberscope:
+**GitLab Pages** (`.gitlab-ci.yml`) is a second copy, served from the RutgersLBSR mirror and built
+from `main`. It builds the same three guides in full, the `python/` API reference included.
+
+It can do that because amberstudio, while absent from public PyPI, **is** on this GitLab instance:
+the job installs it from the package registry of `RutgersLBSR/amberstudio` using `CI_JOB_TOKEN`,
+then installs `amberscope[docs]` on top. Everything else resolves from public PyPI —
+`UV_EXTRA_INDEX_URL` points there, and uv gives extra indexes priority over the default one, so
+only amberstudio itself falls through to the registry:
 
 ```bash
-uv pip install -r docs/requirements.txt
-export AMBERSCOPE_DOCS_SKIP_API=1
+export UV_INDEX_URL="https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/api/v4/projects/82732543/packages/pypi/simple"
+uv pip install -e ".[docs]"
 for guide in dev admin user; do
   sphinx-build -b html -W --keep-going "docs/$guide" "public/$guide"
 done
 cp docs/_landing/index.html public/index.html
 ```
 
-So the Pages site carries every prose page and the DocHub site additionally carries the generated
-API reference. The order is `dev`, `admin`, `user` — heavy guide first, so errors surface fastest.
-Both jobs remove `docs/dev/api` before building: `automodapi` regenerates those stubs on every run,
+`82732543` is the numeric project ID of `RutgersLBSR/amberstudio` — the PyPI simple index is
+addressed by ID, not by path. It is a stable, non-secret fact about a sibling project, so it lives
+in the file rather than in a CI/CD variable. The job also installs `build-essential`, because
+`parmed` (pulled in by amberstudio) ships no wheel and compiles a C++ extension from its sdist on
+this slim image.
+
+One piece of configuration does live outside the file, and the job fails without it: the
+**job-token allowlist** on `RutgersLBSR/amberstudio` (Settings → CI/CD → Job token permissions)
+has to include this project. Otherwise the index answers 401/403 and the install fails.
+
+The registry carries only versions amberstudio has tagged and published, so Pages tracks its latest
+release rather than its `dev` branch. Both sites now carry the same content; DocHub remains the
+canonical, access-controlled one. The build order is `dev`, `admin`, `user` — heavy guide first, so
+errors surface fastest. Both jobs remove `docs/dev/api` before building: `automodapi` regenerates those stubs on every run,
 and leftovers become orphaned pages that `-W` treats as errors.
 
 ### Secrets and variables
@@ -113,18 +128,20 @@ Within a single guide, `{doc}` is fine and preferred. The rule is about crossing
 
 There are deliberately **two** dependency sets, and they are not interchangeable.
 
-`docs/requirements.txt` is the Sphinx toolchain alone — no amberscope, no amberstudio. This is what
-the GitLab Pages job installs, and it is why that job can run without private-registry credentials.
-It is not a duplicate of the `docs` extra; keep it that way.
+`docs/requirements.txt` is the Sphinx toolchain alone — no amberscope, no amberstudio. Neither CI
+job uses it any more, now that both build the guides in full; it exists for anyone who wants the
+prose without amberstudio and the scientific stack behind it. It is not a duplicate of the `docs`
+extra; keep it that way.
 
 The `docs` extra in `pyproject.toml` installs the same toolchain *and* amberscope itself, which is
-what the dev guide's API reference needs. Use it locally and in the DocHub workflow:
+what the dev guide's API reference needs. This is what both CI jobs and a normal development
+environment use:
 
 ```bash
 pip install -e ".[docs]"          # needs amberstudio importable
 ```
 
-If amberstudio is not available in your environment, build with the API reference skipped instead:
+If amberstudio is not available in your environment, build the prose instead — a local convenience, not a CI mode:
 
 ```bash
 pip install -r docs/requirements.txt

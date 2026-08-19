@@ -43,16 +43,22 @@ publish:
   rules:
     - if: $CI_COMMIT_TAG
 
-# GitLab Pages docs site, served from the mirror at RutgersLBSR/amberscope.
+# GitLab Pages docs site, served from the mirror at RutgersLBSR/amberscope, built
+# from `main`. It publishes all three guides in full, the dev guide's `python/`
+# API reference included.
 #
-# This job needs neither amberstudio nor the private package registry -- only the
-# Sphinx toolchain from docs/requirements.txt. Keep it that way.
+# amberscope depends on amberstudio, which is not on public PyPI. It IS on this
+# GitLab instance, in the package registry of RutgersLBSR/amberstudio, so this job
+# installs it from there with the job token rather than skipping the API
+# reference. The same arrangement as ideayacustom's Pages job.
 #
-# The `user` and `admin` guides are prose and never import amberscope. The `dev`
-# guide imports it only for the `python/` API reference, which this job skips via
-# AMBERSCOPE_DOCS_SKIP_API=1; adding an autodoc directive to any *other* page
-# would break that and force this job to install the full scientific stack.
-# The complete dev guide, API reference included, goes to DocHub instead.
+# One thing has to be configured for that to work and it does not live in this
+# file: the job-token allowlist on RutgersLBSR/amberstudio -- Settings -> CI/CD ->
+# Job token permissions -> allow this project. Without it the index returns
+# 401/403 and the install fails.
+#
+# The registry only carries versions amberstudio actually tagged and published, so
+# this tracks its latest release rather than its `dev` branch.
 #
 # NOTE: a Pages site is not private just because the project is. Enable
 # Settings -> General -> Visibility -> Pages access control to restrict the
@@ -60,18 +66,37 @@ publish:
 pages:
   stage: deploy
   image: ghcr.io/astral-sh/uv:$UV_VERSION-python$PYTHON_VERSION-$BASE_LAYER
+  variables:
+    # hatch-vcs derives the version from git tags; under the default shallow
+    # clone docs/dev's `release` would fall back to "0+unknown".
+    GIT_DEPTH: "0"
+    # Everything except amberstudio itself comes from public PyPI. uv gives extra
+    # indexes priority over the default one, so with the default `first-index`
+    # strategy each dependency resolves at PyPI and only amberstudio -- which is
+    # not published there -- falls through to the registry set below. Should the
+    # name ever appear on public PyPI, revisit this.
+    UV_EXTRA_INDEX_URL: "https://pypi.org/simple"
   script:
-    # Install the Sphinx toolchain ONLY -- never `amberscope[docs]`, which would
-    # drag in amberstudio from a private registry this job has no credentials for.
+    # `parmed` (via amberstudio) publishes no wheel, so uv builds it from the sdist
+    # and compiles its `parmed.amber._rdparm` C++ extension. This image is
+    # bookworm-SLIM and ships no compiler.
+    - apt-get install -y build-essential
     - uv venv
     - source .venv/bin/activate
-    - uv pip install -r docs/requirements.txt
-    # AMBERSCOPE_DOCS_SKIP_API drops the dev guide's `python/` API reference, the
-    # only part that imports amberscope. Everything else is prose. The complete
-    # dev guide is published to DocHub by .github/workflows/docs-to-s3.yml.
-    - export AMBERSCOPE_DOCS_SKIP_API=1
+    # 82732543 is the numeric project ID of RutgersLBSR/amberstudio: the PyPI
+    # simple index is addressed by ID, not by path. Hardcoded rather than read
+    # from a CI/CD variable -- it is a stable, non-secret fact about a sibling
+    # project, and this way a fresh fork or a re-created mirror needs no setup
+    # beyond the allowlist entry above.
+    # Not echoed: the URL carries the job token.
+    - export UV_INDEX_URL="https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/api/v4/projects/82732543/packages/pypi/simple"
+    - uv pip install -e ".[docs]"
+    # automodapi regenerates docs/dev/api on every build; leftovers become
+    # orphaned pages that -W treats as errors.
+    - rm -rf docs/dev/api
     # -W is what enforces the cross-guide rule: a `{doc}` pointing into another
     # guide cannot resolve in an isolated build and must be plain bold text.
+    # `dev` goes first -- the heavy guide, so failures surface fastest.
     - for guide in dev admin user; do
         sphinx-build -b html -W --keep-going "docs/$guide" "public/$guide";
       done
