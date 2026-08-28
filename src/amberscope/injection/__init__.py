@@ -16,14 +16,30 @@ that consume another node's output instead of the trajectory.
 ``attaches_to_target``, ``is_target_attached`` -- the attachment marker, for factories
 whose input the target emits but a ``ScopeStateSlice`` does not forward.
 ``exchange_trials`` -- production trials that ran with Hamiltonian exchange on.
+``KNOWN_LEGS``, ``ENV_BY_LEG``, ``SINGLE_LIGAND_LEGS``, ``env_for_leg``,
+``ligands_for_leg``, ``check_leg_ligand_scope``, ``parse_trial_leg`` -- the leg
+vocabulary.  Three legs, two environments: ``env_for_leg`` collapses
+``binder_src``/``binder_dst`` to ``binder`` (they gate identically), while
+``ligands_for_leg`` says *which* ligand each one holds.  These are re-exported from
+:mod:`amberscope.injection.legs`, which already declares them public; the package
+barrel only makes them visible to ``import *`` and to ``automodapi``.
 """
 
+from .legs import (
+    ENV_BY_LEG,
+    KNOWN_LEGS,
+    SINGLE_LIGAND_LEGS,
+    check_leg_ligand_scope,
+    env_for_leg,
+    ligands_for_leg,
+)
 from .selectors import (
     ENV_CAPABILITIES,
     KNOWN_ENVIRONMENTS,
     TRIAL_WNID_RE,
     TargetNode,
     exchange_trials,
+    parse_trial_leg,
     parse_trial_wnid,
     production_trials,
     select_lambda_nodes,
@@ -84,8 +100,16 @@ __all__ = (
     "per_ligand",
     "is_per_ligand",
     "parse_trial_wnid",
+    "parse_trial_leg",
     "production_trials",
     "exchange_trials",
     "select_lambda_nodes",
     "select_md_nodes",
+    # -- leg vocabulary, re-exported from `.legs`
+    "ENV_BY_LEG",
+    "KNOWN_LEGS",
+    "SINGLE_LIGAND_LEGS",
+    "check_leg_ligand_scope",
+    "env_for_leg",
+    "ligands_for_leg",
 )

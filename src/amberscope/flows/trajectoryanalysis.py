@@ -569,6 +569,20 @@ class S3TarZekeAnalysisRunner:
         self._trial_regex = re.compile(r"_(?:t|trial_?)(\d+)_", flags=re.IGNORECASE)
 
     def run(self) -> list[Path]:
+        """Run the whole sweep: for every S3 archive, stage, analyse and report.
+
+        Returns
+        -------
+        list[pathlib.Path]
+            One report path per archive processed, in listing order.
+
+        Raises
+        ------
+        LegacyBackupLayoutError
+            When the prefix uses the post-2026-06-30 ``S3Backup`` layout.  This runner
+            reads the *legacy* layout only; use the ``scopererun`` console script (see
+            :mod:`amberscope.rerun.runner`) for anything written after that date.
+        """
         self.output_root.mkdir(parents=True, exist_ok=True)
         report_paths: list[Path] = []
         archive_urls = self._list_archive_urls()
@@ -1036,6 +1050,13 @@ class TarApoProteinRMSDRunner:
         self._trial_regex = re.compile(r"_(?:t|trial_?)(\d+)_", flags=re.IGNORECASE)
 
     def run(self) -> list[Path]:
+        """Run the whole sweep: for every local tar archive, stage and analyse it.
+
+        Returns
+        -------
+        list[pathlib.Path]
+            One pipeline ``leaf`` directory per archive, in sorted archive order.
+        """
         self.output_root.mkdir(parents=True, exist_ok=True)
         leaf_dirs: list[Path] = []
         for archive_path in sorted(self.archive_paths):
@@ -1743,6 +1764,21 @@ class S3TarApoProteinRMSDRunner(TarApoProteinRMSDRunner):
         self._s3_mover = s3_mover
 
     def run(self) -> list[Path]:
+        """Run the whole sweep: download each S3 archive, then stage and analyse it.
+
+        The S3 counterpart of :meth:`TarApoProteinRMSDRunner.run`; the per-archive work
+        is inherited unchanged, only the listing differs.
+
+        Returns
+        -------
+        list[pathlib.Path]
+            One pipeline ``leaf`` directory per archive, in listing order.
+
+        Raises
+        ------
+        LegacyBackupLayoutError
+            When the prefix uses the post-2026-06-30 ``S3Backup`` layout.
+        """
         self.output_root.mkdir(parents=True, exist_ok=True)
         leaf_dirs: list[Path] = []
         for archive_url in self._list_archive_urls():

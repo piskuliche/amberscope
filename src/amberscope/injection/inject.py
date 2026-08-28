@@ -77,6 +77,9 @@ from amberscope.worknodes.trialcollect import ScopeTrialCollector
 from amberscope.worknodes.trialreport import ScopeTrialReport
 
 __all__ = (
+    "DUAL_TOPOLOGY_LABELS",
+    "DUAL_TOPOLOGY_LIGAND1",
+    "DUAL_TOPOLOGY_LIGAND2",
     "InjectionResult",
     "dual_topology_ligands",
     "inject_analysis",

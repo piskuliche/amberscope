@@ -940,6 +940,16 @@ code {{
         return False
 
     def fill_output_artifacts(self, sysname: str, *, out_html: Path) -> ArtifactContainer:
+        """Wrap the rendered dashboard as this node's declared output.
+
+        Also writes the sidecar ``scope-manifest_{sysname}_{node_id}.json``.  The
+        manifest is deliberately **not** returned in the container and not declared in
+        ``output_artifact_types``: it is derived, and an on-graph manifest would make
+        every fan-in consumer of these nodes unschedulable.
+
+        Raises ``FileNotFoundError`` when the HTML is absent, which is how
+        ``_try_and_skip`` decides a previous run cannot be reused.
+        """
         if not out_html.exists():
             err_msg = f"Expected AnalysisHTMLReport output not found: {out_html}"
             self.node_logger.error(err_msg)

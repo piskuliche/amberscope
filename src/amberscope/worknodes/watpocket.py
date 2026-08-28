@@ -65,7 +65,71 @@ _LEGACY_COLUMN_ALIASES: dict[str, str] = {
     need_all_input_artifacts=False,
 )
 class Watpocket(BaseSingleWorkNode):
-    """Run watpocket analysis using its Python bindings for structure or trajectory inputs."""
+    """Count and locate waters occupying a defined pocket, per frame.
+
+    Wraps the optional ``watpocket`` Python bindings, dispatching on what the node
+    was handed: a structure alone, or a topology plus a trajectory.  Writes
+    :class:`~amberscope.artifacts.analysis.WatpocketCSVFile` (the per-frame water
+    count and the occupying residue ids),
+    :class:`~amberscope.artifacts.analysis.WatpocketDrawPDB` when ``draw="pdb"``,
+    and the generated ``PythonScript``.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    resnums : list[str], optional
+        Explicit residue numbers defining the pocket.  Converted to CSV text
+        before being handed to watpocket's selector parser.  Give this or
+        ``selection``.
+    selection : str, optional
+        Residue selection defining the pocket, as an alternative to ``resnums``.
+        Give this or ``resnums``.
+    draw : ``"pdb"``, ``"py"`` or ``"none"``, default ``"none"``
+        Whether watpocket should also emit a drawable representation of the pocket.
+    min_cores : int, default ``1``
+        Cores the scheduler must allocate.  Must be ``>= 1``.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Raises
+    ------
+    ImportError
+        If ``watpocket`` is not importable.  It is an optional dependency --
+        install ``amberscope[watpocket]``.  Raised from ``__init__``, never from
+        ``_run``.
+    ValueError
+        If ``min_cores < 1``, or if neither ``resnums`` nor ``selection`` is given.
+
+    Notes
+    -----
+    **``time_ps`` is what makes pocket hydration a trial metric.**  The CSV header
+    is pinned by :data:`WATPOCKET_CSV_HEADER` = ``("frame", "time_ps",
+    "water_count", "water_resids")``.  Structure mode writes it directly, with
+    ``time_ps = 0.0`` since a structure has no clock.  Trajectory mode cannot: that
+    CSV is written by the external ``watpocket`` package, so
+    ``_normalize_trajectory_csv`` rewrites it in place afterwards, mapping frames to
+    times through ``mda.Universe.trajectory`` and renaming legacy columns.
+
+    Normalization **never fails the node**.  By the time it runs, watpocket has
+    already done its work; an unrecognizable CSV is left untouched and logged as a
+    warning rather than discarding a completed analysis.
+
+    ``water_count`` is a per-frame count and *is* collected by
+    :class:`~amberscope.worknodes.trialcollect.ScopeTrialCollector`;
+    ``water_resids`` is an identifier column and is not.
+    :data:`amberscope.analysis.schema.SCHEMAS` is the authority.
+
+    Examples
+    --------
+    >>> from amberscope.worknodes import Watpocket, WATPOCKET_CSV_HEADER
+    >>> WATPOCKET_CSV_HEADER
+    ('frame', 'time_ps', 'water_count', 'water_resids')
+
+    >>> node = Watpocket(  # doctest: +SKIP
+    ...     "watpocket_t0", resnums=["45", "46", "88"], draw="pdb",
+    ... )
+    """
 
     def __init__(
         self,

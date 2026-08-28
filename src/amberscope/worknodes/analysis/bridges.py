@@ -1,3 +1,35 @@
+"""Salt bridges and water bridges between a ligand and its receptor.
+
+Two independent work nodes, both geometric distance criteria evaluated frame by
+frame with MDAnalysis:
+
+:class:`ProteinLigandSaltBridgeAnalysis`
+    Oppositely charged heavy atoms within a cutoff -- a direct electrostatic
+    contact.  Writes
+    :class:`~amberscope.artifacts.analysis.ProteinLigandSaltBridgeCSVFile`.
+:class:`ProteinLigandWaterBridgeAnalysis`
+    A single water oxygen simultaneously close to both ligand and protein -- an
+    indirect, water-mediated contact.  Writes
+    :class:`~amberscope.artifacts.analysis.ProteinLigandWaterBridgeCSVFile`.
+
+Both are exposed as one preset, ``AnalysisSpec.bridges()`` (2 factories), and both
+are ligand-scoped: ``analysis_label`` goes into the output path through
+amberstudio's ``labeled_output_path`` so two ligands' tables cannot collide.
+
+**Every selection here is an MDAnalysis selection string, not an Amber mask.**
+``"resname LIG and name N*"`` is the vocabulary; ``":1@N*"`` matches zero atoms and
+fails at run time, not at DAG-build time.
+
+Both outputs are **event tables**: a frame in which no bridge occurred contributes
+no row at all.  That is why
+:class:`~amberscope.worknodes.trialcollect.ScopeTrialCollector` densifies their
+``count`` metric against the trial's frame axis before averaging, and why their
+``distance_angstrom`` column is a *detail* column rather than a metric -- a
+distance is undefined on a frame with no bridge, so a mean over it would answer a
+different question than its name implies.  The authority on all of that is
+:data:`amberscope.analysis.schema.SCHEMAS`; do not restate the columns here.
+"""
+
 from pathlib import Path
 from typing import Any, Optional
 import warnings
@@ -39,7 +71,62 @@ class _EmptyAtomGroup:
     output_artifact_types=(ProteinLigandSaltBridgeCSVFile),
 )
 class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
-    """Record oppositely charged protein-ligand atom pairs within a cutoff."""
+    """Record oppositely charged protein-ligand atom pairs within a cutoff.
+
+    A salt bridge here is purely geometric: any atom from the protein's positive
+    selection within ``distance_cutoff`` of an atom from the ligand's negative
+    selection, or vice versa.  No protonation-state inference and no angular
+    criterion -- the charge assignment is entirely what the four selection strings
+    say it is.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    protein_positive_selection : str, default ``"protein and (resname ARG LYS) and not name H*"``
+        **MDAnalysis** selection for cationic protein heavy atoms.
+    protein_negative_selection : str, default ``"protein and (resname ASP GLU) and not name H*"``
+        **MDAnalysis** selection for anionic protein heavy atoms.
+    ligand_positive_selection : str, optional, default ``"resname LIG and name N*"``
+        Cationic ligand atoms.  ``None`` skips the (ligand+, protein-) direction.
+    ligand_negative_selection : str, optional, default ``"resname LIG and (name O* or name S*)"``
+        Anionic ligand atoms.  ``None`` skips the (ligand-, protein+) direction.
+    distance_cutoff : float, default ``4.0``
+        Heavy-atom distance cutoff, in angstrom.  Must be ``> 0``.
+    start, stop : int, optional
+        Frame slice bounds.  ``None`` means the whole trajectory.
+    step : int, default ``1``
+        Frame stride.  Must be ``>= 1``.
+    analysis_label : str, optional
+        Ligand label, stamped into the output filename.  Set per
+        :class:`~amberscope.injection.LigandTarget` by the injector.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Raises
+    ------
+    ValueError
+        If ``distance_cutoff <= 0`` or ``step < 1``.
+
+    See Also
+    --------
+    ProteinLigandWaterBridgeAnalysis : the water-mediated counterpart.
+    amberscope.analysis.schema.SCHEMAS : which output columns are observables.
+
+    Examples
+    --------
+    >>> from amberscope.injection import AnalysisSpec
+    >>> spec = AnalysisSpec.bridges(ligand_selection="resname LIG")
+    >>> len(spec)
+    2
+
+    Constructed directly, for a hand-wired flow:
+
+    >>> from amberscope.worknodes import ProteinLigandSaltBridgeAnalysis
+    >>> node = ProteinLigandSaltBridgeAnalysis(  # doctest: +SKIP
+    ...     "salt_bridges_t0", distance_cutoff=4.0, step=2,
+    ... )
+    """
 
     def __init__(
         self,
@@ -199,7 +286,64 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
     output_artifact_types=(ProteinLigandWaterBridgeCSVFile),
 )
 class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
-    """Identify water oxygens that bridge ligand and protein in the same frame."""
+    """Identify water oxygens that bridge ligand and protein in the same frame.
+
+    A water bridge is one water oxygen that is simultaneously within
+    ``ligand_distance_cutoff`` of the ligand and within ``protein_distance_cutoff``
+    of the protein, in the same frame.  This is the indirect complement to
+    :class:`ProteinLigandSaltBridgeAnalysis`: a persistent bridging water is a
+    binding-site feature that a direct-contact analysis cannot see at all, and one
+    that a desolvation-blind scoring function routinely misses.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    ligand_selection : str, default ``"resname LIG"``
+        **MDAnalysis** selection for the ligand.
+    protein_selection : str, default ``"protein"``
+        **MDAnalysis** selection for the receptor.
+    water_selection : str, default ``"resname WAT HOH H2O TIP3 TIP4 TIP5 SOL"``
+        Solvent residue names, covering the usual Amber and GROMACS conventions.
+    water_oxygen_selection : str, optional
+        Explicit oxygen selection.  ``None`` (the default) derives it as
+        ``"(<water_selection>) and (name O or name OW or name OH2)"``, which is
+        what makes the bridge one *atom* rather than a whole residue.
+    ligand_distance_cutoff : float, default ``3.5``
+        Water-oxygen-to-ligand cutoff, in angstrom.  Must be ``> 0``.
+    protein_distance_cutoff : float, default ``3.5``
+        Water-oxygen-to-protein cutoff, in angstrom.  Must be ``> 0``.
+    start, stop : int, optional
+        Frame slice bounds.  ``None`` means the whole trajectory.
+    step : int, default ``1``
+        Frame stride.  Must be ``>= 1``.
+    analysis_label : str, optional
+        Ligand label, stamped into the output filename.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Raises
+    ------
+    ValueError
+        If either cutoff is ``<= 0``, or ``step < 1``.
+
+    See Also
+    --------
+    ProteinLigandSaltBridgeAnalysis : the direct-contact counterpart.
+    amberscope.analysis.schema.SCHEMAS : which output columns are observables.
+
+    Examples
+    --------
+    >>> from amberscope.worknodes import ProteinLigandWaterBridgeAnalysis
+    >>> node = ProteinLigandWaterBridgeAnalysis(  # doctest: +SKIP
+    ...     "water_bridges_t0",
+    ...     ligand_distance_cutoff=3.5,
+    ...     protein_distance_cutoff=3.5,
+    ... )
+
+    Note this node is ``@requires("protein", "ligand", "water")``, so the injector
+    gates it out of any environment that lacks one of the three.
+    """
 
     def __init__(
         self,

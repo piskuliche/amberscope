@@ -1,3 +1,33 @@
+"""ProLIF protein-ligand interaction fingerprinting.
+
+One work node, :class:`ProteinLigandContacts`, plus the two readers that turn its
+wide output matrix back into a DataFrame.  It writes
+:class:`~amberscope.artifacts.analysis.ProLIFContactsCSVFile` (a frame x
+interaction boolean matrix, the ``prolif-wide`` dialect) and, optionally,
+:class:`~amberscope.artifacts.analysis.ProLIFLigNetworkHTML` (ProLIF's interactive
+LigNetwork diagram).
+
+Two things about it are easy to get wrong:
+
+**Selections are MDAnalysis selection strings, not Amber masks.**  This node
+selects through :class:`MDAnalysis.core.universe.Universe`, so ``"resname LIG"``
+and ``"protein"`` are the vocabulary -- ``":1"`` or ``":1-290"`` match zero atoms
+and fail at *run* time with ``ValueError: Ligand selection matched 0 atoms``, long
+after the DAG was built.  Under dual-topology injection the selections are
+``"resname L01"`` / ``"resname L02"`` (what amberstudio's ``BaseEdgeBuilder``
+writes to the topology), never the Amber masks ``:1`` / ``:2``.
+
+**It is ligand-scoped.**  ``analysis_label`` is stamped into every output path via
+amberstudio's ``labeled_output_path``, which is what keeps two ligands' outputs from
+colliding when the injector runs this factory once per
+:class:`~amberscope.injection.LigandTarget`.
+
+Two derived nodes consume the CSV rather than the trajectory --
+:class:`~amberscope.worknodes.analysis.contactsummary.ContactFrequencySummary` and
+:class:`~amberscope.worknodes.analysis.contactsummary.ContactBarcodePlot` -- which
+is why ``AnalysisSpec.contacts()`` is one factory plus two derived ones.
+"""
+
 import logging
 import warnings
 from pathlib import Path
@@ -89,7 +119,108 @@ def _prolif_contacts_to_long_dataframe(filepath: Path) -> pd.DataFrame:
     enforce_output_types=False,
 )
 class ProteinLigandContacts(BaseSingleWorkNode):
-    """Fingerprint protein-ligand interactions with ProLIF."""
+    """Fingerprint protein-ligand interactions with ProLIF, frame by frame.
+
+    Consumes a topology plus a trajectory and writes one boolean matrix row per
+    frame: which (ligand atom group, protein residue, interaction type) triples were
+    present.  Everything downstream -- occupancy, the contact barcode, the report's
+    interaction-count plot -- is a reduction over that matrix.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    ligand_selection : str, default ``"resname LIG"``
+        **MDAnalysis** selection for the ligand.  Not an Amber mask; ``":1"``
+        matches nothing.  Dual-topology RBFE uses ``"resname L01"`` / ``"resname L02"``.
+    protein_selection : str, default ``"protein"``
+        **MDAnalysis** selection for the receptor.
+    interactions : list[str], optional
+        ProLIF interaction names to compute.  ``None`` uses ProLIF's default set.
+    start, stop : int, optional
+        Frame slice bounds, in frames.  ``None`` means "from the beginning" /
+        "to the end".
+    step : int, default ``1``
+        Frame stride.  Must be ``>= 1``.
+    n_jobs : int, optional
+        ProLIF worker processes.  Defaults to the node's ``min_cores``.  Passing
+        both ``n_jobs`` and a *different* ``min_cores`` is an error rather than a
+        silent choice: the scheduler allocates against ``min_cores``, so the two
+        disagreeing means the node either over-subscribes or wastes a core.
+    parallel_strategy : ``"chunk"`` or ``"queue"``, optional
+        ProLIF's parallelisation strategy.  ``None`` leaves ProLIF's default.
+    write_lignetwork_html : bool, default ``True``
+        Also emit the LigNetwork diagram.
+    lignetwork_kind : ``"aggregate"`` or ``"frame"``, default ``"aggregate"``
+        Diagram over the whole trajectory, or over one frame.
+    lignetwork_frame : int, default ``0``
+        Which frame, when ``lignetwork_kind="frame"``.
+    lignetwork_display_all : bool, default ``False``
+        Draw every interaction, not only those above ``lignetwork_threshold``.
+    lignetwork_threshold : float, default ``0.3``
+        Minimum occupancy (0-1) for an interaction to be drawn.
+    lignetwork_width, lignetwork_height : str, defaults ``"100%"`` / ``"500px"``
+        CSS dimensions of the embedded diagram.
+    lignetwork_fontsize : int, default ``20``
+        Diagram label font size, in points.  Must be ``>= 1``.
+    lignetwork_show_interaction_data : bool, default ``False``
+        Annotate diagram edges with their occupancy values.
+    analysis_label : str, optional
+        Ligand label stamped into the output filenames through amberstudio's
+        ``labeled_output_path``.  Validated with ``validate_analysis_label``, so it
+        is filename-safe and cannot contain the label separator.  The injector sets
+        this per :class:`~amberscope.injection.LigandTarget`; leave it ``None`` for
+        a single-ligand system.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Raises
+    ------
+    ImportError
+        If ``prolif`` is not importable.  Raised from ``__init__``, never from
+        ``_run``, so a misconfigured environment fails at DAG-build time.
+    ValueError
+        If ``step < 1``, ``n_jobs < 1``, ``n_jobs`` conflicts with an explicit
+        ``min_cores``, ``parallel_strategy`` is not one of ``None``/``"chunk"``/
+        ``"queue"``, ``lignetwork_kind`` is not ``"aggregate"``/``"frame"``,
+        ``lignetwork_frame < 0``, ``lignetwork_threshold`` is outside ``[0, 1]``,
+        or ``lignetwork_fontsize < 1``.  Also at run time if either selection
+        matches zero atoms.
+
+    See Also
+    --------
+    amberscope.worknodes.analysis.contactsummary.ContactFrequencySummary
+        Derived node: per-interaction occupancy over the matrix.
+    amberscope.worknodes.analysis.contactsummary.ContactBarcodePlot
+        Derived node: the same matrix drawn as a presence barcode.
+    amberscope.analysis.schema.SCHEMAS
+        The authority on which columns of the output CSV are observables.
+
+    Examples
+    --------
+    Built directly, for a hand-wired flow:
+
+    >>> from amberscope.worknodes import ProteinLigandContacts
+    >>> node = ProteinLigandContacts(  # doctest: +SKIP
+    ...     "contacts_t0",
+    ...     ligand_selection="resname LIG",
+    ...     protein_selection="protein",
+    ...     min_cores=4,
+    ... )
+
+    Far more usually, through the injector -- ``AnalysisSpec.contacts()`` builds
+    this node plus its two derived consumers, once per ``(target, window)``:
+
+    >>> from amberscope.injection import AnalysisSpec, inject_analysis
+    >>> spec = AnalysisSpec.contacts(ligand_selection="resname LIG")
+    >>> len(spec)
+    3
+    >>> result = inject_analysis(flow, spec, states=("last",))  # doctest: +SKIP
+
+    Note it needs four cores by default (``min_cores=4``, from
+    ``AnalysisSpec.contacts_min_cores``); a scheduler budget below that cannot
+    place it at all.
+    """
 
     def __init__(
         self,

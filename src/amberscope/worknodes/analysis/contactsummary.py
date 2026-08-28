@@ -1,3 +1,35 @@
+"""Reductions over a ProLIF contact matrix: occupancy tables and the barcode plot.
+
+Both work nodes here are **derived**: their declared input is
+:class:`~amberscope.artifacts.analysis.ProLIFContactsCSVFile`, not a topology and a
+trajectory.  They read what
+:class:`~amberscope.worknodes.analysis.prolifcontacts.ProteinLigandContacts` already
+wrote and reduce it -- which is exactly why they exist as separate nodes rather
+than as extra outputs of the contacts node: the expensive fingerprinting runs once.
+
+In the injector this is the ``@derives_from(_contacts)`` second wiring level, so
+``AnalysisSpec.contacts()`` is one factory plus these two derived ones, and
+``AnalysisSpec.default()`` inherits all three.  Two consequences follow, both by
+design:
+
+- A derived factory carries its parent's ``@requires("protein", "ligand")`` set, so
+  the three gate out of a ligand-only ``binder`` leg together and the injector
+  never has to skip a child for a missing parent.
+- **Derived nodes reach the terminal report and ``ScopeS3AnalysisBackup``, but not
+  :class:`~amberscope.worknodes.trialcollect.ScopeTrialCollector`.**  Their outputs
+  are already reduced over frames and carry no frame axis
+  (``ROW_SCOPE_REDUCTION``), so the collector -- which builds a per-frame axis and
+  left-merges counts onto it -- has nothing to do with them.  They are plotted
+  directly by
+  :class:`~amberscope.worknodes.analysis.report.AnalysisHTMLReport` instead.
+
+Both are ligand-scoped, inheriting the parent's ``@per_ligand`` marker: two
+unlabeled summaries over two ligands' matrices would collide on one filename.
+
+Column-level detail lives in :data:`amberscope.analysis.schema.SCHEMAS`, the single
+authority on which columns are observables.  It is not restated here.
+"""
+
 import logging
 import os
 from importlib.util import find_spec
@@ -43,7 +75,85 @@ __all__ = (
     ),
 )
 class ContactFrequencySummary(BaseSingleWorkNode):
-    """Reduce a ProLIF contact table to occupancy-based summaries."""
+    """Reduce a ProLIF contact table to occupancy-based summaries.
+
+    A **derived** node: it consumes
+    :class:`~amberscope.artifacts.analysis.ProLIFContactsCSVFile` -- the wide
+    boolean matrix
+    :class:`~amberscope.worknodes.analysis.prolifcontacts.ProteinLigandContacts`
+    wrote -- and never opens the trajectory.  For each (ligand group, protein
+    residue, interaction type) triple it reports the fraction of frames in which
+    that interaction was present.  With ``block_average=True`` it also emits a
+    block-resolved table, which is what lets the report draw an occupancy-stability
+    heatmap and say whether a contact is uniformly present or present only in the
+    first third of the run.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    min_occupancy : float, default ``0.0``
+        Drop interactions present in a smaller fraction of frames than this.
+        Must be in ``[0, 1]``.
+    top_n : int, optional
+        Keep only the ``top_n`` most occupied interactions.  ``None`` keeps all
+        that survive ``min_occupancy``.  Must be ``>= 1`` when given.
+    block_average : bool, default ``False``
+        Also emit
+        :class:`~amberscope.artifacts.analysis.ContactFrequencyBlockSummaryCSVFile`,
+        occupancy recomputed within contiguous blocks of frames.
+    n_blocks : int, optional
+        Number of blocks.  Mutually constrained with ``block_size`` by
+        amberstudio's ``validate_block_config``.
+    block_size : int, optional
+        Block length in frames.  Give this or ``n_blocks``, not both.
+    confidence_level : float, default ``0.95``
+        Confidence level for the block-averaged interval.
+    analysis_label : str, optional
+        Ligand label, stamped into the output filenames.  Inherited from the
+        parent factory's ligand scope under injection.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Raises
+    ------
+    ValueError
+        If ``min_occupancy`` is outside ``[0, 1]``, if ``top_n < 1``, or if the
+        block configuration is inconsistent (raised by ``validate_block_config``).
+
+    Notes
+    -----
+    Its outputs are ``ROW_SCOPE_REDUCTION``: no ``frame`` / ``time_ps`` pair, and
+    therefore absent from ``ScopeTrialCollector``'s input types by design.  They
+    reach the HTML report and ``ScopeS3AnalysisBackup``; they are not per-trial
+    observables and must not be made into them.
+
+    See Also
+    --------
+    ContactBarcodePlot : the other derived consumer of the same matrix.
+    amberscope.worknodes.analysis.prolifcontacts.ProteinLigandContacts : the parent.
+    amberscope.analysis.schema.SCHEMAS : which output columns are observables.
+
+    Examples
+    --------
+    This node is not usually constructed by hand -- ``AnalysisSpec.contacts()``
+    ships it as a derived factory:
+
+    >>> from amberscope.injection import AnalysisSpec
+    >>> spec = AnalysisSpec.contacts()
+    >>> [f.__name__ for f in spec.derived_factories]
+    ['_contact_frequency', '_contact_barcode']
+
+    Directly, with block averaging on:
+
+    >>> from amberscope.worknodes import ContactFrequencySummary
+    >>> node = ContactFrequencySummary(  # doctest: +SKIP
+    ...     "contact_frequency_t0",
+    ...     min_occupancy=0.1,
+    ...     block_average=True,
+    ...     n_blocks=5,
+    ... )
+    """
 
     def __init__(
         self,
@@ -211,7 +321,58 @@ class ContactFrequencySummary(BaseSingleWorkNode):
     output_artifact_types=(ContactBarcodePlotPNG),
 )
 class ContactBarcodePlot(BaseSingleWorkNode):
-    """Render a barcode heatmap for the most persistent ProLIF contacts."""
+    """Render a barcode heatmap for the most persistent ProLIF contacts.
+
+    The second **derived** consumer of
+    :class:`~amberscope.artifacts.analysis.ProLIFContactsCSVFile`.  It draws the
+    matrix rather than reducing it: one row per interaction, one column per frame,
+    a mark where the interaction was present.  That picture answers a question
+    occupancy alone cannot -- whether a 50%-occupied contact was on for the first
+    half of the run or flickering throughout.  Writes
+    :class:`~amberscope.artifacts.analysis.ContactBarcodePlotPNG`, which the HTML
+    report embeds as a data URI.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    top_n : int, default ``20``
+        How many interactions to draw, most occupied first.  Must be ``>= 1``.
+        A barcode with a hundred rows is unreadable, hence the low default.
+    min_occupancy : float, default ``0.0``
+        Drop interactions below this fraction of frames before taking ``top_n``.
+        Must be in ``[0, 1]``.
+    analysis_label : str, optional
+        Ligand label, stamped into the output filename.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Raises
+    ------
+    ImportError
+        If ``matplotlib`` is not importable.  Raised from ``__init__``, so a
+        misconfigured environment fails at DAG-build time rather than mid-run.
+    ValueError
+        If ``top_n < 1`` or ``min_occupancy`` is outside ``[0, 1]``.
+
+    Notes
+    -----
+    A PNG carries no frame axis a collector could read, so like
+    :class:`ContactFrequencySummary` this node's output reaches the report and
+    ``ScopeS3AnalysisBackup`` but never ``ScopeTrialCollector``.
+
+    See Also
+    --------
+    ContactFrequencySummary : the occupancy-table counterpart.
+    amberscope.analysis.plot.barcode : the plotly primitive for the same shape.
+
+    Examples
+    --------
+    >>> from amberscope.worknodes import ContactBarcodePlot
+    >>> node = ContactBarcodePlot(  # doctest: +SKIP
+    ...     "contact_barcode_t0", top_n=15, min_occupancy=0.05,
+    ... )
+    """
 
     def __init__(
         self,

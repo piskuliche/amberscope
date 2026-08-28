@@ -1,3 +1,36 @@
+"""Ligand torsion analysis over every detected rotatable bond.
+
+One work node, :class:`LigandRotatableBondDihedrals`, plus the RDKit helpers that
+find the rotatable bonds and draw them.  The ligand is converted to an RDKit
+molecule once to enumerate non-ring rotatable bonds and to render a labeled 2D
+depiction of each; the trajectory is then scanned frame by frame to evaluate the
+corresponding dihedral angles.
+
+Two artifacts come out:
+:class:`~amberscope.artifacts.analysis.LigandRotatableBondDihedralsCSVFile` (the
+per-frame angles) and
+:class:`~amberscope.artifacts.analysis.LigandRotatableBondDihedralDiagramsCSVFile`
+(one SVG depiction per torsion, embedded directly by the HTML report so a reader
+can see *which* bond a density belongs to).
+
+**The selection is an MDAnalysis selection string, not an Amber mask.**
+``"resname LIG"``, not ``":1"``.
+
+Two things about the angles are worth knowing before consuming them:
+
+- They are **wrapped to** ``[-180, 180)``, so a rotamer sitting near the boundary
+  crosses it constantly.  Drawn as a connected line that produces a spurious
+  full-height stroke at every crossing -- exactly obscuring the rotamer transition
+  the panel exists to show -- which is why the report and
+  :mod:`amberscope.analysis.plot` hand-build a ``mode="markers"`` scatter for this
+  one card instead of going through the ``timeseries`` primitive.
+- The angles are **magnitudes, not counts**, and
+  :class:`~amberscope.worknodes.trialcollect.ScopeTrialCollector` deliberately
+  collects nothing from this table.  It is declared in ``_CSV_TYPES`` purely so
+  that zero contribution is logged at INFO rather than looking like an oversight.
+  :data:`amberscope.analysis.schema.SCHEMAS` is the authority.
+"""
+
 from pathlib import Path
 from typing import Any, Optional
 
@@ -150,6 +183,58 @@ class LigandRotatableBondDihedrals(BaseSingleWorkNode):
     to evaluate the corresponding dihedral angles, yielding one CSV with
     per-frame torsion values and one CSV with SVG depictions used directly by
     the HTML report.
+
+    Torsion identification is deterministic: the two outer atoms of each
+    four-atom specification are chosen by a stable ordering over the heavy
+    neighbours of the rotatable bond's endpoints, so re-running over the same
+    topology names the same torsions.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node id.
+    ligand_selection : str, default ``"resname LIG"``
+        **MDAnalysis** selection for the ligand.  Not an Amber mask.  Under
+        dual-topology injection this is ``"resname L01"`` or ``"resname L02"``.
+    start, stop : int, optional
+        Frame slice bounds.  ``None`` means the whole trajectory.
+    step : int, default ``1``
+        Frame stride.  Must be ``>= 1``.
+    analysis_label : str, optional
+        Ligand label, stamped into both output filenames through amberstudio's
+        ``labeled_output_path``.  The injector sets it per
+        :class:`~amberscope.injection.LigandTarget`.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Raises
+    ------
+    ImportError
+        If ``rdkit`` is not importable.  Raised from ``__init__``.
+    ValueError
+        If ``step < 1``, or at run time if the ligand selection matches no atoms.
+
+    Notes
+    -----
+    Angles are wrapped to ``[-180, 180)``.  The node is ``@requires("ligand")``
+    only -- no protein needed -- so unlike contacts and bridges it survives
+    environment gating on a ligand-only ``binder`` leg.
+
+    See Also
+    --------
+    amberscope.analysis.schema.SCHEMAS : which output columns are observables.
+
+    Examples
+    --------
+    >>> from amberscope.injection import AnalysisSpec
+    >>> spec = AnalysisSpec.dihedrals(ligand_selection="resname LIG")
+    >>> len(spec)
+    1
+
+    >>> from amberscope.worknodes import LigandRotatableBondDihedrals
+    >>> node = LigandRotatableBondDihedrals(  # doctest: +SKIP
+    ...     "dihedrals_t0", ligand_selection="resname LIG", step=5,
+    ... )
     """
 
     def __init__(
