@@ -5,7 +5,7 @@ amberscope
 Trajectory-analysis worknodes, artifacts, and flows built on top of `amberstudio <https://github.com/ATTMOS/amberstudio>`__.
 
 * Free software: MIT license
-* Documentation: See ``docs/build/html/`` after building, or `online <https://github.com/ATTMOS/amberscope#readme>`__
+* Documentation: three Sphinx guides under `docs/ <https://github.com/ATTMOS/amberscope/tree/main/docs>`__ (user, admin, dev). Build them locally (see `Build documentation`_) or read the sources; the published sites are access-controlled, so there is no public URL. The publish pipeline itself is described in ``docs/admin/docs-pipeline.md``.
 
 Overview
 --------
@@ -84,14 +84,33 @@ Clone and install in editable mode::
     cd amberscope
     pip install -e ".[all]"
 
-Extras: ``analysis`` (prolif, plotly, matplotlib), ``watpocket``, ``dev``, ``docs``.
+Extras: ``analysis`` (deprecated, empty alias), ``watpocket``, ``aws``, ``dev``, ``docs``.
 
-Build documentation::
+.. _Build documentation:
+
+Build documentation
+-------------------
+
+The docs are **three independent Sphinx projects**, one per audience, each with its own
+``conf.py``: ``docs/user/`` (running amberscope), ``docs/admin/`` (installing and operating it),
+and ``docs/dev/`` (developing it, including the ``sphinx-automodapi`` API reference). Build them
+the way CI does -- with ``-W``, so a Sphinx warning fails the build::
 
     pip install -e ".[docs]"
-    sphinx-build -b html docs/source/ docs/build/html/
+    rm -rf docs/dev/api
+    for guide in dev admin user; do sphinx-build -W -b html docs/$guide docs/build/$guide; done
 
-See ``docs/build/html/index.html`` or read ``docs/source/`` for full documentation.
+Each guide lands in ``docs/build/<guide>/index.html``. ``docs/Makefile`` is a thin dispatcher over
+the same three targets (``make -C docs all``); CI calls ``sphinx-build`` directly.
+
+The **dev** guide imports ``amberscope``, so it needs ``amberstudio`` and the scientific stack
+importable. Without them, build the prose only -- this drops the ``python/`` API reference::
+
+    pip install -r docs/requirements.txt
+    AMBERSCOPE_DOCS_SKIP_API=1 make -C docs all
+
+``docs/admin/docs-pipeline.md`` documents the publish pipeline (DocHub and GitLab Pages), the
+committed intersphinx inventory, and why cross-guide links are plain bold text.
 
 Requirements
 ------------

@@ -61,13 +61,21 @@ Expected output:
 ```
 Targets: 6
 Slices: 12
-Analysis nodes: 36
+Analysis nodes: 28
 Collector: <ScopeTrialCollector ...>
 Reporter: <ScopeTrialReport ...>
-Total new nodes: 50
+Total new nodes: 42
 ```
 
-The math: 6 production trials (4 complex + 2 binder) × 2 windows (first, last) = 12 slices. With `AnalysisSpec.rmsd()` (3 factories: ligand, protein, binding-site RMSD), that's 12 × 3 = 36 analysis nodes. Plus 1 collector + 1 reporter = 50 total.
+The math: 6 production trials (4 complex + 2 binder) × 2 windows (first, last) = 12 slices.
+`AnalysisSpec.rmsd()` has 3 factories — ligand, protein, and binding-site RMSD — but only the
+ligand one survives on the **binder** leg, which is ligand-only and has no protein to align to
+(`enforce_env=True`, the default, gates the other two out). So the analysis nodes are
+`4 × 2 × 3 + 2 × 2 × 1 = 28`, and the total is `12 slices + 28 analysis + 1 collector + 1 reporter
+= 42`.
+
+The gated factories are not lost silently — each one is listed in `result.skipped` as a
+`(target_id, factory_name, missing_capabilities)` triple.
 
 ## Composing specs
 
@@ -103,7 +111,20 @@ Mind these invariants when designing your analysis:
 
 ## Next steps
 
+Start with the tutorial for your method -- each one is a short, task-oriented walkthrough whose
+snippets and node counts are pinned by a test:
+
+- {doc}`tutorials/inject-abfe` -- the full ABFE walkthrough, and where the shared vocabulary
+  (targets, windows, slices, gating, `InjectionResult`) is introduced
+- {doc}`tutorials/inject-rbfe` -- dual-topology RBFE: two ligands in one box
+- {doc}`tutorials/inject-cbfe` -- CBFE: three legs, two environments
+- {doc}`tutorials/rem-diagnostics` -- is the lambda ladder actually mixing?
+- {doc}`tutorials/after-the-fact` -- analysing a run that has already finished
+
+Then the reference pages:
+
 - {doc}`injection` -- deep dive into `ScopeStateSlice`, `AnalysisSpec` presets, and the wiring rules
+- {doc}`flows` -- preset flows and how to list them
+- {doc}`rerun` -- the `scopererun` command in full
 - **Dev Guide** > `worknodes` -- all available worknodes and their input/output contracts
 - **Dev Guide** > `artifacts` -- artifact class reference
-- {doc}`flows` -- preset flows and how to list them

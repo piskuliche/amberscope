@@ -18,3 +18,14 @@ injection
 flows
 rerun
 ```
+
+New here? Read {doc}`quickstart`, then pick the tutorial that matches your method. The tutorials
+are task-oriented walkthroughs; the reference pages above are where each mechanism is explained in
+full. Every tutorial snippet is pinned by a test in `tests/docs/`.
+
+```{toctree}
+:caption: Tutorials
+:maxdepth: 2
+
+tutorials/index
+```

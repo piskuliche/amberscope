@@ -12,7 +12,10 @@ Documentation is split into three audience-scoped Sphinx projects, each with its
 | `admin` | `docs/admin/`    | People installing and operating amberscope | Lightweight (no autodoc) — this guide lives here |
 | `dev`   | `docs/dev/`      | People developing amberscope itself   | Heavy (imports the full package via `sphinx_automodapi`) |
 
-Both `user` and `admin` deliberately do **not** import the `amberscope` package — their `conf.py` loads only `myst_parser` and `sphinx_copybutton` (plus mermaid support for `user`), so they build in seconds without the scientific stack (MDAnalysis, prolif, plotly, pandas). `dev`'s `conf.py` has a setup hook that imports `amberscope` modules to draw flow diagrams via Graphviz, which is why the import heavy.
+Both `user` and `admin` deliberately do **not** import the `amberscope` package — their `conf.py` loads only `myst_parser` and `sphinx_copybutton` (plus mermaid support for `user`), so they build in seconds without the scientific stack (MDAnalysis, prolif, plotly, pandas). `dev` is heavy for one reason only: `sphinx_automodapi` imports every documented
+`amberscope` module to generate the `python/` API reference. There is no Graphviz, and no setup
+hook — setting `AMBERSCOPE_DOCS_SKIP_API=1` excludes `python/**` and the dev guide builds from the
+Sphinx toolchain alone.
 
 This structural rule is fundamental: an admin reading about how to install amberscope should not need amberscope installed to read the page. Cross-guide links (see below) are plain bold text, never Sphinx roles, because each guide builds independently.
 
@@ -80,14 +83,14 @@ The DocHub workflow needs the same configuration as amberstudio's, plus one more
 
 | Name | Kind | Purpose |
 |---|---|---|
-| `AMBERSTUDIO_READ_TOKEN` | secret | Read access to `ATTMOS/amberstudio` for the source install. **amberscope-specific.** |
+| `AMBERSTUDIO_READ_KEY` | secret | Private half of a read-only **SSH deploy key** on `ATTMOS/amberstudio`, passed to `actions/checkout` as `ssh-key:` for the source install (`.github/workflows/docs-to-s3.yml:86`). **amberscope-specific.** |
 | `AWS_DOCS_DEPLOY_ROLE` | secret | Role assumed via OIDC to write to the docs bucket |
 | `AWS_DOCS_PRIVATE_S3_BUCKET` | secret | Destination bucket |
 | `AWS_CLOUDFRONT_DOCS_DISTRIBUTION_ID` | secret | Distribution to invalidate after a sync |
 | `DOCHUB_DEPLOY_TOKEN` | secret | `x-api-key` for version registration |
 | `DOCHUB_BASE_URL` | variable | DocHub API base URL |
 
-Without `AMBERSTUDIO_READ_TOKEN` the checkout step fails and no guide is built.
+Without `AMBERSTUDIO_READ_KEY` the checkout step fails and no guide is built.
 
 ## Building guides locally
 
@@ -102,7 +105,8 @@ make all      # build all three
 make clean    # remove docs/build/
 ```
 
-Each guide also has its own `Makefile` (`docs/user/Makefile`, `docs/admin/Makefile`, `docs/dev/Makefile`) if you want to build a single guide from inside its own directory using the conventional Sphinx `make html` idiom.
+`docs/Makefile` is the only Makefile in the docs tree; the individual guide directories have none.
+To build one guide the way CI does, call `sphinx-build` directly with `-W` (see below).
 
 ## Why `-W`: CI is stricter than a local build
 
@@ -123,6 +127,65 @@ Because each guide is an independent Sphinx project, a `{doc}` or `{ref}` role p
 - Write `**Dev Guide**`, not `{doc}/dev/index`.
 
 Within a single guide, `{doc}` is fine and preferred. The rule is about crossing boundaries between independent Sphinx builds.
+
+This rule covers the three **amberscope** guides. References into **amberstudio's** Dev Guide are a
+different mechanism — see the next section.
+
+## The committed amberstudio inventory
+
+`docs/user/conf.py` and `docs/dev/conf.py` enable `sphinx.ext.intersphinx` (a Sphinx-core
+extension, no new dependency) with one mapping:
+
+```python
+_AMBERSTUDIO_DOCS_URL = os.environ.get(
+    "AMBERSCOPE_AMBERSTUDIO_DOCS_URL",
+    "https://rutgerslbsr.gitlab.io/amberstudio/dev/",
+)
+intersphinx_mapping = {
+    "amberstudio": (_AMBERSTUDIO_DOCS_URL, "../_inventories/amberstudio-dev/objects.inv"),
+}
+```
+
+Pages then write ordinary py-domain roles, e.g.
+`` {py:class}`~amberstudio.flows.FlowABFEProduction` ``. The `:class:` roles already present in
+amberscope docstrings (`rerun/__init__.py` and friends) start resolving in dev-guide builds for
+free.
+
+The **admin** guide has no mapping: no admin page references the amberstudio API.
+
+### Why the inventory is committed rather than fetched
+
+The second element of the mapping tuple is a **local file path**, resolved relative to each guide's
+srcdir — which is why the same `../_inventories/...` string works from both `docs/user` and
+`docs/dev`. It is committed to the repository because no build environment can be assumed to reach
+amberstudio's docs: both the GitLab Pages site and DocHub are auth-gated, and neither the GitHub
+Actions runner, the GitLab Pages job, nor a developer's laptop is guaranteed network access to
+them. The URL is only where a reader *lands* when clicking a resolved reference; it is **not** a
+public site, and should not be described as one. Override it per deployment with
+`AMBERSCOPE_AMBERSTUDIO_DOCS_URL`.
+
+### Refresh procedure
+
+```bash
+sphinx-build -W -b html ../amberstudio/docs/dev ../amberstudio/docs/build/dev
+cp ../amberstudio/docs/build/dev/objects.inv docs/_inventories/amberstudio-dev/
+python -m sphinx.ext.intersphinx docs/_inventories/amberstudio-dev/objects.inv | head
+```
+
+Then update the provenance table in `docs/_inventories/README.md` (amberstudio commit, copy date).
+
+### The failure mode, stated explicitly
+
+**A stale inventory does not fail the build.** Neither the user nor the dev guide sets
+`nitpicky = True`, so an unresolved py-domain reference degrades to plain text and emits no
+warning — `-W` never sees it. Renaming or removing an amberstudio class would silently turn
+every link to it into an unstyled word.
+
+Two things mitigate that blind spot: the refresh procedure above, and
+`tests/docs/test_intersphinx_inventory.py`, which loads the committed file and asserts a set of
+sentinel symbols (`amberstudio.flows.FlowABFEProduction` / `FlowCBFEProduction` /
+`FlowRBFEOptProduction`, `amberstudio.worknodes.MDRun` / `LambdaMDRun` / `S3Backup`) are still in
+it. That test runs with the ordinary `pytest` suite.
 
 ## Documentation dependencies
 
