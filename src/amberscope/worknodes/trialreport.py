@@ -318,6 +318,16 @@ class ScopeTrialReport(BaseBatchWorkNode):
             return False
 
     def fill_output_artifacts(self, *, out_html: Path) -> BatchArtifacts:
+        """Wrap the cross-trial overlay report as this batch node's declared output.
+
+        Returns ``BatchArtifacts`` rather than a single ``ArtifactContainer`` because
+        this is a :class:`~amberstudio.worknodes.BaseBatchWorkNode`: it renders once over
+        every system in the batch.  A fresh
+        :class:`~amberscope.artifacts.analysis.ScopeTrialReportHTML` instance is built per
+        system so an in-place ``change_base_dir`` rebasing cannot alias across them.
+
+        Raises ``FileNotFoundError`` when the HTML is absent.
+        """
         if not out_html.exists():
             err_msg = f"Expected {self.__class__.__name__} output not found: {out_html}"
             self.node_logger.error(err_msg)

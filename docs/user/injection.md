@@ -179,14 +179,34 @@ spec = AnalysisSpec.rmsd(
 | `.rmsd()` | Ligand RMSD, Protein RMSD, Binding-site RMSD | 3 | From amberstudio |
 | `.rmsf()` | Binding-site RMSF | 1 | From amberstudio |
 | `.hbonds()` | Protein-ligand hydrogen bonds | 1 | From amberstudio |
-| `.contacts()` | Protein-ligand contacts (ProLIF) | 1 | From amberscope |
+| `.contacts()` | Protein-ligand contacts (ProLIF), **+ derived** contact-frequency summary and contact barcode | 1 + 2 derived | From amberscope |
 | `.bridges()` | Salt bridges, water bridges | 2 | From amberscope |
 | `.dihedrals()` | Ligand rotatable-bond dihedrals | 1 | From amberscope |
-| `.report()` | Analysis HTML report | 1 | Terminal; requires all inputs |
-| `.default()` | RMSD, RMSF, HBonds, Contacts, Bridges | 5 | Excludes `.report()` |
-| `.rem()` | Replica-exchange walker diffusion | 11 | Attaches to the **target**, not a slice |
+| `.report()` | Analysis HTML report | 1 terminal | Fans in over both levels |
+| `.default()` | Ligand / protein / binding-site RMSD, Contacts, HBonds, **+ the 2 derived contact factories** | 5 + 2 derived | Excludes `.report()`, RMSF, bridges and dihedrals |
+| `.rem()` | Replica-exchange walker diffusion | 1 + 9 derived + 1 terminal | Attaches to the **target**, not a slice |
 
-**Note:** `.report()` is excluded from `.default()` because `AnalysisHTMLReport` declares every analysis artifact as a *required* input; it is only usable with a spec that produces all of them. `.contacts()` builds only `ProteinLigandContacts`; `ContactFrequencySummary` and `ContactBarcodePlot` consume its output and would need a second wiring level, which the injector does not support.
+**`.default()` is exactly** `_ligand_rmsd`, `_protein_rmsd`, `_binding_site_rmsd`, `_contacts`,
+`_hbonds`, plus the derived `_contact_frequency` and `_contact_barcode`. It does **not** include
+RMSF, bridges, dihedrals or the report — compose those in explicitly.
+
+**`.report()` is excluded from `.default()`** because `AnalysisHTMLReport` is only worth building
+over a spec that produces the artifacts its cards draw. (It no longer *crashes* on a partial input
+set — it declares `need_all_input_artifacts=False` and degrades missing cards to placeholders — but
+a report over three artifacts is mostly placeholders.)
+
+**Derived factories are a real, supported second wiring level.** A factory marked
+`@derives_from(parent)` hangs off *one named `factories` entry's node* rather than off the
+trajectory: `ContactFrequencySummary` and `ContactBarcodePlot` both consume
+`ProLIFContactsCSVFile`, so `.contacts()` ships all three, and `.default()` inherits them. A
+derived factory carries its parent's `@requires` set, so the two gate out of an incompatible
+environment together.
+
+```{note}
+Derived nodes reach the terminal fan-in (the report) and `ScopeS3AnalysisBackup`, but deliberately
+**not** `ScopeTrialCollector`. The contact-frequency tables are already reduced over frames and
+carry no frame axis, so the collector has nothing to do with them. This is by design, not a gap.
+```
 
 ### `.rem()`: replica-exchange diagnostics
 
@@ -265,9 +285,20 @@ The injector enforces this by creating one complete analysis chain per `(target,
 
 `FlowABFEProduction` with the shipped defaults has 4 complex + 2 binder production trials.
 
-- With `states=("first", "last")` (2 windows): 6 targets × 2 windows = 12 slices
-- With `AnalysisSpec.default()` (5 factories): 12 slices × 5 = 60 analysis nodes
-- Plus 1 collector + 1 reporter = 62 total new nodes
+With `states=("first", "last")` (2 windows), `AnalysisSpec.default()` (5 factories + 2 derived) and
+the default `enforce_env=True`, the complex leg keeps all 5 factories and both derived nodes, while
+the ligand-only binder leg keeps only `_ligand_rmsd`:
+
+```
+4 × 2 × (1 slice + 5 analysis + 2 derived)  =  64
+2 × 2 × (1 slice + 1 analysis)              =   8
+                                             ----
+                                               72  slices + analysis nodes
+                                             +  1  collector
+                                             +  1  reporter
+                                             ----
+                                               74  == len(result.created_nodes)
+```
 
 Keep `AnalysisSpec.default()` lean, and narrow `select=` / `states=` when the graph gets uncomfortable.
 

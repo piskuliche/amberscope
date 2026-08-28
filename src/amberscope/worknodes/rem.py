@@ -19,6 +19,23 @@ separate.  That is why :class:`ScopeREMReport` exists rather than REM cards bein
 ``AnalysisHTMLReport``, which is built per ``(target, window)``: feeding one REM node into
 every window's report would give it N successors and print the same diagnostic N times.
 
+**Every output is indexed by exchange attempt, not by MD frame.**  A remlog has no
+trajectory frames.  Consequently every tabular ``ScopeREM*`` artifact is declared
+``ROW_SCOPE_REDUCTION``, carries no ``frame``/``time_ps`` pair, and is absent from
+:data:`amberscope.worknodes.trialcollect._CSV_TYPES` -- so REM metrics never appear in
+``ScopeTrialSummaryCSV``.  That is a *decision*, not an oversight, and it is the thing a
+future contributor is most likely to "fix": ``ScopeTrialCollector`` builds a frame axis
+from frame-dense MD sources and left-merges counts onto it, and doing that to an
+exchange-indexed count yields a number that means nothing -- not an error, a wrong answer.
+Regressions: ``tests/worknodes/test_rem.py::test_rem_outputs_never_reach_the_trial_collector``
+and ``::test_every_rem_table_is_reduction_scoped_and_carries_no_frame_axis``.
+
+Because the physical time between exchange attempts is not recorded on the ``Remlog``
+(``LambdaMDRun`` knows it from the mdin ``numexchg``/``nstlim`` but does not stamp it),
+every rate-producing node takes an ``exchange_interval`` parameter.  Left at its default
+``1.0``, all rates are *per exchange attempt*; pass the real interval in picoseconds to
+get rates per picosecond.  Under injection this is the spec's ``rem_exchange_interval``.
+
 The 14 figures of the upstream package collapse to 8 computations here.  Grouping is by
 shared calculation rather than by figure -- one node per figure would have several nodes
 recomputing each other's work.
@@ -279,6 +296,16 @@ class ScopeREMWalkerTrajectory(BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, traj_path: Path, accept_path: Path) -> ArtifactContainer:
+        """Wrap the replayed trajectory and acceptance matrix as declared outputs.
+
+        Also writes the sidecar ``scope-manifest_{sysname}_{node_id}.json``.  The
+        manifest is deliberately **not** returned in the container and not declared in
+        ``output_artifact_types``: it is derived, and putting it on the artifact graph
+        would make every fan-in consumer unschedulable.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         artifacts: list[Any] = [
             ScopeREMWalkerTrajectoryCSV(_require(traj_path, self, traj_path.name)),
             ScopeREMAcceptanceMatrixCSV(_require(accept_path, self, accept_path.name)),
@@ -297,7 +324,26 @@ class ScopeREMWalkerTrajectory(BaseSingleWorkNode):
     output_artifact_types=(ScopeREMDiffusionCSV,),
 )
 class ScopeREMWalkerDiffusion(_REMNodeMixin, BaseSingleWorkNode):
-    """Squared displacement of each walker from its starting window, over exchanges."""
+    """Squared displacement of each walker from its starting window, over exchanges.
+
+    The most direct diffusion diagnostic in the family.  A healthy ladder has walkers
+    that wander freely, so the mean squared displacement grows roughly linearly in the
+    exchange count; a ladder with a bottleneck has walkers pinned near where they
+    started, and the curve flattens.  A flat MSD means the replica-exchange machinery
+    is buying nothing, however clean the per-window trajectories look.
+
+    Input: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV` from the
+    single :class:`ScopeREMWalkerTrajectory` predecessor.
+    Output: :class:`~amberscope.artifacts.analysis.ScopeREMDiffusionCSV`, one row per
+    ``(start_window, exchange)``.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node identifier.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+    """
 
     def __init__(self, wnid: str, *args, **kwargs) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -330,6 +376,13 @@ class ScopeREMWalkerDiffusion(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Wrap the squared-displacement CSV as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMDiffusionCSV(_require(out_csv, self, out_csv.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -341,7 +394,26 @@ class ScopeREMWalkerDiffusion(_REMNodeMixin, BaseSingleWorkNode):
     output_artifact_types=(ScopeREMOccupancyCSV,),
 )
 class ScopeREMOccupancy(_REMNodeMixin, BaseSingleWorkNode):
-    """Window-occupancy distribution for each starting window."""
+    """Window-occupancy distribution for each starting window.
+
+    Where each walker actually spent its time.  A well-mixed ladder gives every walker
+    a near-uniform occupancy over all windows; a walker whose occupancy is concentrated
+    on the two or three windows around its origin never crossed the ladder, which is a
+    sampling failure the per-window trajectories cannot reveal on their own.  Reading
+    this alongside :class:`ScopeREMWalkerDiffusion` separates "slow but mixing" from
+    "not mixing".
+
+    Input: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV`.
+    Output: :class:`~amberscope.artifacts.analysis.ScopeREMOccupancyCSV`, one row per
+    ``(start_window, window)`` pair with its occupancy probability.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node identifier.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+    """
 
     def __init__(self, wnid: str, *args, **kwargs) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -373,6 +445,13 @@ class ScopeREMOccupancy(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Wrap the occupancy CSV as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMOccupancyCSV(_require(out_csv, self, out_csv.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -386,8 +465,23 @@ class ScopeREMOccupancy(_REMNodeMixin, BaseSingleWorkNode):
 class ScopeREMExchangeAcceptance(_REMNodeMixin, BaseSingleWorkNode):
     """Conditional exchange acceptance ``P(accept | walker, window)``.
 
-    Both inputs come from the single :class:`ScopeREMWalkerTrajectory` predecessor, so the
-    one-predecessor invariant still holds: two artifact types, one parent.
+    The per-boundary acceptance rate is what a ladder is *tuned* on: too low and walkers
+    cannot cross, too high and the windows are redundantly close and the ladder is
+    longer than it needs to be.  Resolving it per walker as well as per window is what
+    distinguishes a globally bad boundary from a single walker stuck against one.
+
+    Inputs: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV` **and**
+    :class:`~amberscope.artifacts.analysis.ScopeREMAcceptanceMatrixCSV`.  Both come from
+    the single :class:`ScopeREMWalkerTrajectory` predecessor, so the one-predecessor
+    invariant still holds: two artifact types, one parent.
+    Output: :class:`~amberscope.artifacts.analysis.ScopeREMExchangeAcceptanceCSV`.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node identifier.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
     """
 
     def __init__(self, wnid: str, *args, **kwargs) -> None:
@@ -420,6 +514,13 @@ class ScopeREMExchangeAcceptance(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Wrap the acceptance CSV as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMExchangeAcceptanceCSV(_require(out_csv, self, out_csv.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -499,6 +600,13 @@ class ScopeREMExchangeFlux(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Wrap the flux/rate-constant CSV as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMExchangeFluxCSV(_require(out_csv, self, out_csv.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -512,10 +620,33 @@ class ScopeREMExchangeFlux(_REMNodeMixin, BaseSingleWorkNode):
 class ScopeREMReplicaFlow(_REMNodeMixin, BaseSingleWorkNode):
     """Trebst-Troyer replica flow and the window-density reweighting it suggests.
 
+    Labels each walker by the ladder end it most recently visited, then measures the
+    net current of "up-going" walkers through each window.  In a ladder with no
+    bottleneck that fraction falls linearly from 1 to 0 across the windows; a plateau
+    marks a boundary the walkers struggle to cross, and the local slope is what the
+    Trebst-Troyer prescription turns into a *suggested* window density -- add windows
+    where the flow is slow.  This is the one diagnostic here that tells you what to
+    change, not just that something is wrong.
+
+    Input: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV`.
+    Output: :class:`~amberscope.artifacts.analysis.ScopeREMReplicaFlowCSV`.
+
     Parameters
     ----------
+    wnid : str
+        Work node identifier.
     exchange_interval : float, default 1.0
-        Time between exchange attempts; sets the units of the current and round-trip rate.
+        Time between exchange attempts; sets the units of the current and round-trip
+        rate.  At the default, rates are per exchange attempt.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Notes
+    -----
+    Direction labels are undefined until a walker has touched an end of the ladder, so
+    the earliest exchanges are unlabeled and contribute nothing.  That is also why
+    :class:`ScopeREMConvergence`, which recomputes this per block, gets noisier as the
+    block count rises.
     """
 
     def __init__(self, wnid: str, *args, exchange_interval: float = 1.0, **kwargs) -> None:
@@ -578,6 +709,13 @@ class ScopeREMReplicaFlow(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Wrap the replica-flow CSV as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMReplicaFlowCSV(_require(out_csv, self, out_csv.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -591,8 +729,30 @@ class ScopeREMReplicaFlow(_REMNodeMixin, BaseSingleWorkNode):
 class ScopeREMRoundTrips(_REMNodeMixin, BaseSingleWorkNode):
     """Round-trip counts per starting window, and the pooled traversal durations.
 
-    Two outputs rather than one: they are indexed differently -- per window and per
-    traversal -- so merging them would mean padding one with blanks.
+    A **round trip** is one walker travelling from one end of the ladder to the other
+    and back.  It is the standard unit of replica-exchange throughput: the number of
+    independent samples the ladder actually delivered is bounded by how many round
+    trips it completed, and a run with none of them has gained nothing from exchange
+    however high its acceptance rates look.  The traversal-time distribution is the
+    finer-grained companion -- a long tail says some crossings are far more expensive
+    than the mean suggests.
+
+    Input: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV`.
+    Outputs: :class:`~amberscope.artifacts.analysis.ScopeREMRoundTripCSV` (per starting
+    window) and :class:`~amberscope.artifacts.analysis.ScopeREMTraversalTimeCSV` (one
+    row per completed traversal).  Two outputs rather than one: they are indexed
+    differently -- per window and per traversal -- so merging them would mean padding
+    one with blanks.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node identifier.
+    exchange_interval : float, default 1.0
+        Time between exchange attempts.  At the default, traversal times are counted in
+        exchange attempts rather than picoseconds.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
     """
 
     def __init__(self, wnid: str, *args, exchange_interval: float = 1.0, **kwargs) -> None:
@@ -641,6 +801,14 @@ class ScopeREMRoundTrips(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, trips_csv: Path, times_csv: Path) -> ArtifactContainer:
+        """Wrap both the round-trip and traversal-time CSVs as declared outputs.
+
+        Two artifacts, because the two tables are indexed differently.  Also writes the
+        derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         artifacts: list[Any] = [
             ScopeREMRoundTripCSV(_require(trips_csv, self, trips_csv.name)),
             ScopeREMTraversalTimeCSV(_require(times_csv, self, times_csv.name)),
@@ -705,6 +873,13 @@ class ScopeREMConvergence(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Wrap the per-block convergence CSV as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMConvergenceCSV(_require(out_csv, self, out_csv.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -716,7 +891,28 @@ class ScopeREMConvergence(_REMNodeMixin, BaseSingleWorkNode):
     output_artifact_types=(ScopeREMWalkerDriftCSV,),
 )
 class ScopeREMWalkerDrift(_REMNodeMixin, BaseSingleWorkNode):
-    """Per-``(walker, window)`` rate constants and their difference, the net drift."""
+    """Per-``(walker, window)`` rate constants and their difference, the net drift.
+
+    Splits each walker's hopping into an up-rate and a down-rate at every window and
+    reports both plus their difference.  At equilibrium a walker has no preferred
+    direction, so the drift should be consistent with zero everywhere; a systematic
+    non-zero drift is the signature of a ladder that is still relaxing, or of a window
+    whose Hamiltonian is misplaced relative to its neighbours.  Where
+    :class:`ScopeREMReplicaFlow` aggregates over walkers, this keeps them separate --
+    which is what lets one anomalous walker be told apart from a bad boundary.
+
+    Input: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV`.
+    Output: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerDriftCSV`.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node identifier.
+    exchange_interval : float, default 1.0
+        Time between exchange attempts; sets the units of the rate constants.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+    """
 
     def __init__(self, wnid: str, *args, exchange_interval: float = 1.0, **kwargs) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -762,6 +958,13 @@ class ScopeREMWalkerDrift(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_csv: Path) -> ArtifactContainer:
+        """Wrap the walker-drift CSV as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMWalkerDriftCSV(_require(out_csv, self, out_csv.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -776,7 +979,31 @@ class ScopeREMWalkerDrift(_REMNodeMixin, BaseSingleWorkNode):
     output_artifact_types=(ScopeREMSummaryJSON,),
 )
 class ScopeREMSummary(_REMNodeMixin, BaseSingleWorkNode):
-    """Headline replica-exchange metrics as one JSON document."""
+    """Headline replica-exchange metrics as one JSON document.
+
+    The one-glance verdict on a ladder: window count, exchange count, mean acceptance,
+    round-trip totals and the replica-flow bottleneck, reduced to a handful of scalars.
+    It exists so a campaign sweep can compare hundreds of runs without opening ten CSVs
+    per run -- the tables stay authoritative, this is the index into them.
+
+    Input: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV`.
+    Output: :class:`~amberscope.artifacts.analysis.ScopeREMSummaryJSON`.
+
+    Parameters
+    ----------
+    wnid : str
+        Work node identifier.
+    exchange_interval : float, default 1.0
+        Time between exchange attempts; sets the units of every rate in the document.
+    *args, **kwargs
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+
+    Notes
+    -----
+    ``nan``/``inf`` are serialized as JSON ``null`` by ``_json_safe``, because a bare
+    ``NaN`` token is not valid JSON and would make the document unreadable to a strict
+    parser rather than merely incomplete.
+    """
 
     def __init__(self, wnid: str, *args, exchange_interval: float = 1.0, **kwargs) -> None:
         super().__init__(wnid=wnid, *args, **kwargs)
@@ -836,6 +1063,13 @@ class ScopeREMSummary(_REMNodeMixin, BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_json: Path) -> ArtifactContainer:
+        """Wrap the summary JSON as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMSummaryJSON(_require(out_json, self, out_json.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
@@ -938,6 +1172,13 @@ class ScopeREMReport(BaseSingleWorkNode):
         return True
 
     def fill_output_artifacts(self, sysname: str, *, out_html: Path) -> ArtifactContainer:
+        """Wrap the rendered dashboard HTML as this node's declared output.
+
+        Also writes the derived, off-graph manifest sidecar.
+
+        Raises ``FileNotFoundError`` (via ``_require``) when an expected file is absent,
+        which is how ``_try_and_skip`` decides a completed run cannot be reused.
+        """
         container = ArtifactContainer(sysname, [ScopeREMReportHTML(_require(out_html, self, out_html.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container

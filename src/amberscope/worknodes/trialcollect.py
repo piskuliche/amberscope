@@ -166,6 +166,7 @@ class _Observation:
     value: float
 
     def as_row(self) -> list[str]:
+        """Render this observation as one ``SUMMARY_HEADER``-ordered row of strings."""
         return [
             self.env,
             self.trial,

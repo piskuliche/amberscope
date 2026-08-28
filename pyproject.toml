@@ -72,11 +72,11 @@ scopererun = "amberscope.cli.rerun:scopererun"
 analysis = []
 watpocket = ["watpocket>0.1.6"]
 aws = ["amberstudio[aws]"]
+# The three guides all use `sphinx_rtd_theme`; `furo` and `readthedocs-sphinx-search`
+# were never referenced by any conf.py, so they are not listed here.
 docs = [
     "sphinx",
     "sphinx_rtd_theme",
-    "readthedocs-sphinx-search",
-    "furo",
     "myst_parser",
     "sphinxcontrib-mermaid",
     "sphinx-automodapi",
@@ -88,7 +88,7 @@ dev = ["scipy-stubs", "ruff>=0.12.8", "pytest", "pytest-xdist", "mypy>=1.0.0"]
 all = ["amberscope[analysis,watpocket,aws,docs,dev]"]
 
 [project.urls]
-Documentation = "https://github.com/ATTMOS/amberscope#readme"
+Documentation = "https://github.com/ATTMOS/amberscope/tree/main/docs"
 Issues = "https://github.com/ATTMOS/amberscope/issues"
 Source = "https://github.com/ATTMOS/amberscope"
 

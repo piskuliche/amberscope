@@ -5,9 +5,17 @@ document it, which means the full scientific stack (MDAnalysis, prolif, plotly,
 pandas) must be importable.  The User and Admin guides deliberately do not --
 see their own ``conf.py``.
 
-Cross-guide links are plain bold text, never a ``{doc}`` role: each guide is an
-independent Sphinx project, so a ``{doc}`` pointing into another one cannot
-resolve and CI's ``-W`` turns that into a build failure.
+Cross-guide links between the three *amberscope* guides are plain bold text, never
+a ``{doc}`` role: each guide is an independent Sphinx project, so a ``{doc}``
+pointing into another one cannot resolve and CI's ``-W`` turns that into a build
+failure.
+
+References into *amberstudio's* Developer Guide are different: they are ordinary
+``py``-domain roles and resolve through intersphinx against the committed
+inventory snapshot at ``docs/_inventories/amberstudio-dev/objects.inv`` -- no
+network, no credentials.  This also makes the ``:class:`~amberstudio...``` roles
+already written in amberscope docstrings resolve in this guide for free.  See
+``docs/_inventories/README.md`` for provenance and refresh procedure.
 """
 
 import os
@@ -31,7 +39,22 @@ extensions = [
     "sphinx_inline_tabs",
     "myst_parser",
     "sphinxcontrib.mermaid",
+    "sphinx.ext.intersphinx",
 ]
+
+# Where a reader *lands* when clicking a resolved amberstudio reference. What
+# actually resolves at build time is the committed local inventory below, so this
+# is a link base only. Both published amberstudio sites are access-controlled;
+# override this per deployment rather than assuming it is publicly reachable.
+_AMBERSTUDIO_DOCS_URL = os.environ.get(
+    "AMBERSCOPE_AMBERSTUDIO_DOCS_URL",
+    "https://rutgerslbsr.gitlab.io/amberstudio/dev/",
+)
+
+# The local inventory path is resolved relative to this guide's srcdir.
+intersphinx_mapping = {
+    "amberstudio": (_AMBERSTUDIO_DOCS_URL, "../_inventories/amberstudio-dev/objects.inv"),
+}
 
 source_suffix = {
     ".rst": "restructuredtext",
