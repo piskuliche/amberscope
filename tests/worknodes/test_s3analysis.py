@@ -15,8 +15,9 @@ The load-bearing assertions are the two trajectory guards:
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 
@@ -36,6 +37,8 @@ from amberscope.worknodes.s3analysis import (
     build_s3_analysis_node,
 )
 
+from tests._s3_fakes import filter_keys, keys_from_uploads
+
 pytestmark = pytest.mark.skipif(
     not HAS_S3_SUPPORT,
     reason="amberstudio S3Backup is unavailable (boto3/zstandard not installed)",
@@ -52,13 +55,26 @@ _DATE = "2026-08-04"
 
 
 class _FakeMover:
-    """Records ``upload`` calls instead of touching S3."""
+    """Records ``upload`` calls instead of touching S3.
 
-    def __init__(self) -> None:
+    ``existing`` seeds the keys ``list_keys`` reports as already in the bucket, as an
+    earlier run would have left them; ``probes`` records every ``list_keys`` call so a
+    test can tell whether the skip probe ran at all.
+    """
+
+    def __init__(self, existing: Optional[list[str]] = None) -> None:
         self.calls: list[tuple[Any, str]] = []
+        self.existing: list[str] = list(existing or [])
+        self.probes: list[str] = []
 
     def upload(self, local_path: Any, remote_path: str, logger: Any = None, **kwargs: Any) -> None:
         self.calls.append((local_path, remote_path))
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys``: what the recorded uploads put under the prefix."""
+        del logger
+        self.probes.append(str(remote_prefix))
+        return filter_keys(self.existing + keys_from_uploads(self.calls), remote_prefix)
 
 
 def _build_node(work_dir: Path, **kwargs: Any) -> Any:
@@ -250,7 +266,7 @@ def test_nc_nested_in_a_states_dict_on_an_analysis_artifact_is_excluded(tmp_path
     """The case the allow-list alone would miss.
 
     ``S3Backup._extract_paths`` walks ``states`` recursively, so a trajectory hung
-    off an otherwise allow-listed analysis artifact reaches ``_stage_files``. The
+    off an otherwise allow-listed analysis artifact reaches ``_plan_entries``. The
     suffix guard is what keeps it out.
     """
     work_dir = tmp_path / "work"
@@ -459,3 +475,114 @@ def test_build_s3_analysis_node_selects_the_leaf(tmp_path: Path) -> None:
     assert type(rerun) is ScopeRerunS3AnalysisBackup
     assert rerun._current_date_str() == _DATE
     assert rerun.unique_hash == _UNIQUE_HASH
+
+
+# ---------------------------------------------------------------------------
+# ``skippable`` is pinned False (amberstudio 574c362)
+# ---------------------------------------------------------------------------
+#
+# A skippable ``BaseS3Backup`` probes ``S3Mover.list_keys`` and drops every planned entry
+# whose node id + filenames already exist for the sysname from *any* earlier run, hash
+# and date ignored.  ``worknodehelper``'s run wrapper fills a ``None`` attribute from the
+# scheduler's ``skippable`` run kwarg (``skip_completed_nodes``, default True), so an
+# unpinned analysis uploader silently uploaded nothing on every rerun.
+
+_HAS_SKIP_PROBE = HAS_S3_SUPPORT and hasattr(
+    __import__("amberstudio.worknodes.s3backup", fromlist=["BaseS3Backup"]).BaseS3Backup,
+    "_existing_remote_entries",
+)
+_requires_skip_probe = pytest.mark.skipif(
+    not _HAS_SKIP_PROBE, reason="the installed amberstudio BaseS3Backup has no remote-existence probe"
+)
+
+
+def test_both_leaves_default_to_not_skippable() -> None:
+    assert ScopeS3AnalysisBackup(_S3_NODE_ID, s3_url=_S3_URL, logger=False).skippable is False
+    assert ScopeRerunS3AnalysisBackup(_S3_NODE_ID, s3_url=_S3_URL, logger=False).skippable is False
+
+
+def test_build_s3_analysis_node_defaults_to_not_skippable() -> None:
+    default = build_s3_analysis_node(_S3_URL, wnid="x", flow_name="f", logger=False)
+    rerun = build_s3_analysis_node(
+        _S3_URL, wnid="y", flow_name="f", node_cls=ScopeRerunS3AnalysisBackup, date_str=_DATE, logger=False
+    )
+    assert default.skippable is False
+    assert rerun.skippable is False
+
+
+def test_an_explicit_opt_in_is_preserved() -> None:
+    assert ScopeS3AnalysisBackup(_S3_NODE_ID, s3_url=_S3_URL, logger=False, skippable=True).skippable is True
+    node = build_s3_analysis_node(
+        _S3_URL, wnid="x", flow_name="f", node_cls=ScopeRerunS3AnalysisBackup, skippable=True, logger=False
+    )
+    assert node.skippable is True
+
+
+def test_an_explicit_none_does_not_reopen_the_scheduler_fill() -> None:
+    assert ScopeS3AnalysisBackup(_S3_NODE_ID, s3_url=_S3_URL, logger=False, skippable=None).skippable is False
+
+
+def _previous_run_keys(tmp_path: Path) -> tuple[list[str], Path]:
+    """Upload one analysis CSV once and return the keys it left in the fake bucket."""
+    first = tmp_path / "first"
+    first.mkdir()
+    csv_path = _write(tmp_path / f"{ProteinLigandHBondCSVFile.prefix}_sys.csv", "frame,value\n0,1\n")
+    node = _build_node(first / "work")
+    (first / "work").mkdir()
+    node.input_artifacts = {_NODE_ID: ArtifactContainer(_NODE_ID, [ProteinLigandHBondCSVFile(csv_path)])}
+    node._run(cwd=first, sysname=_SYSNAME)
+    keys = keys_from_uploads(node._s3_mover.calls)
+    assert any(f"/{_NODE_ID}-{_SYSNAME}-" in key for key in keys), keys
+    return keys, csv_path
+
+
+def _run_decorated(tmp_path: Path, csv_path: Path, existing: list[str], **node_kwargs: Any) -> _FakeMover:
+    """Drive the *decorated* ``run`` with ``skippable=True``, exactly as the scheduler does."""
+    from amberstudio.artifacts import SystemArtifacts
+
+    cwd = tmp_path / "second"
+    cwd.mkdir()
+    # The run wrapper sets up the node logger itself and rejects ``logger=False``.
+    node = ScopeS3AnalysisBackup(
+        _S3_NODE_ID,
+        s3_url=_S3_URL,
+        unique_hash=_UNIQUE_HASH,
+        logger=logging.getLogger("test_s3analysis"),
+        **node_kwargs,
+    )
+    node._current_date_str = lambda: _DATE  # type: ignore[method-assign]
+    node.set_creation_script(script_path=None, script_name="pipeline.py", script_text="print('hi')\n")
+    mover = _FakeMover(existing=existing)
+    node._s3_mover = mover
+    inputs = SystemArtifacts(
+        _id=_SYSNAME,
+        data={_NODE_ID: ArtifactContainer(_NODE_ID, [ProteinLigandHBondCSVFile(csv_path)])},
+    )
+    node.run(inputs, cwd=cwd, sysname=_SYSNAME, skippable=True)
+    return mover
+
+
+def _entry_uploads(mover: _FakeMover) -> list[str]:
+    return [remote for _local, remote in mover.calls if f"/{_NODE_ID}-{_SYSNAME}-" in remote]
+
+
+@_requires_skip_probe
+def test_the_default_node_uploads_even_when_the_scheduler_says_skippable(tmp_path: Path) -> None:
+    """Every planned entry already in S3 + ``skippable=True`` in the run kwargs: still uploads."""
+    existing, csv_path = _previous_run_keys(tmp_path)
+
+    mover = _run_decorated(tmp_path, csv_path, existing)
+
+    assert mover.probes == [], "a non-skippable uploader must never probe S3"
+    assert _entry_uploads(mover), f"the analysis entry was not uploaded: {mover.calls}"
+
+
+@_requires_skip_probe
+def test_an_opted_in_node_skips_what_s3_already_holds(tmp_path: Path) -> None:
+    """The opt-in still works: the same setup with ``skippable=True`` on the node uploads nothing."""
+    existing, csv_path = _previous_run_keys(tmp_path)
+
+    mover = _run_decorated(tmp_path, csv_path, existing, skippable=True)
+
+    assert mover.probes, "an opted-in uploader must probe S3"
+    assert _entry_uploads(mover) == []

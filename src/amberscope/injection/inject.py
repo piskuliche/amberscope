@@ -187,10 +187,10 @@ class _GraphWriter:
         one of them here, so ``leaf`` routinely gains several parents emitting
         the same artifact type. ``BaseScheduler.get_output_from_ancestors``
         rejects that -- *unless* the entering node declares it takes multiple
-        artifacts, in which case it merges the containers instead
-        (``schedulers.py:172-186``). Marking ``leaf`` is the correct escape
-        hatch rather than a loosening of a real check: ``flow.leaf`` is a
-        ``WorkNodeDummy`` whose ``_run`` iterates *all* input artifacts and
+        artifacts, in which case it merges the containers instead (the
+        ``takes_multiple_artifacts`` branch of that same method). Marking
+        ``leaf`` is the correct escape hatch rather than a loosening of a real
+        check: ``flow.leaf`` is a ``WorkNodeDummy`` whose ``_run`` iterates *all* input artifacts and
         copies them through, with no type-keyed lookup that two same-typed
         artifacts could make ambiguous. ``ArtifactContainer.__or__``
         concatenates, so every report survives to the leaf rather than one

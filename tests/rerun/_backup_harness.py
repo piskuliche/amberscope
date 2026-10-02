@@ -17,6 +17,8 @@ from typing import Any, Iterator
 
 import zstandard as zstd
 
+from tests._s3_fakes import filter_keys, keys_under_root
+
 SYSNAME = "jmc28"
 UNIQUE_HASH = "a1b2c3d4"
 DATE = "2026-06-30"
@@ -294,3 +296,8 @@ class FakeS3Mover:
             destination.write_bytes(b"")
             return
         shutil.copy2(self.root / key, destination)
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys``: every file in the directory-backed bucket under the prefix."""
+        del logger
+        return filter_keys(keys_under_root(self.root), remote_prefix)

@@ -9,11 +9,13 @@ Overwrite safety
 
 Pinning ``sysname``, ``hash`` *and* ``date`` is what makes a rerun's output
 indistinguishable from a live run's -- and is also exactly what makes it able to
-overwrite one.  ``BaseS3Backup._try_and_skip`` is hardcoded ``False`` and
-``S3Mover.upload`` defaults to ``mode="sync", delete=False``, so a rerun PUTs over
-live objects at identical keys **and** leaves behind any stale original it does not
-reproduce: a silently merged directory, which is worse than a clean overwrite
-because it still looks complete.
+overwrite one.  amberscope pins ``skippable=False`` on every analysis uploader
+(``BaseScopeS3AnalysisBackup.__init__``), so ``BaseS3Backup``'s "already in S3" probe
+-- which matches node id + filenames across *any* earlier run of the sysname -- never
+fires and every planned entry is uploaded.  ``S3Mover.upload`` defaults to
+``mode="sync", delete=False``, so a rerun PUTs over live objects at identical keys
+**and** leaves behind any stale original it does not reproduce: a silently merged
+directory, which is worse than a clean overwrite because it still looks complete.
 
 Three independent layers, in the order they fire:
 
@@ -66,7 +68,8 @@ Verification is a destination listing (:meth:`S3BackupAnalysisRunner.unpublished
 not a return code, because neither says the same thing.  ``ReferenceScheduler.launch``
 catches a node's exception, sets ``node.status = FAILED``, keeps going, and then
 overwrites the status with ``COMPLETED`` at the end of the same loop body
-(``amberstudio/src/amberstudio/schedulers/schedulers.py:426-441``) -- and
+(``ReferenceScheduler.launch``, ``amberstudio/src/amberstudio/schedulers/schedulers.py``)
+-- and
 ``fails_system`` defaults to ``False`` here.  So ``Pipeline.launch`` can return cleanly
 from a run whose uploader never wrote an object.
 

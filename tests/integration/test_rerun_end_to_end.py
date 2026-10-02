@@ -27,6 +27,8 @@ from amberscope.injection import AnalysisSpec, LigandTarget
 from amberscope.rerun import runner as rr
 from amberscope.rerun.stage import SEED_DIRNAME, TRIALS_DIRNAME
 
+from tests._s3_fakes import filter_keys, keys_under_root
+
 pytestmark = [
     pytest.mark.integration_test,
     pytest.mark.skipif(
@@ -155,6 +157,11 @@ class _DirectoryS3Mover:
             shutil.copytree(source, destination, dirs_exist_ok=True)
         else:
             shutil.copy2(source, destination)
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys``: every file in the directory-backed bucket under the prefix."""
+        del logger
+        return filter_keys(keys_under_root(self.root), remote_prefix)
 
 
 def _runner(backup_root: Path, tmp_path: Path, **kwargs: Any) -> rr.S3BackupAnalysisRunner:

@@ -251,6 +251,12 @@ class BaseScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
         File suffixes that are dropped before staging, case-insensitively.  This
         is the guard that catches a trajectory reached through an allowed
         artifact's ``states`` / ``filepaths`` mapping.
+    skippable : bool, default ``False``
+        Pinned ``False`` here rather than left ``None``.  A ``None`` attribute is filled
+        from the scheduler's ``skip_completed_nodes`` (default ``True``), and a skippable
+        ``BaseS3Backup`` skips every entry whose node id + filenames already exist in S3
+        for the sysname from *any* earlier run, regardless of hash or date -- so live
+        reruns would publish groups without their analysis files.  Pass ``True`` to opt in.
     **kwargs
         Forwarded to :class:`~amberstudio.worknodes.s3backup.BaseS3Backup`.
 
@@ -273,6 +279,18 @@ class BaseScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
         **kwargs: Any,
     ) -> None:
         _require_scope_s3_support(None)
+        # Never skippable unless a caller opts in.  Since amberstudio 574c362 a truthy
+        # ``skippable`` makes ``BaseS3Backup._run`` probe ``S3Mover.list_keys`` and drop
+        # every entry whose node id + filenames exist for this sysname from *any* prior
+        # run, ignoring hash and date.  For analysis output that is wrong: a rerun would
+        # publish a group with no analysis files, and an ``allow_overwrite=True`` rerun
+        # would silently not overwrite.  Left as ``None``, the attribute is filled from
+        # the scheduler's ``skip_completed_nodes`` (default ``True``) by ``worknodehelper``'s
+        # run wrapper, which only consults the run kwarg when the node attribute is
+        # ``None`` -- so pinning ``False`` here is what wins.  amberstudio's own production
+        # S3 nodes default to ``skippable=False`` for the same reason.  An explicit
+        # ``skippable=None`` is coerced too, or it would reopen the scheduler fill.
+        kwargs["skippable"] = bool(kwargs.get("skippable"))
         super().__init__(
             wnid,
             *args,
@@ -294,9 +312,10 @@ class BaseScopeS3AnalysisBackup(_S3BackupBase):  # type: ignore[misc]
     def _collect_artifact_filepaths(self) -> list[tuple[str, Path]]:
         """Collect stageable paths, dropping every excluded suffix.
 
-        This is the seam ``BaseS3Backup._stage_files`` pulls its file list from, so
-        filtering here is what keeps an excluded file from ever being staged --
-        and therefore from ever being uploaded.  It runs *after* the
+        This is the seam ``BaseS3Backup._plan_entries`` pulls its file list from (and
+        ``_stage_entries`` then materializes only what was planned), so filtering here
+        is what keeps an excluded file from ever being planned, staged or uploaded --
+        and, with ``skippable=True``, from ever being probed for in S3.  It runs *after* the
         ``artifact_types`` allow-list, catching paths that reach the node nested
         inside an allowed artifact's ``states`` / ``filepaths`` mapping.
         """

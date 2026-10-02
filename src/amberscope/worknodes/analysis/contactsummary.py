@@ -318,7 +318,7 @@ class ContactFrequencySummary(BaseSingleWorkNode):
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(ProLIFContactsCSVFile,),
-    output_artifact_types=(ContactBarcodePlotPNG),
+    output_artifact_types=(ContactBarcodePlotPNG,),
 )
 class ContactBarcodePlot(BaseSingleWorkNode):
     """Render a barcode heatmap for the most persistent ProLIF contacts.

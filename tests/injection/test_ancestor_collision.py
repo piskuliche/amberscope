@@ -1,7 +1,7 @@
 """Regression test for the ancestor-collision invariant the injector relies on.
 
 ``amberstudio.schedulers.schedulers.BaseScheduler.get_output_from_ancestors``
-(schedulers.py:161) raises ``RuntimeError`` whenever two ancestors of a node
+raises ``RuntimeError`` whenever two ancestors of a node
 emit the same artifact type under the same binding, unless the consumer sets
 ``takes_multiple_artifacts`` / ``takes_multiple_nodes``.  This is the single
 most important structural invariant behind ``ScopeStateSlice`` and the

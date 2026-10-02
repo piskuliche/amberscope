@@ -68,7 +68,7 @@ class _EmptyAtomGroup:
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(BaseTopologyFile, BaseTrajectoryFile),
-    output_artifact_types=(ProteinLigandSaltBridgeCSVFile),
+    output_artifact_types=(ProteinLigandSaltBridgeCSVFile,),
 )
 class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
     """Record oppositely charged protein-ligand atom pairs within a cutoff.
@@ -283,7 +283,7 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
 @worknodehelper(
     file_exists=True,
     input_artifact_types=(BaseTopologyFile, BaseTrajectoryFile),
-    output_artifact_types=(ProteinLigandWaterBridgeCSVFile),
+    output_artifact_types=(ProteinLigandWaterBridgeCSVFile,),
 )
 class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
     """Identify water oxygens that bridge ligand and protein in the same frame.

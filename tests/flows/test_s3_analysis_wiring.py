@@ -23,6 +23,8 @@ from amberscope.worknodes.s3analysis import (
     build_s3_analysis_node,
 )
 
+from tests._s3_fakes import filter_keys, keys_from_uploads
+
 pytestmark = pytest.mark.skipif(
     not HAS_S3_SUPPORT,
     reason="amberstudio S3Backup is unavailable (boto3/zstandard not installed)",
@@ -40,6 +42,11 @@ class _FakeMover:
 
     def upload(self, local_path: Any, remote_path: str, logger: Any = None, **kwargs: Any) -> None:
         self.calls.append((local_path, remote_path))
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys``: what the recorded uploads put under the prefix."""
+        del logger
+        return filter_keys(keys_from_uploads(self.calls), remote_prefix)
 
 
 # ---------------------------------------------------------------------------
