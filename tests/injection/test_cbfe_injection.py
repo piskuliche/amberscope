@@ -227,3 +227,16 @@ def test_a_selector_that_stamps_its_own_ligands_is_left_alone(cbfe_dag: nx.DiGra
 
     scoped = cbfe_leg_scoped(_stamped, dual_topology_ligands())(cbfe_dag)
     assert {tuple(lig.label for lig in t.ligands) for t in scoped} == {("mine",)}
+
+
+def test_cbfe_results_h5_does_not_change_the_injected_graph() -> None:
+    """amberstudio's ``results_h5`` node is fed by ``xml``/``mbar`` and feeds ``leaf``;
+    CBFE injection must build the same nodes with it on and leave its edges alone."""
+    from tests._results_h5 import assert_results_h5_is_neutral, require_results_h5
+
+    require_results_h5(FlowCBFEProduction)
+    assert_results_h5_is_neutral(
+        lambda results_h5: FlowCBFEProduction(name="cbfe", results_h5=results_h5, **CBFE_KWARGS),
+        inject_cbfe_analysis,
+        "cbfe",
+    )

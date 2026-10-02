@@ -5,6 +5,7 @@ import logging
 import shutil
 import tarfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -13,6 +14,8 @@ import zstandard as zstd
 from tests._workspace_harness import require_prolif
 
 from amberscope.flows import trajectoryanalysis as ta
+
+from tests._s3_fakes import filter_keys
 
 
 class _FakeS3URL:
@@ -54,6 +57,11 @@ class _FakeS3Mover:
     def download(self, remote_path: str, local_path: str, logger=None, mode: str = "copy", **kwargs) -> None:
         assert mode == "copy"
         shutil.copy2(self.archive_map[remote_path], local_path)
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys`` over the same keys the fake client lists."""
+        del logger
+        return filter_keys(self.s3_client._keys, remote_prefix)
 
 
 class _FakePipeline:

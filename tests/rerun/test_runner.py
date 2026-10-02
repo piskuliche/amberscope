@@ -15,6 +15,8 @@ from amberscope.rerun.fetch import IncompleteDownloadError
 from amberscope.rerun.keys import UnknownBackupLayoutError
 from amberscope.rerun.ligands import check_leg_ligand_scope
 from amberscope.rerun.stage import TRIALS_DIRNAME
+
+from tests._s3_fakes import filter_keys, keys_from_uploads
 from amberscope.worknodes.s3analysis import ScopeRerunS3AnalysisBackup
 
 from tests.rerun._backup_harness import (
@@ -599,6 +601,11 @@ class _MoverWithOwnClient:
     def upload(self, local_path: Any, remote_path: str, logger: Any = None, **kwargs: Any) -> None:
         del logger, kwargs
         self.uploads.append((local_path, remote_path))
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys``: what the recorded uploads put under the prefix."""
+        del logger
+        return filter_keys(keys_from_uploads(self.uploads), remote_prefix)
 
 
 def test_the_preflight_check_reads_the_endpoint_the_upload_will_write_to(

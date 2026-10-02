@@ -20,6 +20,8 @@ import pytest
 
 from amberscope.flows import trajectoryanalysis as ta
 
+from tests._s3_fakes import filter_keys
+
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 GROUP = "jmc28-a1b2c3d4-2026-06-30"
@@ -68,6 +70,11 @@ class _FakeS3Mover:
 
     def download(self, *args: Any, **kwargs: Any) -> None:  # pragma: no cover - never reached
         raise AssertionError("the listing should have aborted before any download")
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys`` over the same keys the fake client lists."""
+        del logger
+        return filter_keys(self.s3_client._keys, remote_prefix)
 
 
 @pytest.fixture(autouse=True)

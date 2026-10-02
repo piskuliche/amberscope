@@ -58,7 +58,7 @@ __all__ = (
 
 logger = logging.getLogger(__name__)
 
-#: The wrapper ``BaseS3Backup._stage_files`` puts around every non-binary artifact.
+#: The wrapper ``BaseS3Backup._stage_entries`` puts around every non-binary artifact.
 ARCHIVE_SUFFIX = ".tar.zst"
 
 

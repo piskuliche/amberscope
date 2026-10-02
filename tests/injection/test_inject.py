@@ -939,3 +939,40 @@ def test_duplicate_labels_in_a_targets_own_ligands_are_rejected() -> None:
             AnalysisSpec.ligand_rmsd(),
             select=_scoped_selector({first.id: (_LIG1, LigandTarget(label="lig1", selection="resname L09"))}),
         )
+
+
+# ------------------------------------------------------------------ results_h5
+
+
+def test_abfe_results_h5_does_not_change_the_injected_graph() -> None:
+    """amberstudio's ``results_h5`` node is fed by ``xml``/``mbar`` and feeds ``leaf``;
+    injection must build the same nodes with it on and leave its edges alone."""
+    from tests._results_h5 import assert_results_h5_is_neutral, require_results_h5
+
+    require_results_h5(FlowABFEProduction)
+    assert_results_h5_is_neutral(
+        lambda results_h5: FlowABFEProduction(
+            name="abfe", end_trial_complex=4, end_trial_binder=2, results_h5=results_h5, **ABFE_KWARGS
+        ),
+        inject_analysis,
+        "abfe",
+    )
+
+
+def test_dual_topology_results_h5_does_not_change_the_injected_graph() -> None:
+    """Same check for the dual-topology RBFE injector."""
+    import amberstudio.flows
+
+    from tests._results_h5 import assert_results_h5_is_neutral, require_results_h5
+
+    flow_cls = getattr(amberstudio.flows, "FlowRBFEProduction", None)
+    if flow_cls is None:
+        pytest.skip("the installed amberstudio has no FlowRBFEProduction")
+    require_results_h5(flow_cls)
+    assert_results_h5_is_neutral(
+        lambda results_h5: flow_cls(
+            name="rbfe", end_trial_complex=1, end_trial_binder=1, results_h5=results_h5, **ABFE_KWARGS
+        ),
+        inject_dual_topology_analysis,
+        "rbfe",
+    )

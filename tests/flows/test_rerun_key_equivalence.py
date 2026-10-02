@@ -34,6 +34,7 @@ from amberscope.rerun.keys import md_node_id
 from amberscope.worknodes.rerunsource import DEFAULT_STAGE, ScopeRerunSource
 from amberscope.worknodes.s3analysis import ScopeRerunS3AnalysisBackup, ScopeS3AnalysisBackup
 
+from tests._s3_fakes import filter_keys, keys_from_uploads
 from tests._workspace_harness import require_prolif
 
 ABFE_KWARGS = {"heating_restraint_mask": ":1-10"}
@@ -57,6 +58,11 @@ class _FakeMover:
 
     def upload(self, local_path: Any, remote_path: str, logger: Any = None, **kwargs: Any) -> None:
         self.calls.append((local_path, remote_path))
+
+    def list_keys(self, remote_prefix: Any, logger: Any = None) -> list[str]:
+        """``S3Mover.list_keys``: what the recorded uploads put under the prefix."""
+        del logger
+        return filter_keys(keys_from_uploads(self.calls), remote_prefix)
 
 
 # ---------------------------------------------------------------------------

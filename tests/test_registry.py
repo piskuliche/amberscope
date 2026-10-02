@@ -199,3 +199,99 @@ def test_amberscope_defines_the_expected_new_artifacts() -> None:
         "ScopeTrialStatsCSV",
         "ScopeTrialSummaryCSV",
     ]
+
+
+# ---------------------------------------------------------------------------
+# ``worknodehelper`` artifact-type arguments must be tuples
+# ---------------------------------------------------------------------------
+
+#: The ``worknodehelper`` keyword arguments that take a sequence of artifact classes.
+_ARTIFACT_TYPE_KWARGS = ("input_artifact_types", "output_artifact_types", "optional_artifact_types")
+
+
+def _decorated_amberscope_worknodes() -> dict[str, type]:
+    """Every registered amberscope WorkNode that ``worknodehelper`` decorated itself.
+
+    The decorator sets ``worknode_io_contract`` on the class it decorates, so the
+    undecorated ``Base*`` classes (which only inherit it, if anything) are excluded.
+    """
+    return {
+        name: cls
+        for name, cls in _amberscope_classes(WorkNodeRegistryMeta._name).items()
+        if "worknode_io_contract" in vars(cls)
+    }
+
+
+def test_every_amberscope_worknode_io_contract_holds_tuples_of_classes() -> None:
+    """A bare class where a tuple belongs (``(Foo)`` instead of ``(Foo,)``) breaks import.
+
+    amberstudio 4e26ef0 made ``worknodehelper`` compute ``worknode_io_contract`` with
+    ``tuple(output_artifact_types)`` at class-definition time; a bare artifact class is
+    not iterable, so ``import amberscope`` died with ``TypeError: 'ArtifactRegistry'
+    object is not iterable`` and every test then failed to collect.  Skipped on an
+    amberstudio that predates the contract; the AST test below covers that case.
+    """
+    decorated = _decorated_amberscope_worknodes()
+    if not decorated:
+        pytest.skip("the installed amberstudio does not record `worknode_io_contract`")
+    for name, cls in decorated.items():
+        contract = vars(cls)["worknode_io_contract"]
+        for key in ("inputs", "outputs", "optional"):
+            value = contract[key]
+            assert isinstance(value, tuple), f"{name}.worknode_io_contract[{key!r}] is {type(value).__name__}"
+            assert all(isinstance(item, type) for item in value), f"{name}: {key} holds a non-class: {value!r}"
+
+
+def _bare_parenthesized_artifact_types(source: str) -> list[tuple[int, str]]:
+    """Return ``(line, kwarg)`` for every ``*_artifact_types=(Name)`` -- a parenthesized non-tuple."""
+    import ast
+
+    lines = source.splitlines(keepends=True)
+
+    def _text_between(start: tuple[int, int], end: tuple[int, int]) -> str:
+        (l0, c0), (l1, c1) = start, end
+        if l0 == l1:
+            return lines[l0 - 1][c0:c1]
+        return lines[l0 - 1][c0:] + "".join(lines[l0 : l1 - 1]) + lines[l1 - 1][:c1]
+
+    offenders: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        for keyword in node.keywords:
+            if keyword.arg not in _ARTIFACT_TYPE_KWARGS:
+                continue
+            # A bare name is fine when it names a tuple constant (``REPORT_INPUT_TYPES``);
+            # it is the bug only when *parenthesized*, which reads as a one-tuple but is not.
+            if not isinstance(keyword.value, (ast.Name, ast.Attribute)):
+                continue
+            prefix = _text_between(
+                (keyword.lineno, keyword.col_offset), (keyword.value.lineno, keyword.value.col_offset)
+            )
+            if prefix.rstrip().endswith("("):
+                offenders.append((keyword.value.lineno, keyword.arg))
+    return offenders
+
+
+def test_the_bare_class_detector_catches_the_missing_trailing_comma() -> None:
+    assert _bare_parenthesized_artifact_types("f(output_artifact_types=(Foo))") == [(1, "output_artifact_types")]
+    assert _bare_parenthesized_artifact_types("f(output_artifact_types=(Foo,))") == []
+    assert _bare_parenthesized_artifact_types("f(input_artifact_types=(mod.Foo))") == [(1, "input_artifact_types")]
+    assert _bare_parenthesized_artifact_types("f(\n    output_artifact_types=(\n        Foo\n    ),\n)") == [
+        (3, "output_artifact_types")
+    ]
+    # A name bound to a tuple constant is legitimate.
+    assert _bare_parenthesized_artifact_types("f(input_artifact_types=REPORT_INPUT_TYPES)") == []
+
+
+def test_no_amberscope_source_passes_a_bare_class_as_artifact_types() -> None:
+    """Source-level twin of the contract test, independent of the amberstudio version."""
+    from pathlib import Path
+
+    root = Path(amberscope.__file__).parent
+    offenders = [
+        f"{path.relative_to(root)}:{line} {kwarg}"
+        for path in sorted(root.rglob("*.py"))
+        for line, kwarg in _bare_parenthesized_artifact_types(path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == [], "artifact-type arguments must be tuples (missing trailing comma?):\n" + "\n".join(offenders)
