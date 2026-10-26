@@ -12,7 +12,12 @@ on:
 jobs:
   mirror:
     if: github.repository == 'ATTMOS/amberscope'
-    runs-on: ubuntu-latest
+    # Self-hosted `ci` pool. The runners are persistent and shared across org repos,
+    # so the mirror keys and known_hosts live in a job-local dir under $RUNNER_TEMP
+    # (never the runner user's ~/.ssh), ssh ignores the user's ssh config, and the
+    # keys are deleted at the end even on failure.
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","ci"]') }}
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,20 +29,25 @@ jobs:
           GITHUB_MIRROR_KEY: ${{ secrets.AMBERSCOPE_MIRROR_SSH_KEY }}
           GITLAB_MIRROR_KEY: ${{ secrets.GITLAB_MIRROR_SSH_KEY }}
         run: |
-          install -m 700 -d ~/.ssh
-          ssh-keyscan github.com >> ~/.ssh/known_hosts
-          ssh-keyscan gitlab.com >> ~/.ssh/known_hosts
-          printf '%s\n' "$GITHUB_MIRROR_KEY" > ~/.ssh/github_mirror
-          printf '%s\n' "$GITLAB_MIRROR_KEY" > ~/.ssh/gitlab_mirror
-          chmod 600 ~/.ssh/github_mirror ~/.ssh/gitlab_mirror
+          set -euo pipefail
+          SSH_DIR="${RUNNER_TEMP}/mirror-ssh"
+          install -m 700 -d "$SSH_DIR"
+          ssh-keyscan github.com gitlab.com > "$SSH_DIR/known_hosts"
+          ( umask 077
+            printf '%s\n' "$GITHUB_MIRROR_KEY" > "$SSH_DIR/github_mirror"
+            printf '%s\n' "$GITLAB_MIRROR_KEY" > "$SSH_DIR/gitlab_mirror" )
+          # Per-remote ssh command, shared by the push steps below.
+          SSH_BASE="ssh -F /dev/null -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_DIR/known_hosts"
+          echo "GITHUB_MIRROR_SSH=$SSH_BASE -i $SSH_DIR/github_mirror" >> "$GITHUB_ENV"
+          echo "GITLAB_MIRROR_SSH=$SSH_BASE -i $SSH_DIR/gitlab_mirror" >> "$GITHUB_ENV"
 
       - name: Push branch to mirrors
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
         run: |
           set -euo pipefail
-          GIT_SSH_COMMAND="ssh -i ~/.ssh/github_mirror -o IdentitiesOnly=yes" \
+          GIT_SSH_COMMAND="$GITHUB_MIRROR_SSH" \
             git push git@github.com:piskuliche/amberscope.git HEAD:refs/heads/${GITHUB_REF_NAME}
-          GIT_SSH_COMMAND="ssh -i ~/.ssh/gitlab_mirror -o IdentitiesOnly=yes" \
+          GIT_SSH_COMMAND="$GITLAB_MIRROR_SSH" \
             git push git@gitlab.com:RutgersLBSR/amberscope.git HEAD:refs/heads/${GITHUB_REF_NAME}
 
       - name: Fetch main for tag ancestry check
@@ -50,10 +60,14 @@ jobs:
         run: |
           set -euo pipefail
           if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            GIT_SSH_COMMAND="ssh -i ~/.ssh/github_mirror -o IdentitiesOnly=yes" \
+            GIT_SSH_COMMAND="$GITHUB_MIRROR_SSH" \
               git push git@github.com:piskuliche/amberscope.git "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
-            GIT_SSH_COMMAND="ssh -i ~/.ssh/gitlab_mirror -o IdentitiesOnly=yes" \
+            GIT_SSH_COMMAND="$GITLAB_MIRROR_SSH" \
               git push git@gitlab.com:RutgersLBSR/amberscope.git "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           else
             echo "Skipping tag mirror because the tagged commit is not on main."
           fi
+
+      - name: Remove mirror keys
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/mirror-ssh"

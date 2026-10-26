@@ -48,12 +48,17 @@ permissions:
 
 jobs:
   build-and-deploy:
-    runs-on: ubuntu-latest
+    # Self-hosted `ci` pool. The runners are persistent, shared across org repos and
+    # have no sudo, so every tool this job needs lands under $RUNNER_TEMP below:
+    # never apt, and never pip into setup-python's toolcache interpreter.
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","ci"]') }}
+    timeout-minutes: 60 # a hung build must not hold a shared ci runner for 6 h
     steps:
       - name: Checkout amberscope
         uses: actions/checkout@v4
         with:
           fetch-depth: 0 # hatch-vcs derives the package version from git tags
+          persist-credentials: false # nothing below fetches or pushes
 
       # amberscope depends on amberstudio, which is not on PyPI. Install it from
       # source. ATTMOS/amberstudio is private, so this needs read credentials:
@@ -84,6 +89,17 @@ jobs:
           ref: dev
           path: .amberstudio
           ssh-key: ${{ secrets.AMBERSTUDIO_READ_KEY }}
+          persist-credentials: false # drop the deploy key once the clone is done
+
+      # Job-local tool dir and caches; the runner wipes $RUNNER_TEMP after the job.
+      # PIP_CACHE_DIR is set before setup-python so its `cache: pip` restores there.
+      - name: Prepare job-local tool dir and caches
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+          echo "PIP_CACHE_DIR=${RUNNER_TEMP}/pip-cache" >> "$GITHUB_ENV"
+          echo "XDG_CACHE_HOME=${RUNNER_TEMP}/xdg-cache" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -92,16 +108,46 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      # rdkit's Draw module (imported by amberscope and by amberstudio.worknodes)
+      # loads the system X11 render libraries, which not every ci runner has.
+      # Without sudo they come from conda-forge via a static micromamba, into a
+      # prefix under $RUNNER_TEMP appended to LD_LIBRARY_PATH (after setup-python's
+      # entry) so it only fills libraries the runner lacks.
+      - name: Install X11 render libraries (conda-forge)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/bin/micromamba" \
+            https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-64
+          chmod +x "${RUNNER_TEMP}/bin/micromamba"
+          micromamba create --yes --no-rc --root-prefix "${RUNNER_TEMP}/micromamba" \
+            --override-channels -c conda-forge --prefix "${RUNNER_TEMP}/x11" \
+            xorg-libx11 xorg-libxext xorg-libxrender
+          echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${RUNNER_TEMP}/x11/lib" >> "$GITHUB_ENV"
+
       # The dev guide autodocs the whole package (sphinx_automodapi), so the entire
       # runtime stack must import: amberstudio first (it is the unresolvable
       # dependency), then amberscope itself. `watpocket` stays out -- it is a
       # genuinely optional extra and worknodes/watpocket.py guards its import.
+      # Install into a job-local venv, never setup-python's toolcache interpreter.
       - name: Install dependencies
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          pip install -e ./.amberstudio
-          pip install -e ".[docs]"
+          python -m venv "${RUNNER_TEMP}/venv"
+          echo "${RUNNER_TEMP}/venv/bin" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install --upgrade pip
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install -e ./.amberstudio
+          "${RUNNER_TEMP}/venv/bin/python" -m pip install -e ".[docs]"
+
+      # The runners carry no aws CLI. awscli (v1, published by AWS on PyPI) goes into
+      # its own venv, apart from the docs stack's pins, and only `aws` is linked onto
+      # PATH. It installs on PRs too (build-only) so the install path stays proven.
+      - name: Install the AWS CLI
+        run: |
+          set -euo pipefail
+          python -m venv "${RUNNER_TEMP}/awscli"
+          "${RUNNER_TEMP}/awscli/bin/python" -m pip install --upgrade pip awscli
+          ln -sf "${RUNNER_TEMP}/awscli/bin/aws" "${RUNNER_TEMP}/bin/aws"
+          aws --version
 
       - name: Build guides
         run: |
