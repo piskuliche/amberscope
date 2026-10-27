@@ -113,11 +113,27 @@ jobs:
       # Without sudo they come from conda-forge via a static micromamba, into a
       # prefix under $RUNNER_TEMP appended to LD_LIBRARY_PATH (after setup-python's
       # entry) so it only fills libraries the runner lacks.
+      #
+      # micromamba is pinned to one release and checked against its SHA-256 before
+      # it is made executable: this job later assumes the docs deploy role, so it
+      # must never run whatever `latest` happens to point at. A mismatch fails the
+      # job. The same pin lives in amberscope, amberstudio, amberstudio-dock and
+      # ideayacustom -- bump all four together. The digest was cross-checked against
+      # GitHub's asset digest, the release's micromamba-linux-64.sha256 asset and a
+      # local sha256sum of the download.
       - name: Install X11 render libraries (conda-forge)
+        env:
+          MICROMAMBA_VERSION: 2.9.0-0
+          MICROMAMBA_SHA256: 366cd9cd8be14df1ab8ed50352a82111082a36686b2d389fdb79a92c3fafb3e3
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 -o "${RUNNER_TEMP}/bin/micromamba" \
-            https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-64
+            "https://github.com/mamba-org/micromamba-releases/releases/download/${MICROMAMBA_VERSION}/micromamba-linux-64"
+          if ! echo "${MICROMAMBA_SHA256}  ${RUNNER_TEMP}/bin/micromamba" | sha256sum -c -; then
+            rm -f "${RUNNER_TEMP}/bin/micromamba"
+            echo "::error::micromamba ${MICROMAMBA_VERSION} does not match the pinned SHA-256; refusing to run it."
+            exit 1
+          fi
           chmod +x "${RUNNER_TEMP}/bin/micromamba"
           micromamba create --yes --no-rc --root-prefix "${RUNNER_TEMP}/micromamba" \
             --override-channels -c conda-forge --prefix "${RUNNER_TEMP}/x11" \
