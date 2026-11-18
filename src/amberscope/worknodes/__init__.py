@@ -6,7 +6,8 @@ Contents: the migrated trajectory analyses and their HTML report
 :class:`~amberscope.worknodes.stateslice.ScopeStateSlice`, the per-trial funnel and
 batch reporter (:mod:`~amberscope.worknodes.trialcollect`,
 :mod:`~amberscope.worknodes.trialreport`), the analysis-only S3 uploader
-(:mod:`~amberscope.worknodes.s3analysis`), the rerun entry point
+(:mod:`~amberscope.worknodes.s3analysis`), the results-archive payload
+:class:`~amberscope.worknodes.resultsh5payload.ScopeResultsH5Payload`, the rerun entry point
 :class:`~amberscope.worknodes.rerunsource.ScopeRerunSource`, and
 :class:`~amberscope.worknodes.watpocket.Watpocket`.
 
@@ -30,6 +31,8 @@ from .rem import *  # noqa: F401,F403
 from .rem import __all__ as _rem_all
 from .rerunsource import *  # noqa: F401,F403
 from .rerunsource import __all__ as _rerunsource_all
+from .resultsh5payload import *  # noqa: F401,F403
+from .resultsh5payload import __all__ as _resultsh5payload_all
 from .s3analysis import *  # noqa: F401,F403
 from .s3analysis import __all__ as _s3analysis_all
 from .stateslice import *  # noqa: F401,F403
@@ -45,6 +48,7 @@ __all__ = (
     tuple(_analysis_all)
     + tuple(_rem_all)
     + tuple(_rerunsource_all)
+    + tuple(_resultsh5payload_all)
     + tuple(_s3analysis_all)
     + tuple(_stateslice_all)
     + tuple(_trialcollect_all)

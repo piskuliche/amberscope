@@ -39,7 +39,8 @@ Examples
 >>> plot.timeseries(series).write_image("hbonds.png")
 """
 
-from . import load, manifest, plot, rem
+from . import archive, load, manifest, plot, rem
+from .archive import extract_results_h5, read_results_h5, results_h5_attrs
 from .frames import (
     DAT_VALUE_COLUMN,
     FRAME_COLUMNS,
@@ -195,4 +196,8 @@ __all__ = (
     "manifest_name",
     "read_manifest",
     "write_manifest",
+    # -- archive: amberscope's results embedded in amberstudio's .h5 archive
+    "extract_results_h5",
+    "read_results_h5",
+    "results_h5_attrs",
 )

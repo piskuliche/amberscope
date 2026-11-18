@@ -56,13 +56,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
 
 import networkx as nx
 
 from amberstudio.pipeline import Pipeline
 from amberstudio.flows import BaseFlow
-from amberstudio.worknodes import BaseWorkNode
+from amberstudio.worknodes import BaseWorkNode, ResultsH5Archive
 
 from amberscope.injection.legs import check_leg_ligand_scope, ligands_for_leg
 from amberscope.injection.selectors import TargetNode, production_trials
@@ -75,6 +75,7 @@ from amberscope.injection.spec import (
     is_target_attached,
     missing_capabilities,
 )
+from amberscope.worknodes.resultsh5payload import RESULTS_H5_DEFAULT_TIER, RESULTS_H5_TIERS, ScopeResultsH5Payload
 from amberscope.worknodes.s3analysis import build_s3_analysis_node
 from amberscope.worknodes.stateslice import ScopeStateSlice, lambda_tag
 from amberscope.worknodes.trialcollect import ScopeTrialCollector
@@ -116,6 +117,10 @@ class InjectionResult:
         The batch report node, when ``report=True``.
     s3_analysis_node : ScopeS3AnalysisBackup or None
         The side-branch analysis uploader, when ``s3_analysis_url`` was given.
+    payloads : list[ScopeResultsH5Payload]
+        One per results archive the analysis feeds, each edged into its archive so the
+        lightweight outputs land under ``/attachments/amberscope`` of that archive. Empty when
+        ``results_h5="off"`` or the target has no ``ResultsH5Archive``.
     provenance : dict[str, dict[str, Any]]
         ``{node_id: {"env", "trial", "stage", "reverse", "lambda"}}`` for every
         created node, so trial identity is never re-derived from ids downstream.
@@ -132,6 +137,7 @@ class InjectionResult:
     collector: Optional[ScopeTrialCollector] = None
     reporter: Optional[ScopeTrialReport] = None
     s3_analysis_node: Optional[Any] = None
+    payloads: list[ScopeResultsH5Payload] = field(default_factory=list)
     provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
     skipped: list[tuple[str, str, frozenset[str]]] = field(default_factory=list)
 
@@ -145,6 +151,7 @@ class InjectionResult:
             nodes.append(self.reporter)
         if self.s3_analysis_node is not None:
             nodes.append(self.s3_analysis_node)
+        nodes.extend(self.payloads)
         return nodes
 
     def __len__(self) -> int:
@@ -156,6 +163,22 @@ class InjectionResult:
             f"analysis={len(self.analysis_nodes)} collector={self.collector is not None} "
             f"reporter={self.reporter is not None}>"
         )
+
+
+class _Writer(Protocol):
+    """What the injection body needs from a graph: read it, add edges, link terminals, finish.
+
+    ``dag`` must reflect every edge already added, because the body reads its own additions
+    back (out-degrees, predecessors, the final acyclicity check).
+    """
+
+    dag: nx.DiGraph
+
+    def connect(self, parent: BaseWorkNode, child: BaseWorkNode) -> None: ...  # pragma: no cover
+
+    def link_to_leaf(self, node: BaseWorkNode) -> None: ...  # pragma: no cover
+
+    def finalize(self) -> None: ...  # pragma: no cover
 
 
 class _GraphWriter:
@@ -279,6 +302,90 @@ def _window_provenance(target: TargetNode, window: Optional[Union[str, float]]) 
     return entry
 
 
+def _origin_targets(
+    dag: nx.DiGraph, node: BaseWorkNode, target_nodes: set[BaseWorkNode], created: set[BaseWorkNode]
+) -> set[BaseWorkNode]:
+    """The selected target nodes an injected node descends from, walking back through injected nodes only.
+
+    Walking only through injected nodes keeps the answer local: a production node of a later trial
+    or a chained flow is never crossed, so an analysis node maps to the trial it actually observes.
+    """
+    origins: set[BaseWorkNode] = set()
+    stack, seen = [node], {node}
+    while stack:
+        current = stack.pop()
+        for parent in dag.predecessors(current):
+            if parent in target_nodes:
+                origins.add(parent)
+            elif parent in created and parent not in seen:
+                seen.add(parent)
+                stack.append(parent)
+    return origins
+
+
+def _attach_results_h5_payloads(
+    writer: "_Writer",
+    result: InjectionResult,
+    *,
+    archives: Optional[Sequence[BaseWorkNode]],
+    tier: str,
+    wnid_prefix: str,
+    attrs: Mapping[str, Any],
+) -> None:
+    """Create one ``ScopeResultsH5Payload`` per fed archive and edge it into that archive.
+
+    An archive is "fed" when it has a successor -- the flow's leaf, or the next flow of a pipeline.
+    ASFE's reweight-analysis archive has none: it is a side branch over the replay analysis, which
+    injection never targets. Each analysis node goes to the *nearest* archive downstream of its
+    target: the pipeline chains flows leaf to root, so a trial of the first flow is also an ancestor
+    of every later flow's archive, and "an ancestor of" alone would copy it into all of them. The
+    collector pools every target, so it joins a payload only when all of its parents went to that one
+    archive.
+    """
+    dag = writer.dag
+    if archives is None:
+        archives = [n for n in dag.nodes if isinstance(n, ResultsH5Archive) and dag.out_degree(n) > 0]
+    archives = sorted(archives, key=lambda n: n.id)
+    if not archives or not result.analysis_nodes:
+        return
+    ancestors = {archive: nx.ancestors(dag, archive) for archive in archives}
+    target_nodes = {t.node for t in result.targets}
+    created = set(result.created_nodes)
+
+    def _nearest(origins: set[BaseWorkNode]) -> list[BaseWorkNode]:
+        if not origins:
+            return []
+        reached = [a for a in archives if origins <= ancestors[a]]
+        return [a for a in reached if not any(b is not a and b in ancestors[a] for b in reached)]
+
+    inputs: dict[BaseWorkNode, list[BaseWorkNode]] = {archive: [] for archive in archives}
+    #: The archives the collector's parents went to; it follows them only when that is one archive.
+    collector_homes: set[BaseWorkNode] = set()
+    for node in result.analysis_nodes:
+        homes = _nearest(_origin_targets(dag, node, target_nodes, created))
+        for archive in homes:
+            inputs[archive].append(node)
+        if result.collector is not None and dag.has_edge(node, result.collector):
+            collector_homes |= set(homes) if homes else {node}
+    if result.collector is not None and len(collector_homes) == 1:
+        (home,) = collector_homes
+        if home in inputs:
+            inputs[home].append(result.collector)
+
+    for archive in archives:
+        if not inputs[archive]:
+            continue
+        payload = ScopeResultsH5Payload(
+            wnid=f"{wnid_prefix}_results_h5_{archive.id}",
+            tier=tier,
+            attrs=attrs,
+        )
+        for parent in inputs[archive]:
+            writer.connect(parent, payload)
+        writer.connect(payload, archive)
+        result.payloads.append(payload)
+
+
 def inject_analysis(
     target: Union[BaseFlow, Pipeline],
     spec: AnalysisSpec = AnalysisSpec.default(),
@@ -296,6 +403,7 @@ def inject_analysis(
     s3_mover: Optional[Any] = None,
     s3_analysis_kwargs: Optional[Mapping[str, Any]] = None,
     ligands: Sequence[LigandTarget] = (),
+    results_h5: str = RESULTS_H5_DEFAULT_TIER,
 ) -> InjectionResult:
     """Attach per-target analysis subgraphs to an existing flow or pipeline.
 
@@ -386,6 +494,19 @@ def inject_analysis(
         with different ``wnid_prefix`` values: that duplicates the trajectory slice
         and the ligand-free analyses, and produces two collectors and two reporters
         whose ``scope-trial-report.html`` collide at ``leaf``.
+    results_h5 : {"trajectory", "summary", "off"}, default "trajectory"
+        Embed the analysis outputs in the flow's results archive, so the archive alone is enough to
+        redraw every analysis figure. For every
+        :class:`~amberstudio.worknodes.ResultsH5Archive` that feeds a downstream node (the primary
+        archive of each flow built with ``results_h5=True``; ASFE's reweight-analysis archive is a
+        side branch and is left alone), one
+        :class:`~amberscope.worknodes.resultsh5payload.ScopeResultsH5Payload` is created, fed by the
+        analysis nodes whose target is nearest upstream of that archive (plus the collector, when
+        all of its parents went to that archive), and edged into the archive. ``"trajectory"``
+        embeds every non-opaque output plus the torsion depictions and the ProLIF network, and
+        grows with frames x trials; ``"summary"`` embeds only the per-trial reductions, which do
+        not. Rendered reports, PNGs and PDBs are never embedded. A target without an archive gets no
+        payload, whatever this says.
 
     Returns
     -------
@@ -410,6 +531,53 @@ def inject_analysis(
     >>> len(result.created_nodes)  # doctest: +SKIP
     22
     """
+    return _inject(
+        _GraphWriter(target),
+        spec,
+        select=select,
+        states=states,
+        collect=collect,
+        report=report,
+        wnid_prefix=wnid_prefix,
+        skippable=skippable,
+        link_trajectory=link_trajectory,
+        enforce_env=enforce_env,
+        fails_system=fails_system,
+        s3_analysis_url=s3_analysis_url,
+        s3_mover=s3_mover,
+        s3_analysis_kwargs=s3_analysis_kwargs,
+        ligands=ligands,
+        results_h5=results_h5,
+    )
+
+
+def _inject(
+    writer: "_Writer",
+    spec: AnalysisSpec,
+    *,
+    select: Selector,
+    states: Sequence[Union[str, float]],
+    collect: bool,
+    report: bool,
+    wnid_prefix: str,
+    skippable: bool,
+    link_trajectory: str,
+    enforce_env: bool,
+    fails_system: bool,
+    s3_analysis_url: Optional[str],
+    s3_mover: Optional[Any],
+    s3_analysis_kwargs: Optional[Mapping[str, Any]],
+    ligands: Sequence[LigandTarget],
+    results_h5: str,
+    archives: Optional[Sequence[BaseWorkNode]] = None,
+) -> InjectionResult:
+    """The body of :func:`inject_analysis`, over any :class:`_Writer`.
+
+    ``inject_analysis`` writes straight into a flow's DAG or a pipeline; the grafts version
+    (:mod:`amberscope.grafts`) records into a ``GraphDraft`` instead and hands in its facet-matched
+    ``archives``. Both build the same nodes, because both run this. ``archives=None`` finds them by
+    type (every ``ResultsH5Archive`` that feeds a downstream node).
+    """
     if not wnid_prefix:
         raise ValueError("`wnid_prefix` must be a non-empty string.")
 
@@ -425,7 +593,9 @@ def inject_analysis(
     #: ligands, and one flat list cannot say so.
     ligand_passes: tuple[Optional[LigandTarget], ...] = tuple(ligands) if ligands else (None,)
 
-    writer = _GraphWriter(target)
+    if results_h5 != "off" and results_h5 not in RESULTS_H5_TIERS:
+        raise ValueError(f"`results_h5` must be 'off' or one of {RESULTS_H5_TIERS}, got {results_h5!r}.")
+
     result = InjectionResult()
     result.targets = list(select(writer.dag))
 
@@ -709,6 +879,22 @@ def inject_analysis(
         for parent in s3_parents:
             writer.connect(parent, s3_analysis_node)
         result.s3_analysis_node = s3_analysis_node
+
+    if results_h5 != "off":
+        _attach_results_h5_payloads(
+            writer,
+            result,
+            archives=archives,
+            tier=results_h5,
+            wnid_prefix=wnid_prefix,
+            attrs={
+                "spec_factories": [
+                    _factory_name(f) for f in (*spec.factories, *spec.derived_factories, *spec.terminal_factories)
+                ],
+                "states": [str(state) for state in states],
+                "wnid_prefix": wnid_prefix,
+            },
+        )
 
     # `fails_system` is a class attribute on `BaseWorkNode` with no constructor kwarg,
     # and is absent from `protected_attrs`, so setting it per instance survives a
