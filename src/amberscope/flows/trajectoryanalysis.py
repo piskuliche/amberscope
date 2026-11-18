@@ -59,6 +59,7 @@ from amberstudio.artifacts import (
     TargetProteinTopology,
 )
 from amberstudio.flows import BaseFlow
+from amberstudio.primitives import ResourceRequest
 from amberstudio.schedulers import ReferenceScheduler
 from amberstudio.worknodes import (
     BindingSiteRMSD,
@@ -239,7 +240,7 @@ class TrajectoryAnalysisFlow(BaseFlow):
         binding_site_mask: str = "protein and around 5 resname LIG",
         pocket_selection: str = "protein and around 5 resname LIG",
         water_selection: str = "resname WAT HOH H2O TIP3 TIP4 TIP5 SOL",
-        contacts_min_cores: int = 4,
+        contacts_cores: int = 4,
         contacts_parallel_strategy: Literal["chunk", "queue"] = "queue",
         contacts_min_occupancy: float = 0.10,
         barcode_top_n: int = 20,
@@ -307,7 +308,7 @@ class TrajectoryAnalysisFlow(BaseFlow):
             start=None,
             stop=None,
             step=100,
-            min_cores=contacts_min_cores,
+            compute=ResourceRequest(cores=contacts_cores),
             parallel_strategy=contacts_parallel_strategy,
             write_lignetwork_html=True,
             lignetwork_kind="aggregate",

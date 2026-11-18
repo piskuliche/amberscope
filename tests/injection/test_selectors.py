@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import networkx as nx
 import pytest
 
@@ -10,6 +12,7 @@ from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.mdalchemical import BaseLambdaMDWorkNode, LambdaMDRun
 
 from amberscope.injection.selectors import (
+    TRIAL_WNID_RE,
     TargetNode,
     parse_trial_leg,
     parse_trial_wnid,
@@ -38,6 +41,9 @@ def abfe_dag() -> nx.DiGraph:
         ("t3_complex_abfe", (3, "complex", "abfe")),
         ("t1_binder_abfe", (1, "binder", "abfe")),
         ("t12_target_my_flow", (12, "target", "my_flow")),
+        ("t2_vacuum_asfe", (2, "vacuum", "asfe")),
+        ("vacuumreweight_t1_asfe", (None, None, None)),
+        ("opt_binder_abfe", (None, None, None)),
         ("equil2complex1_abfe", (None, None, None)),
         ("heatbinder2_abfe", (None, None, None)),
         ("t1_solvent_abfe", (None, None, None)),
@@ -230,3 +236,101 @@ def test_targets_carry_their_leg_and_no_ligands_by_default(abfe_dag: nx.DiGraph)
     assert targets
     assert all(target.ligands == () for target in targets)
     assert {target.leg for target in targets} == {"complex", "binder"}
+
+
+# ------------------------------------------------------------ ASFE / RSFE / replays
+
+
+def _asfe_flow(vacuum_leg: str):
+    from amberstudio.flows import FlowASFEProduction
+
+    kwargs = dict(name="asfe", vacuum_leg=vacuum_leg, start_trial_binder=1, end_trial_binder=2, **ABFE_KWARGS)
+    if vacuum_leg != "reweight":
+        kwargs.update(start_trial_vacuum=1, end_trial_vacuum=2)
+    return FlowASFEProduction(**kwargs)
+
+
+@pytest.mark.parametrize("vacuum_leg", ["md", "both"])
+def test_asfe_vacuum_md_trials_are_production_targets(vacuum_leg: str) -> None:
+    """``t{n}_vacuum_<name>`` is real sampling: selected, as the ligand-only ``vacuum`` env."""
+    targets = production_trials(_asfe_flow(vacuum_leg).dag)
+    assert sorted((t.id, t.env, t.leg, t.trial) for t in targets) == [
+        ("t1_binder_asfe", "binder", "binder", 1),
+        ("t1_vacuum_asfe", "vacuum", "vacuum", 1),
+        ("t2_binder_asfe", "binder", "binder", 2),
+        ("t2_vacuum_asfe", "vacuum", "vacuum", 2),
+    ]
+
+
+@pytest.mark.parametrize("vacuum_leg", ["reweight", "both"])
+def test_reweight_replays_are_never_production_targets(vacuum_leg: str) -> None:
+    """amberstudio #140: a ``LambdaMDRun(reweight=True)`` replays another trial's frames."""
+    dag = _asfe_flow(vacuum_leg).dag
+    replays = [n for n in dag.nodes if isinstance(n, LambdaMDRun) and n.reweight]
+    assert replays, "expected vacuumreweight replay nodes"
+    selected = {t.id for t in production_trials(dag)}
+    assert not selected & {n.id for n in replays}
+    if vacuum_leg == "reweight":
+        assert selected == {"t1_binder_asfe", "t2_binder_asfe"}
+
+
+def test_a_reweight_node_is_skipped_even_with_a_production_id() -> None:
+    """The gate is the instance attribute, not the id: a replay that happens to be named
+    like a trial is still not sampling."""
+    replay = LambdaMDRun(wnid="t1_binder_replay", reweight=True, mdin_template="ti_exch_mbar")
+    sampler = LambdaMDRun(wnid="t1_binder_sampler", mdin_template="ti_exch_mbar")
+    dag = nx.DiGraph()
+    dag.add_nodes_from([replay, sampler])
+    assert [t.id for t in production_trials(dag)] == ["t1_binder_sampler"]
+
+
+def test_rsfe_vacuum_trials_are_production_targets() -> None:
+    from amberstudio.flows import FlowRSFEProduction
+
+    flow = FlowRSFEProduction(
+        name="rsfe",
+        vacuum_leg="both",
+        start_trial_binder=1,
+        end_trial_binder=1,
+        start_trial_vacuum=1,
+        end_trial_vacuum=1,
+        **ABFE_KWARGS,
+    )
+    assert sorted((t.id, t.env) for t in production_trials(flow.dag)) == [
+        ("t1_binder_rsfe", "binder"),
+        ("t1_vacuum_rsfe", "vacuum"),
+    ]
+
+
+def test_derived_solvation_has_no_production_targets() -> None:
+    """Every LambdaMDRun of ``FlowDerivedSolvation`` is a replay."""
+    from amberstudio.flows import FlowDerivedSolvation
+
+    flow = FlowDerivedSolvation("dsolv", source="abfe")
+    assert any(isinstance(n, LambdaMDRun) and n.reweight for n in flow.dag.nodes)
+    assert production_trials(flow.dag) == []
+
+
+@pytest.mark.parametrize("optimize_schedule", [False, True])
+def test_cbfe_production_trials_cover_every_leg(optimize_schedule: bool) -> None:
+    from amberstudio.flows import FlowCBFEProduction
+
+    kwargs: dict = dict(name="cbfe", optimize_schedule=optimize_schedule, **ABFE_KWARGS)
+    if optimize_schedule:
+        # Short burn-in settings, where this amberstudio still takes them as flat kwargs (the
+        # grafts line moved them into per-stage MD overrides; its defaults build the same ids).
+        accepted = inspect.signature(FlowCBFEProduction).parameters
+        flat = dict(
+            optimize_nstlim_binder=100,
+            optimize_nstlim_complex=100,
+            optimize_numexchg_binder=1250,
+            optimize_numexchg_complex=1250,
+        )
+        kwargs.update({key: value for key, value in flat.items() if key in accepted})
+    flow = FlowCBFEProduction(**kwargs)
+    targets = production_trials(flow.dag)
+    assert {t.leg for t in targets} == {"complex", "binder_src", "binder_dst"}
+    assert all(TRIAL_WNID_RE.match(t.id) for t in targets)
+    lambda_ids = {n.id for n in flow.dag.nodes if isinstance(n, LambdaMDRun)}
+    # Every LambdaMDRun named like a trial is selected; the rest are burn-in/free MD.
+    assert {i for i in lambda_ids if i.startswith("t")} == {t.id for t in targets}

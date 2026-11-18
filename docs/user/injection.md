@@ -462,6 +462,8 @@ A `Selector` is any callable that takes a `nx.DiGraph` and returns a `list[Targe
 **`production_trials`**
 - Selects all `LambdaMDRun` nodes matching the `t{n}_{env}_{flow}` pattern (the standard production trial wnid schema).
 - Distinguishes production runs from heat/equilibration stages by testing the live `node.trial`, `node.stage`, `node.reverse` attributes.
+- Recognises the `complex`, `binder`, `binder_src`, `binder_dst`, `target` and `vacuum` legs. `vacuum` is the gas-phase leg of ASFE/RSFE (`vacuum_leg="md"` or `"both"`); it contains only the ligand, so protein and water analyses are gated off it. It has not yet been checked against real gas-phase trajectories.
+- Never selects a `pmemd --reweight` replay (`LambdaMDRun(reweight=True)`): it writes no trajectory of its own.
 
 **`select_md_nodes(include=None, exclude=None)`**
 - Selects all `MDRun` nodes.

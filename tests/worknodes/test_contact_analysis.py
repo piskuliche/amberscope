@@ -16,6 +16,7 @@ import pytest
 
 from tests._workspace_harness import require_matplotlib, require_plotly, require_prolif
 
+from amberstudio.primitives import ResourceRequest
 from amberstudio.artifacts import (
     ArtifactContainer,
     BinderLigandTopology,
@@ -571,14 +572,14 @@ def test_proteinligandcontacts_rejects_empty_protein_selection(tmp_path: Path, m
         node._run(cwd=tmp_path, sysname="sys")
 
 
-def test_proteinligandcontacts_syncs_n_jobs_and_min_cores() -> None:
+def test_proteinligandcontacts_syncs_n_jobs_and_compute_cores() -> None:
     require_prolif()
     node = ProteinLigandContacts(
         "protein_ligand_contacts",
         logger=False,
-        min_cores=4,
+        compute=ResourceRequest(cores=4),
     )
-    assert node.min_cores == 4
+    assert node.compute.cores == 4
     assert node.n_jobs == 4
 
     node2 = ProteinLigandContacts(
@@ -586,16 +587,39 @@ def test_proteinligandcontacts_syncs_n_jobs_and_min_cores() -> None:
         logger=False,
         n_jobs=3,
     )
-    assert node2.min_cores == 3
+    assert node2.compute == ResourceRequest(cores=3)
     assert node2.n_jobs == 3
+
+    node3 = ProteinLigandContacts("protein_ligand_contacts_default", logger=False)
+    assert node3.compute.cores == 1
+    assert node3.n_jobs == 1
 
     with pytest.raises(ValueError, match="conflicting CPU settings"):
         ProteinLigandContacts(
             "protein_ligand_contacts_3",
             logger=False,
-            min_cores=2,
+            compute=ResourceRequest(cores=2),
             n_jobs=4,
         )
+
+
+@pytest.mark.parametrize("retired", ["min_cores", "cores"])
+def test_proteinligandcontacts_refuses_retired_resource_kwargs(retired: str) -> None:
+    """amberstudio #138 retired the per-node resource kwargs; the node must not swallow them."""
+    require_prolif()
+    with pytest.raises(TypeError, match="no longer worknode arguments"):
+        ProteinLigandContacts("protein_ligand_contacts_retired", logger=False, **{retired: 4})
+
+
+def test_contacts_factory_requests_contacts_cores() -> None:
+    """The spec knob reaches the scheduler as ``compute``, not as a retired kwarg."""
+    require_prolif()
+    from amberscope.injection.spec import AnalysisSpec, _contacts
+
+    spec = AnalysisSpec.contacts(contacts_cores=3)
+    node = _contacts(spec, "contacts_probe", None)
+    assert node.compute == ResourceRequest(cores=3)
+    assert node.n_jobs == 3
 
 
 def test_ligand_rotatable_bond_dihedrals_writes_csv(tmp_path: Path, monkeypatch) -> None:

@@ -64,25 +64,33 @@ A unit's staged tree is reaped as soon as its analysis is **verified** in S3, so
 local usage is one unit rather than the whole sweep.  ``--max-total-bytes`` cannot do
 this job: it refuses to start an oversized sweep and frees nothing once one is running.
 
-Verification is a destination listing (:meth:`S3BackupAnalysisRunner.unpublished_node_ids`),
-not a return code, because neither says the same thing.  ``ReferenceScheduler.launch``
-catches a node's exception, sets ``node.status = FAILED``, keeps going, and then
-overwrites the status with ``COMPLETED`` at the end of the same loop body
-(``ReferenceScheduler.launch``, ``amberstudio/src/amberstudio/schedulers/schedulers.py``)
--- and
-``fails_system`` defaults to ``False`` here.  So ``Pipeline.launch`` can return cleanly
-from a run whose uploader never wrote an object.
+Verification takes two checks, because neither is enough alone:
+
+1. **The uploader's own status.**  ``BaseScheduler.launch`` keeps a failed node
+   ``FAILED``, marks a node it never ran because an upstream failure poisoned its
+   system ``CANCELLED``, and ends by raising :class:`~amberstudio.primitives.PipelineRunError`
+   for *any* failure -- ``fails_system=False`` nodes included, which is every node
+   here.  ``_analyze_one`` catches it and copies ``scheduler.failures`` (a
+   ``FailureLedger``) onto :attr:`RerunResult.node_failures`.  When the unit has a
+   ``ScopeRerunS3AnalysisBackup`` node that did not end ``COMPLETED`` it re-raises,
+   so the unit fails -- or, in a keep-going sweep, lands on
+   :attr:`S3BackupAnalysisRunner.failures` without stopping the others.  Otherwise
+   the unit is kept as a *partial* result (no uploader means no ``s3_analysis_url``,
+   whose output stays local either way).
+2. **A destination listing** (:meth:`S3BackupAnalysisRunner.unpublished_node_ids`).  A
+   completed uploader still uploads only what its inputs produced: an analysis node
+   that failed upstream of it leaves no directory, and the listing is what names it.
 
 The two halves of the tree are therefore treated differently, and only one of them
-depends on that check:
+depends on those checks:
 
 * ``__trials__`` is a verbatim copy of the source backup, re-derivable by re-running.
   It is dropped whatever happened -- including for a unit that failed, which is where a
   keep-going sweep would otherwise accumulate the most bytes.
-* Everything else is the analysis output, and it is dropped **only** once every id in
-  :attr:`RerunResult.node_ids` has been seen at the destination.  With no
-  ``s3_analysis_url``, with a key missing, or on a raising unit, it stays and the
-  retained path is logged.
+* Everything else is the analysis output, and it is dropped **only** once the uploader
+  COMPLETED and every id in :attr:`RerunResult.node_ids` has been seen at the
+  destination.  With no ``s3_analysis_url``, with a key missing, or on a raising unit,
+  it stays and the retained path is logged.
 
 ``keep_local=True`` disables all of it.  See :meth:`S3BackupAnalysisRunner._reap_unit`.
 """
@@ -98,8 +106,9 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 from amberstudio import Pipeline
-from amberstudio.primitives import build_version_comment
+from amberstudio.primitives import PipelineRunError, build_version_comment
 from amberstudio.schedulers import ReferenceScheduler
+from amberstudio.worknodes import WorkNodeStatus
 
 from amberscope.injection.spec import AnalysisSpec, LigandTarget
 from amberscope.worknodes.s3analysis import ScopeRerunS3AnalysisBackup
@@ -165,19 +174,19 @@ DEFAULT_MAX_TOTAL_BYTES: int = 50 * 1024**3
 
 #: Default scheduler core budget for the analysis pipelines.
 #:
-#: **Derived from** ``AnalysisSpec.contacts_min_cores`` rather than restated as a
+#: **Derived from** ``AnalysisSpec.contacts_cores`` rather than restated as a
 #: literal, because that is the whole reason it is not ``1``.  ``_contacts`` is
-#: ``@requires("protein", "ligand")``, so ``--analysis default`` puts a
-#: ``min_cores=4`` ProLIF node on every **complex** leg -- and
-#: ``BaseScheduler.get_workers`` computes ``max_cores // node.min_cores``, which is
-#: ``0`` for a budget of ``1``, raising "Not enough resources to run <node>, asking
-#: for 0 GPUs and 4 CPUs. Available GPUs: 0 and CPUS: 1."
+#: ``@requires("protein", "ligand")``, so ``--analysis default`` puts a ProLIF node
+#: declaring ``compute=ResourceRequest(cores=4)`` on every **complex** leg -- and the
+#: scheduler refuses a request that can never fit its ``max_cores``
+#: (``BaseScheduler._check_declared`` raises "... Lower the node's `compute` request or
+#: give the scheduler more max_cores/max_gpus.") for a budget of ``1``.
 #:
 #: A default that cannot schedule the *default* analysis is a trap, and it is not a
 #: hypothetical one: it cost a 33-edge CBFE campaign sweep its entire complex leg
 #: while both binder legs -- where the factory is gated out for want of a protein --
 #: published normally, so the run looked two-thirds successful.
-DEFAULT_ANALYSIS_MAX_CORES: int = AnalysisSpec.contacts_min_cores
+DEFAULT_ANALYSIS_MAX_CORES: int = AnalysisSpec.contacts_cores
 
 #: Staging subdirectory for the dual-topology partition of a split run group.
 #:
@@ -197,6 +206,34 @@ SCRIPT_OBJECT_NAME = "scopererun.py"
 
 #: The two symbolic windows a backup can always resolve.
 _SYMBOLIC_STATES = ("first", "last")
+
+
+# ---------------------------------------------------------------------------
+# Scheduler failures
+# ---------------------------------------------------------------------------
+
+
+def _describe_failures(pipeline: Any) -> list[str]:
+    """Return one line per failure in ``pipeline.scheduler.failures``.
+
+    ``BaseScheduler.launch`` rebuilds its ``FailureLedger`` on every launch, so after a
+    :class:`~amberstudio.primitives.PipelineRunError` it holds exactly that run's
+    failures.  A scheduler that never launched has no ledger; that yields ``[]``.
+
+    Parameters
+    ----------
+    pipeline : Any
+        Anything exposing ``scheduler``.
+
+    Returns
+    -------
+    list[str]
+        ``NodeFailure.describe()`` of each recorded failure, in order.
+    """
+    ledger = getattr(getattr(pipeline, "scheduler", None), "failures", None)
+    if ledger is None:
+        return []
+    return [failure.describe() for failure in ledger.failures]
 
 
 # ---------------------------------------------------------------------------
@@ -391,8 +428,18 @@ class RerunResult:
         ``""`` unless the run group was split into ligand-coherent leg partitions.
     legs : list[str]
         The legs this unit analysed.
+    node_failures : list[str]
+        One line per worknode failure the scheduler recorded
+        (``NodeFailure.describe()``), when the launch ended in
+        :class:`~amberstudio.primitives.PipelineRunError` but the unit was kept: its
+        uploader still COMPLETED, or it has none.  Non-empty means the unit produced a
+        **partial** analysis.
+    uploader_completed : bool
+        The ``ScopeRerunS3AnalysisBackup`` node ended ``COMPLETED``.  ``False`` for a
+        dry run and for a run with no ``s3_analysis_url`` (there is no uploader).
     published_verified : bool
-        Every id in :attr:`node_ids` was found at the destination after the launch.
+        The uploader COMPLETED and every id in :attr:`node_ids` was found at the
+        destination after the launch.
         ``False`` also covers "not checked": a dry run, or a run with no
         ``s3_analysis_url`` to check against.
     local_removed : bool
@@ -417,6 +464,8 @@ class RerunResult:
     launched: bool = False
     partition_suffix: str = ""
     legs: list[str] = field(default_factory=list)
+    node_failures: list[str] = field(default_factory=list)
+    uploader_completed: bool = False
     published_verified: bool = False
     local_removed: bool = False
     freed_bytes: int = 0
@@ -735,9 +784,9 @@ class S3BackupAnalysisRunner:
         Raise on a staged trial missing a topology or a trajectory.
     target : {"protein", "nucleic"}, default ``"protein"``
     analysis_max_cores : int, default :data:`DEFAULT_ANALYSIS_MAX_CORES`
-        Scheduler core budget. Must be at least the largest ``min_cores`` any factory
-        in ``spec`` declares, or that node can never be scheduled and takes its whole
-        unit down -- see :data:`DEFAULT_ANALYSIS_MAX_CORES` for the case that matters.
+        Scheduler core budget. Must be at least the largest ``compute.cores`` any
+        factory in ``spec`` declares, or that node can never be scheduled and takes its
+        whole unit down -- see :data:`DEFAULT_ANALYSIS_MAX_CORES` for the case that matters.
     collect, report, fails_system, skippable, link_trajectory, wnid_prefix
         Forwarded to :class:`~amberscope.flows.rerun.ScopeRerunFlow`.
     ligands : Sequence[LigandTarget], default ``()``
@@ -1329,7 +1378,9 @@ class S3BackupAnalysisRunner:
             One per **successful** unit, in unit order.  Failures, when
             ``keep_going`` is in effect, land on :attr:`failures` instead; a caller
             producing an exit code must check it, since an all-failed sweep still
-            returns normally.
+            returns normally.  A unit whose uploader completed despite a failed
+            analysis node counts as successful but carries the failures on
+            :attr:`RerunResult.node_failures`; check that too.
 
         Raises
         ------
@@ -1459,14 +1510,51 @@ class S3BackupAnalysisRunner:
             return result
 
         pipeline = self._build_pipeline(unit, staged, flow, result)
+        run_error: Optional[PipelineRunError] = None
         try:
             pipeline.launch()
+        except PipelineRunError as exc:
+            # Raised after the whole DAG ran, for any failed node -- `fails_system=False`
+            # ones included. Whether the unit survives it is decided below.
+            run_error = exc
         finally:
             # Per unit, not per sweep. FD growth is per *node run*, and a 72-pipeline
             # sweep is exactly where an un-closed handler per node exhausts the limit.
             close_pipeline_loggers(pipeline)
         result.launched = True
+        result.uploader_completed = self._uploader_completed(pipeline, flow)
+        if run_error is None:
+            return result
+
+        result.node_failures = _describe_failures(pipeline)
+        if flow.s3_analysis_node is not None and not result.uploader_completed:
+            # The unit's deliverable is what its uploader publishes; it did not run to
+            # completion, so nothing it published can be trusted: the unit failed.
+            raise run_error
+        # Either the uploader completed, or there is none and the analysis output stays
+        # local anyway: whatever the surviving nodes produced is the unit's (partial) result.
+        self.node_logger.error(
+            "Unit %s produced a partial analysis: %d worknode failure(s) were recorded%s.\n%s",
+            unit.key,
+            len(result.node_failures),
+            ", but its uploader completed" if result.uploader_completed else "",
+            "\n".join(f"  - {line}" for line in result.node_failures),
+        )
         return result
+
+    @staticmethod
+    def _uploader_completed(pipeline: Pipeline, flow: Any) -> bool:
+        """Whether ``flow``'s analysis uploader ended ``COMPLETED`` in ``pipeline``.
+
+        Read from the pipeline's node map rather than the flow's own node object,
+        because a pipeline resumed from a checkpoint runs its checkpointed copy.
+        ``False`` when the flow has no uploader (no ``s3_analysis_url``).
+        """
+        node = flow.s3_analysis_node
+        if node is None:
+            return False
+        live = pipeline.get_node_map().get(node.id, node)
+        return live.status == WorkNodeStatus.COMPLETED
 
     def _pipeline_name(self, unit: RerunUnit, staged: StagedRun) -> str:
         """Name the pipeline (and its flow) after the unit, not just the system.
@@ -1625,11 +1713,11 @@ class S3BackupAnalysisRunner:
         listing of the composed group prefix answers the question for every node at
         once.
 
-        This is the post-condition that gates the reap, and it exists because nothing
-        cheaper is trustworthy: ``ReferenceScheduler.launch`` overwrites a node's
-        ``FAILED`` status with ``COMPLETED`` at the end of the same loop body that set
-        it, and ``fails_system`` defaults to ``False``, so a clean return from
-        ``Pipeline.launch`` is compatible with an uploader that wrote nothing.
+        This is the second post-condition that gates the reap, after the uploader's
+        own ``COMPLETED`` status (:attr:`RerunResult.uploader_completed`).  The status
+        alone is not enough: every analysis node runs with ``fails_system=False``, so
+        one that failed leaves the uploader to complete with that node's directory
+        missing.
 
         Parameters
         ----------
@@ -1706,15 +1794,26 @@ class S3BackupAnalysisRunner:
             )
             return
 
+        if not result.uploader_completed:
+            result.freed_bytes = reap_tree(staged.trials_root, node_logger=self.node_logger)
+            self.node_logger.error(
+                "Unit %s: its analysis uploader did not complete, so its analysis output stays in %s. "
+                "Freed %s of downloads.",
+                unit.key,
+                staged.cwd,
+                human_bytes(result.freed_bytes),
+            )
+            return
+
         missing = self.unpublished_node_ids(result)
         if missing:
             result.freed_bytes = reap_tree(staged.trials_root, node_logger=self.node_logger)
             self.node_logger.error(
                 "Unit %s is missing %d of %d node director(ies) under %s/%s, so its analysis output "
                 "stays in %s: %s.\n"
-                "`Pipeline.launch` returns cleanly from a failed node (ReferenceScheduler overwrites "
-                "its FAILED status with COMPLETED, and fails_system is False), so the destination "
-                "listing is the only thing that catches this. Freed %s of downloads.",
+                "Its uploader completed, so a node upstream of it failed (fails_system is False) or "
+                "the upload was partial; the destination listing is what catches this. Freed %s of "
+                "downloads.",
                 unit.key,
                 len(missing),
                 len(result.node_ids),

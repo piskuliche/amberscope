@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Callable, Literal, Optional, Union
 
+from amberstudio.primitives import ResourceRequest
 from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.analysis.common import validate_analysis_label
 from amberstudio.worknodes.analysis.hbonds import ProteinLigandHBondAnalysis
@@ -474,7 +475,7 @@ def _contacts(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNo
         start=None,
         stop=None,
         step=spec.contacts_step,
-        min_cores=spec.contacts_min_cores,
+        compute=ResourceRequest(cores=spec.contacts_cores),
         parallel_strategy=spec.contacts_parallel_strategy,
         write_lignetwork_html=True,
         lignetwork_kind="aggregate",
@@ -708,8 +709,10 @@ class AnalysisSpec:
         Water selection used by the water-bridge analysis.
     block_average, block_n_blocks, block_size, block_confidence_level
         Block-averaging configuration forwarded to every block-aware node.
-    contacts_step, contacts_min_cores, contacts_parallel_strategy, contacts_min_occupancy
-        ProLIF contact-analysis knobs.
+    contacts_step, contacts_cores, contacts_parallel_strategy, contacts_min_occupancy
+        ProLIF contact-analysis knobs.  ``contacts_cores`` is the scheduler core
+        request of the ProLIF node (``compute=ResourceRequest(cores=...)``) and its
+        worker count.
     contacts_barcode_top_n : int
         How many contacts the barcode heatmap keeps, ranked by occupancy.
     torsion_bin_width_deg : float
@@ -757,7 +760,7 @@ class AnalysisSpec:
     block_confidence_level: float = 0.95
 
     contacts_step: int = 100
-    contacts_min_cores: int = 4
+    contacts_cores: int = 4
     contacts_parallel_strategy: Literal["chunk", "queue"] = "queue"
     contacts_min_occupancy: float = 0.10
     contacts_barcode_top_n: int = 20

@@ -157,10 +157,11 @@ def test_every_factory_is_marked_with_its_documented_requirements(name: str) -> 
     assert factory_requirements(factories[0]) == expected
 
 
-def test_env_capabilities_cover_the_three_known_environments() -> None:
+def test_env_capabilities_cover_the_four_known_environments() -> None:
     assert ENV_CAPABILITIES["complex"] == frozenset({"protein", "ligand", "water"})
     assert ENV_CAPABILITIES["binder"] == frozenset({"ligand", "water"})
     assert ENV_CAPABILITIES["target"] == frozenset({"protein", "water"})
+    assert ENV_CAPABILITIES["vacuum"] == frozenset({"ligand"})
 
 
 def test_missing_capabilities_reports_the_gap() -> None:

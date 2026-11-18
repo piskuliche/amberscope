@@ -46,7 +46,7 @@ except ImportError:
     prolif = None  # type: ignore[assignment]
 
 from amberstudio.artifacts import ArtifactContainer, BaseTopologyFile, BaseTrajectoryFile
-from amberstudio.primitives import dirpath_t, filepath_t
+from amberstudio.primitives import ResourceRequest, dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 from amberstudio.worknodes.analysis.common import labeled_output_path, validate_analysis_label
 
@@ -143,10 +143,12 @@ class ProteinLigandContacts(BaseSingleWorkNode):
     step : int, default ``1``
         Frame stride.  Must be ``>= 1``.
     n_jobs : int, optional
-        ProLIF worker processes.  Defaults to the node's ``min_cores``.  Passing
-        both ``n_jobs`` and a *different* ``min_cores`` is an error rather than a
-        silent choice: the scheduler allocates against ``min_cores``, so the two
-        disagreeing means the node either over-subscribes or wastes a core.
+        ProLIF worker processes.  Defaults to ``compute.cores``.  Given without
+        ``compute``, the node requests ``ResourceRequest(cores=n_jobs)``.  Passing
+        both ``n_jobs`` and a ``compute`` with a *different* ``cores`` is an error
+        rather than a silent choice: the scheduler allocates against
+        ``compute.cores``, so the two disagreeing means the node either
+        over-subscribes or wastes a core.
     parallel_strategy : ``"chunk"`` or ``"queue"``, optional
         ProLIF's parallelisation strategy.  ``None`` leaves ProLIF's default.
     write_lignetwork_html : bool, default ``True``
@@ -181,7 +183,7 @@ class ProteinLigandContacts(BaseSingleWorkNode):
         ``_run``, so a misconfigured environment fails at DAG-build time.
     ValueError
         If ``step < 1``, ``n_jobs < 1``, ``n_jobs`` conflicts with an explicit
-        ``min_cores``, ``parallel_strategy`` is not one of ``None``/``"chunk"``/
+        ``compute.cores``, ``parallel_strategy`` is not one of ``None``/``"chunk"``/
         ``"queue"``, ``lignetwork_kind`` is not ``"aggregate"``/``"frame"``,
         ``lignetwork_frame < 0``, ``lignetwork_threshold`` is outside ``[0, 1]``,
         or ``lignetwork_fontsize < 1``.  Also at run time if either selection
@@ -200,12 +202,13 @@ class ProteinLigandContacts(BaseSingleWorkNode):
     --------
     Built directly, for a hand-wired flow:
 
+    >>> from amberstudio.primitives import ResourceRequest
     >>> from amberscope.worknodes import ProteinLigandContacts
     >>> node = ProteinLigandContacts(  # doctest: +SKIP
     ...     "contacts_t0",
     ...     ligand_selection="resname LIG",
     ...     protein_selection="protein",
-    ...     min_cores=4,
+    ...     compute=ResourceRequest(cores=4),
     ... )
 
     Far more usually, through the injector -- ``AnalysisSpec.contacts()`` builds
@@ -217,9 +220,9 @@ class ProteinLigandContacts(BaseSingleWorkNode):
     3
     >>> result = inject_analysis(flow, spec, states=("last",))  # doctest: +SKIP
 
-    Note it needs four cores by default (``min_cores=4``, from
-    ``AnalysisSpec.contacts_min_cores``); a scheduler budget below that cannot
-    place it at all.
+    Note the injector asks for four cores by default
+    (``compute=ResourceRequest(cores=4)``, from ``AnalysisSpec.contacts_cores``); a
+    scheduler with fewer ``max_cores`` refuses it at launch.
     """
 
     def __init__(
@@ -246,7 +249,7 @@ class ProteinLigandContacts(BaseSingleWorkNode):
         analysis_label: Optional[str] = None,
         **kwargs,
     ) -> None:
-        requested_min_cores = kwargs.get("min_cores", 1)
+        requested_compute: Optional[ResourceRequest] = kwargs.get("compute")
         super().__init__(wnid=wnid, *args, **kwargs)
         node_logger = self.node_logger or logging.getLogger(__name__)
         if prolif is None:
@@ -264,10 +267,10 @@ class ProteinLigandContacts(BaseSingleWorkNode):
             err_msg = f"n_jobs must be >= 1 or None. Got: {n_jobs}"
             node_logger.error(err_msg)
             raise ValueError(err_msg)
-        if n_jobs is not None and "min_cores" in kwargs and n_jobs != requested_min_cores:
+        if n_jobs is not None and requested_compute is not None and n_jobs != requested_compute.cores:
             err_msg = (
                 "ProteinLigandContacts received conflicting CPU settings: "
-                f"min_cores={requested_min_cores} and n_jobs={n_jobs}. Set one or make them equal."
+                f"compute.cores={requested_compute.cores} and n_jobs={n_jobs}. Set one or make them equal."
             )
             node_logger.error(err_msg)
             raise ValueError(err_msg)
@@ -299,8 +302,10 @@ class ProteinLigandContacts(BaseSingleWorkNode):
         self.start = start
         self.stop = stop
         self.step = step
-        self.n_jobs = self.min_cores if n_jobs is None else n_jobs  # type: ignore[has-type]
-        self.min_cores = self.n_jobs
+        # One ProLIF worker per scheduler core: `n_jobs` and `compute.cores` are kept equal.
+        self.n_jobs = self.compute.cores if n_jobs is None else n_jobs
+        if self.compute.cores != self.n_jobs:
+            self.compute = ResourceRequest(cores=self.n_jobs, gpus=self.compute.gpus)
         self.parallel_strategy = parallel_strategy
         self.write_lignetwork_html = write_lignetwork_html
         self.lignetwork_kind = lignetwork_kind

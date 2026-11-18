@@ -44,8 +44,12 @@ physically contains via ``amberscope.injection.selectors.ENV_CAPABILITIES``.  No
 that the target's environment cannot satisfy are never created -- a protein RMSD on a
 ligand-in-water ``binder`` leg would only fail with ``Protein selection matched 0
 atoms``.  Analysis is a diagnostic side branch, so created nodes also default to
-``fails_system=False``: a failing analysis node must never abort the free-energy run
-it is observing.
+``fails_system=False``: a failing analysis node does not poison its system, so every
+free-energy node downstream of it still runs.  It is **not** silent, though: the
+scheduler keeps it ``FAILED`` and ``BaseScheduler.launch`` ends with a
+:class:`~amberstudio.primitives.PipelineRunError` listing it once the whole DAG has
+run.  A caller that wants the free-energy result despite a broken diagnostic catches
+that error and reads ``scheduler.failures``.
 """
 
 from __future__ import annotations
@@ -337,10 +341,14 @@ def inject_analysis(
     fails_system : bool, default False
         Value assigned to ``node.fails_system`` on **every** created node -- slices,
         analysis nodes, terminals, collector, reporter, and the S3 uploader.
-        Analysis is a diagnostic side branch: the default ``False`` keeps a failed
-        analysis node out of the scheduler's ``failed_systems`` set, so it cannot
-        abort the free-energy run it is only observing.  Pass ``True`` to restore
-        the amberstudio default of a failing node poisoning its system.
+        Analysis is a diagnostic side branch: with the default ``False`` a failed
+        analysis node does not poison its system in the scheduler's
+        ``FailureLedger`` (``scheduler.failures``), so the free-energy nodes it
+        observes still run.  The failure is still recorded -- the node stays
+        ``FAILED`` and ``launch`` ends with
+        :class:`~amberstudio.primitives.PipelineRunError` after the DAG finishes.
+        Pass ``True`` to restore the amberstudio default of a failing node
+        poisoning its system.
     s3_analysis_url : str, optional
         When given, one
         :class:`~amberscope.worknodes.s3analysis.ScopeS3AnalysisBackup` funnel is

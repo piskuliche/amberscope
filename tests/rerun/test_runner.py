@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
+
+from amberstudio.primitives import PipelineRunError
+from amberstudio.worknodes import WorkNodeStatus
 
 from amberscope.injection.inject import dual_topology_ligands
 from amberscope.injection.spec import AnalysisSpec, LigandTarget
@@ -86,6 +90,12 @@ class _FakePipeline:
 
     def launch(self) -> None:
         self.launched = True
+        # Runs nothing, but ends the way a clean launch does: every node COMPLETED.
+        for node in self.get_node_map().values():
+            node.status = WorkNodeStatus.COMPLETED
+
+    def get_node_map(self) -> dict[str, Any]:
+        return {node.id: node for flow in self.appended for node in flow.dag.nodes}
 
 
 @pytest.fixture
@@ -1398,6 +1408,125 @@ def test_a_fail_fast_unit_keeps_everything_for_the_operator_debugging_it(
     with pytest.raises(RuntimeError, match="exploded"):
         runner.analyze()
     assert (tmp_path / "stage" / GROUP_NAME / TRIALS_DIRNAME).is_dir()
+
+
+class _FailedNodePipeline(_FakePipeline):
+    """A launch that ends the way amberstudio's does when a worknode failed.
+
+    ``BaseScheduler.launch`` runs the whole DAG, keeps the failed node ``FAILED`` and
+    then raises ``PipelineRunError``; ``scheduler.failures`` is the ``FailureLedger``.
+    ``failed_ids`` names the nodes to fail; ``uploader_status`` is what the S3 uploader
+    ends with.
+    """
+
+    failed_ids: tuple[str, ...] = ()
+    uploader_status: WorkNodeStatus = WorkNodeStatus.COMPLETED
+
+    def launch(self) -> None:
+        super().launch()
+        (flow,) = self.appended
+        failures = []
+        for node in self.get_node_map().values():
+            if node.id in self.failed_ids:
+                node.status = WorkNodeStatus.FAILED
+                failures.append(_FakeNodeFailure(node.id))
+        if flow.s3_analysis_node is not None:
+            flow.s3_analysis_node.status = self.uploader_status
+        self.scheduler = SimpleNamespace(failures=SimpleNamespace(failures=failures))
+        raise PipelineRunError(f"Pipeline run failed: {len(failures)} worknodes failed")
+
+
+class _FakeNodeFailure:
+    def __init__(self, node_id: str) -> None:
+        self.node_id = node_id
+
+    def describe(self) -> str:
+        return f"{self.node_id} on system '{SYSNAME}': RuntimeError: boom"
+
+
+@pytest.fixture
+def failed_node_pipeline(monkeypatch: pytest.MonkeyPatch) -> type[_FailedNodePipeline]:
+    _FakePipeline.instances.clear()
+    monkeypatch.setattr(rr, "Pipeline", _FailedNodePipeline)
+    monkeypatch.setattr(_FailedNodePipeline, "failed_ids", ("scope_trial_collect",))
+    monkeypatch.setattr(_FailedNodePipeline, "uploader_status", WorkNodeStatus.COMPLETED)
+    return _FailedNodePipeline
+
+
+def test_a_failed_analysis_node_with_a_completed_uploader_is_a_partial_unit(
+    backup_root: Path, tmp_path: Path, failed_node_pipeline: type[_FailedNodePipeline]
+) -> None:
+    """d618ef05: ``launch`` raises ``PipelineRunError`` for a ``fails_system=False``
+    node too. The uploader still ran, so the unit is kept -- with the failure on it --
+    rather than thrown away with everything it did publish."""
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, keep_going=True)
+    (result,) = runner.analyze()
+
+    assert runner.failures == []
+    assert result.launched is True
+    assert result.uploader_completed is True
+    assert result.node_failures == [f"scope_trial_collect on system '{SYSNAME}': RuntimeError: boom"]
+    # Nothing was published by the fake, so the listing still keeps the output.
+    assert result.published_verified is False
+    assert result.cwd.is_dir()
+
+
+def test_a_failed_uploader_fails_the_unit(
+    backup_root: Path,
+    tmp_path: Path,
+    failed_node_pipeline: type[_FailedNodePipeline],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_FailedNodePipeline, "uploader_status", WorkNodeStatus.CANCELLED)
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, keep_going=True)
+    assert runner.analyze() == []
+    (failure,) = runner.failures
+    assert failure.unit == GROUP_NAME
+    assert failure.error.startswith("PipelineRunError")
+    assert (tmp_path / "stage" / GROUP_NAME).is_dir()
+
+
+def test_a_failed_uploader_re_raises_when_failing_fast(
+    backup_root: Path,
+    tmp_path: Path,
+    failed_node_pipeline: type[_FailedNodePipeline],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_FailedNodePipeline, "uploader_status", WorkNodeStatus.FAILED)
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, keep_going=False)
+    with pytest.raises(PipelineRunError):
+        runner.analyze()
+
+
+def test_a_unit_without_an_uploader_keeps_its_partial_result(
+    backup_root: Path, tmp_path: Path, failed_node_pipeline: type[_FailedNodePipeline]
+) -> None:
+    """No ``s3_analysis_url``: the output stays local whatever happens, so a failed
+    node is reported on the result rather than discarding the rest."""
+    runner = _runner(backup_root, tmp_path, keep_going=False)
+    (result,) = runner.analyze()
+    assert result.uploader_completed is False
+    assert len(result.node_failures) == 1
+    assert result.cwd.is_dir()
+
+
+def test_the_reap_needs_a_completed_uploader_even_when_the_listing_is_complete(
+    backup_root: Path, tmp_path: Path, fake_pipeline: type[_FakePipeline], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The listing alone is a presence check; an uploader that did not complete
+    cannot vouch for what is there."""
+    probe = _runner(backup_root, tmp_path / "probe", s3_analysis_url=ANALYSIS_URL, keep_local=True)
+    (expected,) = probe.analyze()
+    _publish(backup_root, expected)
+
+    runner = _runner(backup_root, tmp_path / "real", s3_analysis_url=ANALYSIS_URL, allow_overwrite=True)
+    monkeypatch.setattr(rr.S3BackupAnalysisRunner, "_uploader_completed", staticmethod(lambda pipeline, flow: False))
+    (result,) = runner.analyze()
+
+    assert result.published_verified is False
+    assert result.local_removed is False
+    assert result.cwd.is_dir()
+    assert not (result.cwd / TRIALS_DIRNAME).exists()
 
 
 def test_keep_local_reproduces_the_pre_reap_behaviour(
