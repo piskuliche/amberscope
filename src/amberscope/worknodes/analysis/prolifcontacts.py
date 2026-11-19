@@ -45,6 +45,7 @@ except ImportError:
     # module in the happy path.
     prolif = None  # type: ignore[assignment]
 
+import attrs
 from amberstudio.artifacts import ArtifactContainer, BaseTopologyFile, BaseTrajectoryFile
 from amberstudio.primitives import ResourceRequest, dirpath_t, filepath_t
 from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
@@ -305,7 +306,8 @@ class ProteinLigandContacts(BaseSingleWorkNode):
         # One ProLIF worker per scheduler core: `n_jobs` and `compute.cores` are kept equal.
         self.n_jobs = self.compute.cores if n_jobs is None else n_jobs
         if self.compute.cores != self.n_jobs:
-            self.compute = ResourceRequest(cores=self.n_jobs, gpus=self.compute.gpus)
+            # `evolve` keeps every other field of the request (and re-runs its validators).
+            self.compute = attrs.evolve(self.compute, cores=self.n_jobs)
         self.parallel_strategy = parallel_strategy
         self.write_lignetwork_html = write_lignetwork_html
         self.lignetwork_kind = lignetwork_kind

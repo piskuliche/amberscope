@@ -24,7 +24,8 @@ without touching this module:
     per-window replica-exchange reductions), the replica-exchange summary JSON and every manifest.
     Its size follows legs x trials x states x metrics, never frames.
 never
-    The rendered reports (HTML), PNG plots (the contact barcode is redrawn from the ProLIF table),
+    The rendered per-trial and REM reports (HTML; the ProLIF network HTML above is the one HTML
+    output that *is* embedded), PNG plots (the contact barcode is redrawn from the ProLIF table),
     PDB, and the two exchange-scaled replica-exchange tables no figure reads
     (``scope-rem-diffusion``, which alone is several MiB per trial, and ``scope-rem-walker-trajectory``).
 
