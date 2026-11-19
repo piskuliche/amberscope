@@ -34,11 +34,13 @@ same graph again, and one that stops attaching it loses the analysis nodes from 
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional, Union
 
 import networkx as nx
 
+from amberstudio.primitives import AttachmentError
 from amberstudio.grafts import BaseGraft, Duty, FacetMatches, Facets, FacetWant, GraphDraft
 from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.mdalchemical import LambdaMDRun
@@ -54,6 +56,8 @@ from amberscope.injection.spec import AnalysisSpec, LigandTarget
 from amberscope.worknodes.resultsh5payload import RESULTS_H5_DEFAULT_TIER
 
 __all__ = ("GraftScopeAnalysis", "GraftScopeCBFEAnalysis", "facet_production_trials")
+
+logger = logging.getLogger(__name__)
 
 
 class _DraftWriter:
@@ -82,18 +86,36 @@ class _DraftWriter:
 def facet_production_trials(production: Sequence[BaseWorkNode]) -> Callable[[nx.DiGraph], list[TargetNode]]:
     """A selector over the given facet-matched production nodes.
 
-    Membership comes from the facets; each target's environment, trial, stage and leg from
-    :func:`~amberscope.injection.selectors.select_lambda_nodes`, exactly as on the injector path.
-    Reweight replays (``reweight=True``) are dropped: they write no trajectory.
+    The targets are the facet-matched nodes that
+    :func:`~amberscope.injection.selectors.select_lambda_nodes` also recognises (it supplies each
+    target's environment, trial, stage and leg, exactly as on the injector path). Reweight replays
+    (``reweight=True``) are dropped: they write no trajectory. A facet-matched node the selector does
+    not recognise is logged at WARNING by id, and a selection left empty raises
+    :class:`~amberstudio.primitives.AttachmentError`, so the graft never attaches nothing silently.
     """
     wanted = {node.id for node in production}
+    replays = {node.id for node in production if getattr(node, "reweight", False)}
 
     def _select(dag: nx.DiGraph) -> list[TargetNode]:
-        return [
+        targets = [
             target
             for target in select_lambda_nodes(dag, base=LambdaMDRun)
-            if target.node.id in wanted and not getattr(target.node, "reweight", False)
+            if target.node.id in wanted and target.node.id not in replays
         ]
+        unrecognised = sorted(wanted - replays - {target.node.id for target in targets})
+        if unrecognised:
+            logger.warning(
+                "%d production node(s) carry duty=PRODUCTION but are not LambdaMDRun trials the "
+                "selector can parse; they get no analysis: %s",
+                len(unrecognised),
+                ", ".join(unrecognised),
+            )
+        if not targets:
+            raise AttachmentError(
+                f"None of the {len(wanted)} duty=PRODUCTION node(s) is an analysable trial "
+                f"({len(replays)} reweight replay(s)); nothing to attach the analysis to."
+            )
+        return targets
 
     return _select
 
@@ -105,10 +127,14 @@ class GraftScopeAnalysis(BaseGraft):
     facets select). After :meth:`BaseFlow.attach <amberstudio.flows.BaseFlow.attach>` returns,
     :attr:`result` holds the :class:`~amberscope.injection.InjectionResult`.
 
+    One instance attaches to one flow: :attr:`result` belongs to that flow, so attaching the same
+    instance again raises. Build a new graft per flow (and per launch).
+
     Raises
     ------
     AttachmentError
-        From ``attach``, when the flow labels no node ``duty=PRODUCTION`` (an unfaceted flow).
+        From ``attach``, when the flow labels no node ``duty=PRODUCTION`` (an unfaceted flow), when
+        none of those nodes is an analysable trial, or when this instance was already applied.
     """
 
     def __init__(
@@ -157,6 +183,12 @@ class GraftScopeAnalysis(BaseGraft):
         return facet_production_trials(production)
 
     def apply(self, matches: FacetMatches, draft: GraphDraft) -> None:
+        if self.result is not None:
+            raise AttachmentError(
+                f"This {type(self).__name__} was already applied to a flow; build a new one per flow."
+            )
+        # A `RESULTS_ARCHIVE` with no successor is not wired into the flow (nothing downstream reads
+        # it), so a payload edged into it would never reach `leaf`; the injector path skips it too.
         archives = [node for node in matches["archive"] if draft.base.out_degree(node) > 0]
         self.result = _inject(
             _DraftWriter(draft),

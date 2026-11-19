@@ -22,7 +22,7 @@ from amberstudio.flows import (  # noqa: E402
 )
 from amberstudio.primitives import AttachmentError  # noqa: E402
 
-from amberscope.grafts import GraftScopeAnalysis, GraftScopeCBFEAnalysis  # noqa: E402
+from amberscope.grafts import GraftScopeAnalysis, GraftScopeCBFEAnalysis, facet_production_trials  # noqa: E402
 from amberscope.injection import (  # noqa: E402
     AnalysisSpec,
     dual_topology_ligands,
@@ -136,3 +136,36 @@ def test_an_unfaceted_target_is_refused_and_left_untouched() -> None:
     with pytest.raises(AttachmentError):
         flow.attach(GraftScopeAnalysis(SPEC))
     assert set(flow.dag.edges) == edges
+
+
+def _abfe() -> FlowABFEProduction:
+    return FlowABFEProduction("abfe", heating_restraint_mask=":1", end_trial_complex=2, results_h5=True)
+
+
+def test_a_graft_instance_attaches_once() -> None:
+    graft = GraftScopeAnalysis(AnalysisSpec.rmsd())
+    _abfe().attach(graft)
+    second = _abfe()
+    n_nodes = second.dag.number_of_nodes()
+    with pytest.raises(AttachmentError, match="already applied"):
+        second.attach(graft)
+    assert second.dag.number_of_nodes() == n_nodes
+
+
+def test_a_production_node_the_selector_cannot_parse_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+    flow = _abfe()
+    production = flow.select(grafts.Facets(duty=grafts.Duty.PRODUCTION))
+    stray = next(n for n in flow.dag.nodes if n not in production and n is not flow.leaf and n is not flow.root)
+    stray.facets = grafts.Facets(duty=grafts.Duty.PRODUCTION)
+    with caplog.at_level("WARNING", logger="amberscope.grafts"):
+        graft = GraftScopeAnalysis(AnalysisSpec.rmsd())
+        flow.attach(graft)
+    assert graft.result is not None and graft.result.targets
+    assert any(stray.id in record.getMessage() for record in caplog.records)
+
+
+def test_an_empty_selection_is_refused() -> None:
+    flow = _abfe()
+    production = flow.select(grafts.Facets(duty=grafts.Duty.PRODUCTION))
+    with pytest.raises(AttachmentError, match="analysable trial"):
+        facet_production_trials([n for n in flow.dag.nodes if n not in production][:1])(flow.dag)

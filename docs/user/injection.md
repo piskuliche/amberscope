@@ -538,6 +538,11 @@ builds the same nodes as `inject_analysis()` on the same flow. What differs:
 - **Attach the graft on every launch.** A graft changes the flow's graph when the script builds
   it. A resumed pipeline rebuilds its flows from the script, so a script that stops calling
   `flow.attach(graft)` silently loses the analysis nodes on resume.
+- **One graft per flow.** `graft.result` belongs to the flow it was attached to; attaching the same
+  instance to a second flow raises `AttachmentError`. Build a new graft for each flow.
+- **A production node the selector cannot parse is reported.** A node labelled `duty=PRODUCTION`
+  that is not a `LambdaMDRun` trial the selector recognises gets no analysis and is named in a
+  WARNING; if no labelled node is left, `attach` raises `AttachmentError`.
 
 ## Selectors
 
