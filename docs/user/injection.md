@@ -511,6 +511,39 @@ root = extract_results_h5("resultsh5_abfe.h5", "restored/")
 All three raise `KeyError` for an archive without the group (it predates embedding, or was built
 with `results_h5="off"`). The file name above is illustrative; use the archive your flow wrote.
 
+## The grafts version (amberstudio grafts line only)
+
+On an amberstudio that has `amberstudio.grafts` with the `Duty.RESULTS_ARCHIVE` facet, the same
+analysis can be attached as a **graft** instead of injected. `amberscope.grafts` is not imported by
+`import amberscope`; importing it on an amberstudio without grafts raises `ImportError`, and
+`inject_analysis()` keeps working there unchanged.
+
+```python
+from amberscope.grafts import GraftScopeAnalysis
+
+flow = FlowABFEProduction("abfe", ..., results_h5=True)
+graft = GraftScopeAnalysis()      # same keywords as inject_analysis(), except select=
+flow.attach(graft)                # before pipeline.append_flow(flow)
+graft.result                      # the InjectionResult
+```
+
+Use `GraftScopeCBFEAnalysis` for CBFE (the counterpart of `inject_cbfe_analysis()`). The graft
+builds the same nodes as `inject_analysis()` on the same flow. What differs:
+
+- **Targets come from facets**: the nodes the flow labels `duty=PRODUCTION`. A flow that labels none
+  is refused: `flow.attach()` raises `AttachmentError` and the flow is left untouched.
+- **Nothing is linked to `leaf`.** The terminals, collector and reporter still run, but as side
+  branches; the only path from the analysis to `leaf` is payload -> archive -> leaf. Without
+  `results_h5=True` on the flow, the outputs stay in the work directories (and S3, if asked).
+- **Attach the graft on every launch.** A graft changes the flow's graph when the script builds
+  it. A resumed pipeline rebuilds its flows from the script, so a script that stops calling
+  `flow.attach(graft)` silently loses the analysis nodes on resume.
+- **One graft per flow.** `graft.result` belongs to the flow it was attached to; attaching the same
+  instance to a second flow raises `AttachmentError`. Build a new graft for each flow.
+- **A production node the selector cannot parse is reported.** A node labelled `duty=PRODUCTION`
+  that is not a `LambdaMDRun` trial the selector recognises gets no analysis and is named in a
+  WARNING; if no labelled node is left, `attach` raises `AttachmentError`.
+
 ## Selectors
 
 A `Selector` is any callable that takes a `nx.DiGraph` and returns a `list[TargetNode]`.
