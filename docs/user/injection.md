@@ -117,6 +117,9 @@ result = inject_analysis(
 **link_trajectory** : `"auto"` | `"always"` | `"never"`, default `"auto"`
 - Forwarded to every created `ScopeStateSlice`. `"auto"` symlinks the sliced trajectory on local runs and copies it whenever the node has a `remote_server`; `"always"` always symlinks; `"never"` always copies. See `worknodes` in the **Dev Guide** for the hazards.
 
+**results_h5** : `"trajectory"` | `"summary"` | `"off"`, default `"trajectory"`
+- Embed the analysis outputs in the flow's results archive (`ResultsH5Archive`, built by flows with `results_h5=True`). See *Embedding results in the results archive* below. A flow without an archive gets nothing embedded, whatever this says.
+
 ### Return value: InjectionResult
 
 ```python
@@ -127,7 +130,10 @@ class InjectionResult:
     analysis_nodes: list[BaseWorkNode]
     collector: Optional[ScopeTrialCollector]
     reporter: Optional[ScopeTrialReport]
+    s3_analysis_node: Optional[ScopeS3AnalysisBackup]
+    payloads: list[ScopeResultsH5Payload]   # one per results archive fed; empty without one
     provenance: dict[str, dict[str, Any]]
+    skipped: list[tuple[str, str, frozenset[str]]]
     
     @property
     def created_nodes(self) -> list[BaseWorkNode]:
@@ -453,6 +459,58 @@ unambiguous, so it is sufficient — but it is worth knowing when reading a CSV 
 
 `inject_analysis()` asserts that the flow remains acyclic after injection. If this assertion fails, your selector or state configuration is invalid.
 
+## Embedding results in the results archive
+
+amberstudio production flows built with `results_h5=True` write one `.h5` results archive per edge.
+By default `inject_analysis()` also puts the analysis outputs into that archive, under
+`/attachments/amberscope/`, so the archive alone is enough to redraw every analysis figure (it is
+what affinity-rxiv's Trajectory tab reads). No extra call is needed:
+
+```python
+flow = FlowABFEProduction("abfe", heating_restraint_mask=":1", results_h5=True)
+result = inject_analysis(flow, AnalysisSpec.default())                       # tier "trajectory"
+result = inject_analysis(flow, AnalysisSpec.default(), results_h5="summary") # smaller
+```
+
+For every archive that feeds a downstream node, one `ScopeResultsH5Payload` node is added, fed by
+the analysis nodes whose trials sit upstream of that archive, and edged into it. In a pipeline of
+several flows each flow's archive receives only its own trials. Like every injected node, the
+payload has `fails_system=False`; it never fails for lack of inputs and simply embeds what the
+surviving analysis nodes produced.
+
+**Tiers.** Which outputs go in is decided from the output contract, not a hand-kept list:
+
+| `results_h5=` | Embeds | Grows with |
+|---|---|---|
+| `"trajectory"` (default) | everything in `"summary"`, plus the per-frame RMSD series, H-bond and bridge event tables, torsion angles, the long trial summary, the ProLIF contact table, the replica-exchange tables, the torsion depictions and the ProLIF network HTML | frames x trials |
+| `"summary"` | per-trial reductions: trial statistics, block summaries, RMSF, contact frequencies, the per-window replica-exchange reductions, the REM summary JSON, every manifest | legs x trials x states x metrics |
+| `"off"` | nothing; no payload node is created | -- |
+
+**Never embedded**, at any tier: the rendered HTML reports, PNGs (the contact barcode is redrawn
+from the ProLIF table), PDBs, and the two exchange-scaled replica-exchange tables
+(`scope-rem-diffusion`, `scope-rem-walker-trajectory`). Trajectories never reach the payload.
+
+Files of one kind are consolidated into one member (CSVs gain two leading columns, `source_node`
+and `source_file`), and a file byte-identical to one already stored is stored once. amberstudio
+caps each namespace at 32 MiB after compression and, if that is ever exceeded, drops the largest
+members and lists them in the group's `omitted` attribute. On a real one-trial ABFE (100 frames
+per window) the default tier was about 490 KiB in the file and `"summary"` about 75 KiB. The full
+rules are rule 11 of the analysis output contract (see the **Dev Guide**).
+
+**Reading it back** needs no work directory:
+
+```python
+from amberscope.analysis import extract_results_h5, read_results_h5, results_h5_attrs
+
+members = read_results_h5("resultsh5_abfe.h5")   # {member: DataFrame or parsed JSON}
+attrs = results_h5_attrs("resultsh5_abfe.h5")    # tier, versions, omitted, ...
+root = extract_results_h5("resultsh5_abfe.h5", "restored/")
+# restored/<source_node>/<source_file>, so analysis.load / analysis.plot work as on a work dir
+```
+
+All three raise `KeyError` for an archive without the group (it predates embedding, or was built
+with `results_h5="off"`). The file name above is illustrative; use the archive your flow wrote.
+
 ## Selectors
 
 A `Selector` is any callable that takes a `nx.DiGraph` and returns a `list[TargetNode]`.
@@ -462,6 +520,8 @@ A `Selector` is any callable that takes a `nx.DiGraph` and returns a `list[Targe
 **`production_trials`**
 - Selects all `LambdaMDRun` nodes matching the `t{n}_{env}_{flow}` pattern (the standard production trial wnid schema).
 - Distinguishes production runs from heat/equilibration stages by testing the live `node.trial`, `node.stage`, `node.reverse` attributes.
+- Recognises the `complex`, `binder`, `binder_src`, `binder_dst`, `target` and `vacuum` legs. `vacuum` is the gas-phase leg of ASFE/RSFE (`vacuum_leg="md"` or `"both"`); it contains only the ligand, so protein and water analyses are gated off it. It has not yet been checked against real gas-phase trajectories.
+- Never selects a `pmemd --reweight` replay (`LambdaMDRun(reweight=True)`): it writes no trajectory of its own.
 
 **`select_md_nodes(include=None, exclude=None)`**
 - Selects all `MDRun` nodes.

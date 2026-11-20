@@ -53,9 +53,9 @@ logger = logging.getLogger("amberscope.cli.rerun")
 #: ``None`` here and takes the runner's value in :func:`main`. That trick does not
 #: work for this flag: ``None`` is a legitimate-looking core count and would have to
 #: be special-cased at every read. Deriving both ends from
-#: ``AnalysisSpec.contacts_min_cores`` is what keeps them from drifting;
+#: ``AnalysisSpec.contacts_cores`` is what keeps them from drifting;
 #: ``test_the_max_cores_default_can_schedule_the_default_analysis`` is the trip wire.
-DEFAULT_MAX_CORES: int = AnalysisSpec.contacts_min_cores
+DEFAULT_MAX_CORES: int = AnalysisSpec.contacts_cores
 
 #: ``--analysis`` values, mapped onto :class:`AnalysisSpec` presets.  Composed with
 #: ``|`` when given more than once, exactly as a library caller would.
@@ -525,9 +525,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_CORES,
         help=(
             f"Scheduler cores (default: {DEFAULT_MAX_CORES}). Must be at least "
-            "AnalysisSpec.contacts_min_cores, or the ProLIF contacts node -- which `--analysis "
-            "default` includes on every complex leg -- can never be scheduled and the whole unit "
-            "dies with 'Not enough resources'."
+            "AnalysisSpec.contacts_cores, or the ProLIF contacts node -- which `--analysis "
+            "default` includes on every complex leg with compute=ResourceRequest(cores=4) -- can "
+            "never be scheduled and the scheduler refuses the whole unit."
         ),
     )
     execution.add_argument(
@@ -686,6 +686,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if result.skipped_trials:
             print(f"  skipped trials: {result.skipped_trials}", file=sys.stderr)
+        if result.node_failures:
+            print(f"  partial: {len(result.node_failures)} worknode failure(s):", file=sys.stderr)
+            for line in result.node_failures:
+                print(f"    - {line}", file=sys.stderr)
 
     # A keep-going sweep does not raise, so the failures are the only thing standing
     # between "23 of 24 edges published" and an exit code that says everything is fine.
@@ -694,6 +698,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"scopererun: {len(runner.failures)} of {total} group/partition unit(s) failed:", file=sys.stderr)
         for failure in runner.failures:
             print(f"  - {failure.unit}: {failure.error}", file=sys.stderr)
+        return 1
+    # A partial unit published what it could, but an analysis node failed: not a clean run.
+    partial = [result.unit_key for result in results if result.node_failures]
+    if partial:
+        print(
+            f"scopererun: {len(partial)} unit(s) published a partial analysis: {', '.join(partial)}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

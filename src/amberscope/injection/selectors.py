@@ -48,8 +48,9 @@ __all__ = (
     "exchange_trials",
 )
 
-#: Environments emitted by ``FlowABFEProduction`` / ``FlowRBFEOptProduction``.
-KNOWN_ENVIRONMENTS: tuple[str, ...] = ("complex", "binder", "target")
+#: Environments emitted by the production flows: ``complex``/``binder``/``target``
+#: (ABFE, RBFE, CBFE) and ``vacuum`` (the gas-phase leg of ASFE / RSFE).
+KNOWN_ENVIRONMENTS: tuple[str, ...] = ("complex", "binder", "target", "vacuum")
 
 #: What each production environment physically contains.
 #:
@@ -65,6 +66,8 @@ ENV_CAPABILITIES: Mapping[str, frozenset[str]] = MappingProxyType(
         "complex": frozenset({"protein", "ligand", "water"}),
         "binder": frozenset({"ligand", "water"}),
         "target": frozenset({"protein", "water"}),
+        # The ligand alone, in the gas phase.
+        "vacuum": frozenset({"ligand"}),
     }
 )
 
@@ -83,6 +86,12 @@ ENV_CAPABILITIES: Mapping[str, frozenset[str]] = MappingProxyType(
 #: Python's ``|`` is first-match: with ``binder`` ahead of ``binder_src`` this would
 #: match the prefix of ``t1_binder_src_cbfeproduction`` and hand back leg
 #: ``"binder"`` plus the corrupted flow name ``"src_cbfeproduction"``.
+#:
+#: Checked against amberstudio dev (b980d407): the production trials of ABFE, RBFE and
+#: CBFE (both schedules), ASFE/RSFE (``t{n}_binder_*`` and, under ``vacuum_leg="md"``/
+#: ``"both"``, ``t{n}_vacuum_*``) all match; the ``opt_*``/``optshift*`` schedule
+#: burn-ins, ``vacuumreweight_t{n}_*`` / ``complexreweight_t{n}_*`` replays and the
+#: co-ion ``chg{n}_*`` charge stage do not.
 TRIAL_WNID_RE = re.compile(rf"^t(?P<trial>\d+)_(?P<leg>{'|'.join(KNOWN_LEGS)})_(?P<flow>.+)$")
 
 
@@ -99,7 +108,8 @@ class TargetNode:
         ``"lambda"`` nodes emit lambda-keyed collections and require a
         :class:`~amberscope.worknodes.stateslice.ScopeStateSlice` in between.
     env : str or None
-        ``"complex"``, ``"binder"`` or ``"target"`` when it could be determined.
+        ``"complex"``, ``"binder"``, ``"target"`` or ``"vacuum"`` when it could be
+        determined.
         What the target physically *contains*, and therefore what gates the
         factories.  Both CBFE binder legs collapse to ``"binder"``.
     trial : int or None
@@ -361,12 +371,18 @@ def production_trials(
     separates production from equilibration.  ``trial``/``stage``/``reverse`` are
     still read off the instance.
 
+    A ``LambdaMDRun`` built with ``reweight=True`` is a ``pmemd --reweight`` replay of
+    another trial's frames (ASFE/RSFE ``vacuum_leg="reweight"``/``"both"``,
+    ``FlowDerivedSolvation``), not sampling: it writes no trajectory of its own, so it
+    is never a production target, whatever its id.
+
     Parameters
     ----------
     dag : nx.DiGraph
         Flow or pipeline graph.
     env : str, optional
-        Keep only this environment (``"complex"``, ``"binder"``, ``"target"``).
+        Keep only this environment (``"complex"``, ``"binder"``, ``"target"``,
+        ``"vacuum"``).
     stage : str, optional
         Keep only nodes whose ``stage`` attribute equals this value.
 
@@ -385,7 +401,7 @@ def production_trials(
     targets = [
         target
         for target in select_lambda_nodes(dag, base=LambdaMDRun)
-        if TRIAL_WNID_RE.match(target.node.id) is not None
+        if TRIAL_WNID_RE.match(target.node.id) is not None and not getattr(target.node, "reweight", False)
     ]
     if env is not None:
         targets = [target for target in targets if target.env == env]

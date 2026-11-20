@@ -87,10 +87,10 @@ class Watpocket(BaseSingleWorkNode):
         Give this or ``resnums``.
     draw : ``"pdb"``, ``"py"`` or ``"none"``, default ``"none"``
         Whether watpocket should also emit a drawable representation of the pocket.
-    min_cores : int, default ``1``
-        Cores the scheduler must allocate.  Must be ``>= 1``.
     *args, **kwargs
-        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.
+        Forwarded to :class:`~amberstudio.worknodes.BaseSingleWorkNode`.  Pass
+        ``compute=ResourceRequest(cores=n)`` to run watpocket's trajectory mode on
+        ``n`` threads; the scheduler allocates the same ``n`` cores.
 
     Raises
     ------
@@ -99,7 +99,7 @@ class Watpocket(BaseSingleWorkNode):
         install ``amberscope[watpocket]``.  Raised from ``__init__``, never from
         ``_run``.
     ValueError
-        If ``min_cores < 1``, or if neither ``resnums`` nor ``selection`` is given.
+        If neither ``resnums`` nor ``selection`` is given.
 
     Notes
     -----
@@ -138,7 +138,6 @@ class Watpocket(BaseSingleWorkNode):
         resnums: Optional[list[str]] = None,
         selection: Optional[str] = None,
         draw: Literal["pdb", "py", "none"] = "none",
-        min_cores: int = 1,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -151,10 +150,6 @@ class Watpocket(BaseSingleWorkNode):
             err_msg = "watpocket is not installed. Cannot use this worknode."
             node_logger.error(err_msg)
             raise ImportError(err_msg)
-        if min_cores < 1:
-            err_msg = f"min_cores must be >= 1. Got: {min_cores}"
-            node_logger.error(err_msg)
-            raise ValueError(err_msg)
         if resnums is None and selection is None:
             err_msg = "Watpocket requires either explicit resnums or a residue selection."
             node_logger.error(err_msg)
@@ -163,7 +158,6 @@ class Watpocket(BaseSingleWorkNode):
         self.resnums = resnums
         self.selection = selection
         self.draw = draw
-        self.min_cores = min_cores
 
     def _run(
         self,
@@ -219,12 +213,12 @@ class Watpocket(BaseSingleWorkNode):
                 selectors,
                 str(csv_out),
                 str(draw_out) if draw_out is not None else None,
-                self.min_cores,
+                self.compute.cores,
             )
             self.node_logger.info(
                 f"Watpocket trajectory mode: processed={summary.frames_processed}, "
                 f"successful={summary.frames_successful}, skipped={summary.frames_skipped}, "
-                f"threads={self.min_cores}"
+                f"threads={self.compute.cores}"
             )
             if summary.has_skipped_frames:
                 self.node_logger.warning(

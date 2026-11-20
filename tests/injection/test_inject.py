@@ -976,3 +976,26 @@ def test_dual_topology_results_h5_does_not_change_the_injected_graph() -> None:
         inject_dual_topology_analysis,
         "rbfe",
     )
+
+
+# ------------------------------------------------------------------ ASFE vacuum leg
+
+
+def test_asfe_vacuum_trials_get_ligand_only_analyses() -> None:
+    """The gas-phase ``vacuum`` leg holds the ligand alone: nothing protein- or
+    water-dependent is built on it, and its replay nodes get nothing at all."""
+    from amberstudio.flows import FlowASFEProduction
+
+    flow = FlowASFEProduction(
+        name="asfe",
+        vacuum_leg="both",
+        start_trial_binder=1,
+        end_trial_binder=1,
+        start_trial_vacuum=1,
+        end_trial_vacuum=1,
+        **ABFE_KWARGS,
+    )
+    result = inject_analysis(flow, AnalysisSpec.default(), states=("last",))
+    vacuum_ids = sorted(n.id for n in result.created_nodes if "_vacuum_" in n.id)
+    assert vacuum_ids == ["scope_ligand_rmsd_t1_vacuum_asfe_last", "scope_slice_t1_vacuum_asfe_last"]
+    assert not [n.id for n in result.created_nodes if "reweight" in n.id]

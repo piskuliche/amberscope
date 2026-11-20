@@ -124,13 +124,13 @@ scopererun s3://bucket/backup/jmc28-a1b2c3d4-2024-08-11 \
 #### Execution
 
 - `--max-cores N` (default `4`)
-  - Scheduler cores. **Do not lower this below `AnalysisSpec.contacts_min_cores` (4).** The ProLIF
-    contacts node that `--analysis default` puts on every *complex* leg declares `min_cores=4`, and
-    the scheduler allocates `max_cores // node.min_cores` workers — so `--max-cores 1` gives it zero
-    and kills the whole unit with:
+  - Scheduler cores. **Do not lower this below `AnalysisSpec.contacts_cores` (4).** The ProLIF
+    contacts node that `--analysis default` puts on every *complex* leg declares
+    `compute=ResourceRequest(cores=4)`, and the scheduler refuses a request that can never fit its
+    `max_cores` — so `--max-cores 1` kills the whole unit with an error ending in:
 
     ```
-    Not enough resources to run <node>, asking for 0 GPUs and 4 CPUs. Available GPUs: 0 and CPUS: 1.
+    Lower the node's `compute` request or give the scheduler more max_cores/max_gpus.
     ```
 
     The GPU half of that message is a red herring: it asks for 0 and gets 0. Only the CPU half fails.
@@ -429,17 +429,27 @@ The staged tree has two halves, and they are treated differently:
 | `__trials__/` (everything downloaded) | **always** | A verbatim copy of the source backup. Re-derivable by re-running, so there is never a reason to keep it. |
 | Everything else (the analysis output) | only once **verified** in S3 | Removing an unpublished result would destroy the only copy of it. |
 
-"Verified" means the destination prefix was listed and every uploading node's directory was found
-there. That check is not optional bookkeeping: `Pipeline.launch` returns cleanly from a run whose
-uploader failed (the scheduler overwrites a node's `FAILED` status with `COMPLETED`, and
-`fails_system` is off here), so the listing is the only thing that can tell the difference.
+"Verified" means two things: the unit's S3 analysis uploader ended `COMPLETED`, and the
+destination prefix was listed and every uploading node's directory was found there. The listing is
+not optional bookkeeping: `fails_system` is off for every analysis node, so one that fails does not
+stop the uploader, which then completes without that node's directory.
+
+When any node fails, `Pipeline.launch` raises `PipelineRunError` after the whole DAG has run.
+`scopererun` catches it and reads the scheduler's failure ledger:
+
+- the uploader **completed**, or there is none (no `--s3-analysis-url`) — the unit produced a
+  *partial* analysis. It is reported with a `partial:` block listing each failed node, and
+  `scopererun` exits `1`;
+- the uploader **failed or was cancelled** — the unit failed, exactly as if it had raised anything
+  else.
 
 So the analysis output is **kept** when:
 
 - no `--s3-analysis-url` was given — nothing was published, so `--out` holds the only copy;
 - a node's directory was missing at the destination — an `ERROR` names exactly which ones, and the
   tree is the evidence;
-- the unit failed — under `--keep-going` its downloads still go, but its output and logs stay;
+- the uploader did not complete, or the unit failed — under `--keep-going` its downloads still go,
+  but its output and logs stay;
 - `--fail-fast` re-raised — nothing is reaped at all, because you are debugging that unit;
 - `--keep-local` was passed.
 

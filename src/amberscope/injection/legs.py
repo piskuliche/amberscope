@@ -55,7 +55,11 @@ __all__ = (
 #: so a ``binder`` alternative placed before ``binder_src`` would match the prefix
 #: of ``t1_binder_src_cbfeproduction`` and silently hand back the wrong leg -- and a
 #: corrupted flow name (``"src_cbfeproduction"``) with it.
-KNOWN_LEGS: tuple[str, ...] = ("binder_src", "binder_dst", "complex", "binder", "target")
+#:
+#: ``vacuum`` is the gas-phase production leg of ``FlowASFEProduction`` /
+#: ``FlowRSFEProduction`` (``t{trial}_vacuum_{name}``, built by ``vacuum_leg="md"`` or
+#: ``"both"``).
+KNOWN_LEGS: tuple[str, ...] = ("binder_src", "binder_dst", "complex", "vacuum", "binder", "target")
 
 #: Legs that hold exactly **one** ligand even on a dual-topology edge.
 #:
@@ -65,13 +69,14 @@ KNOWN_LEGS: tuple[str, ...] = ("binder_src", "binder_dst", "complex", "binder", 
 #: both of its legs are dual-topology -- so it never appears here.
 SINGLE_LIGAND_LEGS = frozenset({"binder_src", "binder_dst"})
 
-#: Leg -> injection environment.  Three legs, two environments.
+#: Leg -> injection environment.  Six legs, four environments.
 ENV_BY_LEG: dict[str, str] = {
     "complex": "complex",
     "binder": "binder",
     "binder_src": "binder",
     "binder_dst": "binder",
     "target": "target",
+    "vacuum": "vacuum",
 }
 
 #: Which ligand of a dual-topology pair each single-ligand leg holds, **by position**
@@ -97,7 +102,7 @@ def env_for_leg(leg: str) -> str:
     Returns
     -------
     str
-        ``"complex"``, ``"binder"`` or ``"target"``.  ``binder_src`` and
+        ``"complex"``, ``"binder"``, ``"target"`` or ``"vacuum"``.  ``binder_src`` and
         ``binder_dst`` collapse to ``binder``: capability gating cannot tell them
         apart, and should not -- both are a ligand in water.
 

@@ -32,8 +32,17 @@ classifiers = [
 #    `worknodes/s3backup.py`'s BaseS3Backup (ATTMOS/amberstudio#21). `amberscope.analysis.schema`
 #    imports the first from module scope, so without them `import amberscope` fails outright --
 #    not a degraded feature, an unimportable package.
+# 3. It must include ATTMOS/amberstudio#138 (worknodes declare `compute=ResourceRequest(...)`;
+#    `min_cores`/`min_gpus`/`cores`/`gpus` kwargs raise TypeError) -- ProteinLigandContacts,
+#    Watpocket and AnalysisSpec.contacts_cores are written against it.
+# 4. It must include amberstudio d618ef05 (FAILED nodes stay FAILED, `BaseScheduler.launch` ends
+#    with PipelineRunError, `scheduler.failures` is a FailureLedger) -- the rerun runner's
+#    reap/partial-unit logic reads both.
+# 5. It must include the upcoming ResultsH5Archive attachment hook (ResultsH5Attachment), which
+#    amberscope's archive payload node will emit.
 #
-# TODO: replace both with a `>=` pin once amberstudio cuts a release containing them.
+# TODO(amberscope#1): replace all of these with one `>=` pin on the first amberstudio tag
+# containing 1-5. Leave the dependency unpinned until that tag exists.
 dependencies = [
     "amberstudio",
     # The analysis worknodes *are* the package: AnalysisSpec.default() builds

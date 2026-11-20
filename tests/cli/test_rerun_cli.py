@@ -607,32 +607,37 @@ def test_a_retained_tree_is_reported_as_retained(
     patched_runner: list[dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Without an ``--s3-analysis-url`` the retained tree holds the only copy of the
-    analysis, so the summary line has to say where it is rather than claim a removal."""
+    analysis, so the summary line has to say where it is rather than claim a removal.
+
+    The harness trajectories are placeholders, so the RMSD nodes fail. Since amberstudio
+    d618ef05 that surfaces as ``PipelineRunError``: the unit is kept as a *partial*
+    result (it has no uploader to vouch for), its failures are listed, and the exit
+    code is ``1`` instead of the clean ``0`` the masked failures used to produce."""
     code = cli.main([BACKUP_URL, "--out", str(tmp_path / "rerun"), "--analysis", "rmsd", "--max-cores", "1"])
-    assert code == 0
-    out = capsys.readouterr().out
+    assert code == 1
+    out, err = capsys.readouterr()
     assert "retained in" in out
     assert "of downloads" in out
+    assert "partial:" in err
+    assert "published a partial analysis" in err
 
 
 def test_the_max_cores_default_can_schedule_the_default_analysis() -> None:
     """The trip wire for the trap this default exists to close.
 
     `_contacts` is `@requires("protein", "ligand")`, so `--analysis default` puts a
-    `min_cores=AnalysisSpec.contacts_min_cores` ProLIF node on every **complex** leg.
-    `BaseScheduler.get_workers` computes `max_cores // node.min_cores`, so a budget
-    below that minimum yields zero workers and raises "Not enough resources to run
-    <node>, asking for 0 GPUs and 4 CPUs. Available GPUs: 0 and CPUS: 1." -- taking
-    the whole unit with it, while every binder leg (no protein, factory gated out)
-    publishes normally and the sweep looks two-thirds successful.
+    ProLIF node declaring `compute=ResourceRequest(cores=AnalysisSpec.contacts_cores)`
+    on every **complex** leg.  The scheduler refuses a request that can never fit its
+    `max_cores` -- taking the whole unit with it, while every binder leg (no protein,
+    factory gated out) publishes normally and the sweep looks two-thirds successful.
 
-    Both defaults derive from `contacts_min_cores`, so this asserts the derivation
+    Both defaults derive from `contacts_cores`, so this asserts the derivation
     rather than a literal: raising that knob without raising the budget re-arms the
     trap, and this fails when it does.
     """
     args = cli.build_parser().parse_args([BACKUP_URL, "--out", "/tmp/x"])
     assert args.max_cores == cli.DEFAULT_MAX_CORES
-    assert args.max_cores >= AnalysisSpec.contacts_min_cores
+    assert args.max_cores >= AnalysisSpec.contacts_cores
 
 
 @pytest_s3

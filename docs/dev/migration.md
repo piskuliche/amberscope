@@ -218,9 +218,33 @@ Because class names and `(prefix, suffix, tags)` triples are **globally flat and
 The exact amberstudio version floor is set when the removal is tagged. See `amberscope/pyproject.toml`:
 
 ```toml
-# TODO: pin >= the amberstudio tag that removes these nodes
+# TODO(amberscope#1): replace all of these with one `>=` pin ...
 dependencies = ["amberstudio"]
 ```
+
+The dependency is still unpinned (amberscope#1 tracks the pin). The floor must be the first
+amberstudio tag that contains **all** of:
+
+- the removal of the moved analysis classes, and `worknodes/analysis/common.py` plus
+  `BaseS3Backup` (ATTMOS/amberstudio#21);
+- **#138**: worknodes declare `compute=ResourceRequest(cores=..., gpus=...)`, and the `min_cores`,
+  `min_gpus`, `cores` and `gpus` keyword arguments raise `TypeError`. amberscope's
+  `ProteinLigandContacts`, `Watpocket` and `AnalysisSpec.contacts_cores` (formerly
+  `contacts_min_cores`) are written against this;
+- **d618ef05**: a failed node stays `FAILED`, upstream-poisoned nodes end `CANCELLED`,
+  `BaseScheduler.launch` ends with `PipelineRunError`, and `scheduler.failed_systems` became
+  `scheduler.failures` (a `FailureLedger`). `scopererun` relies on this to tell a partial unit
+  from a failed one;
+- the upcoming **ResultsH5 attachment hook** (`ResultsH5Attachment`) that amberscope's archive
+  payload writes through.
+
+### amberstudio #138 renamed the contacts core knob
+
+`AnalysisSpec.contacts_min_cores` is now `AnalysisSpec.contacts_cores`, and the
+`TrajectoryAnalysisFlow`'s `contacts_min_cores` keyword is now `contacts_cores`. The node-level
+`min_cores=` keyword is gone: pass `compute=ResourceRequest(cores=n)` (from
+`amberstudio.primitives`) to `ProteinLigandContacts` or `Watpocket` instead. `Watpocket` runs its
+trajectory mode on `compute.cores` threads.
 
 ### amberstudio no longer provides AnalysisHTMLReport
 
