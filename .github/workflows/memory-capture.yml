@@ -1,0 +1,97 @@
+# Memory-capture gate — fails a code-bearing PR that lacks a
+# dev/memory/<branch>.md worker note with a valid Promotion-candidates block.
+# Shipped by claude-toolkit bootstrap.sh as a STANDALONE workflow so it never
+# collides with an existing ci.yml; if this repo already has a CI workflow you
+# prefer to consolidate into, move the job there and delete this file (orbit
+# runs it as a job inside ci.yml, for example).
+#
+# The job runs on every pull_request event, drafts included: a skipped job
+# reads as passing when the check is required. A PR from a fork, or one whose
+# head repository is gone, fails at the first step, before any checkout.
+#
+# The gate script is the BASE branch's scripts/check-memory-capture.mjs, run
+# from $RUNNER_TEMP, so a PR cannot edit the gate that judges it. This guards
+# the gate against an accidental or one-file edit; it is not a trust boundary:
+# under pull_request this workflow file itself comes from the PR, so a
+# same-repo PR author can still change what runs. Same-repo authors are
+# trusted, as for the rest of this repo's CI. The PR that adds the gate (its
+# base has no script yet) passes with a notice; the gate starts on the next PR.
+# Only dev/** and *.md changes are exempt; CI/config/harness changes count as
+# code on purpose (deploy workflows and hooks are where infra gotchas live).
+name: Memory capture
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# Rapid pushes to a PR branch supersede queued runs of this read-only gate.
+concurrency:
+  group: memory-capture-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  memory-capture:
+    name: Memory-capture gate
+    # Self-hosted `ci` pool by default. The repository or org variable
+    # CI_RUNS_ON, when set, must hold JSON: a quoted label ("ubuntu-latest",
+    # quotes included) or an array (["self-hosted","ci"]). A bare label
+    # (ubuntu-latest, no quotes) is not JSON and fails the job. The org CI
+    # runner watchdog (project-manager ci-runner-watchdog.yml) writes
+    # "ubuntu-latest" while no `ci` runner is online. Runner policy and the
+    # moved-job checklist: claude-toolkit practices/ci-runners.md.
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","ci"]') }}
+    timeout-minutes: 5   # well under a minute when green; a hung job must not hold a shared ci runner
+    steps:
+      # Before any checkout: a fork's content must not reach the shared
+      # self-hosted pool, and a PR whose head repository was deleted (null
+      # head.repo) cannot be checked. Both fail the job rather than skip it.
+      - name: Refuse a fork or a deleted head repository
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$HEAD_REPO" ]; then
+            echo "::error::memory-capture: this PR's head repository is gone (head.repo is null), so the gate cannot check it. Open the PR from a branch of $THIS_REPO."
+            exit 1
+          fi
+          if [ "$HEAD_REPO" != "$THIS_REPO" ]; then
+            echo "::error::memory-capture: this PR comes from a fork ($HEAD_REPO). Fork content never runs on the shared self-hosted pool, so the gate fails. Push the branch to $THIS_REPO and open the PR from there."
+            exit 1
+          fi
+      # fetch-depth: 0 fetches every branch, origin/<base> included, so the
+      # base's gate script and the PR's diff are both in local history. No
+      # later git fetch/push or gh call, so the token is not left behind in
+      # the persistent self-hosted _work dir.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: "22" }
+      # Every event value reaches the script through env:, never interpolated
+      # into it. BASE_SHA is the diff's fallback when origin/<base> isn't
+      # resolvable; the gate fails closed if neither works. PR_AUTHOR_ID and
+      # PR_ACTOR_ID drive the dependabot[bot] SKIP: numeric ids from GitHub's
+      # event context, never a login or the branch name.
+      - name: Run the base branch's gate on this PR
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          PR_ACTOR_ID: ${{ github.actor_id }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify -q "refs/remotes/origin/$BASE_REF^{commit}" >/dev/null; then
+            echo "::error::memory-capture: the base branch origin/$BASE_REF was not fetched, so the gate script cannot be read from it."
+            exit 1
+          fi
+          if ! git cat-file -e "refs/remotes/origin/$BASE_REF:scripts/check-memory-capture.mjs" 2>/dev/null; then
+            echo "::notice::memory-capture: the base branch has no scripts/check-memory-capture.mjs yet (this PR adds the gate), so nothing is checked. The gate starts on the next PR."
+            exit 0
+          fi
+          gate="$RUNNER_TEMP/check-memory-capture.mjs"
+          git show "refs/remotes/origin/$BASE_REF:scripts/check-memory-capture.mjs" > "$gate"
+          BASE_REF="origin/$BASE_REF" node "$gate"
