@@ -68,11 +68,12 @@ Verification takes two checks, because neither is enough alone:
 
 1. **The uploader's own status.**  ``BaseScheduler.launch`` keeps a failed node
    ``FAILED``, marks a node it never ran because an upstream failure poisoned its
-   system ``CANCELLED``, and ends by raising :class:`~amberstudio.primitives.PipelineRunError`
-   for *any* failure -- ``fails_system=False`` nodes included, which is every node
-   here.  ``_analyze_one`` catches it and copies ``scheduler.failures`` (a
-   ``FailureLedger``) onto :attr:`RerunResult.node_failures`.  When the unit has a
-   ``ScopeRerunS3AnalysisBackup`` node that did not end ``COMPLETED`` it re-raises,
+   system ``CANCELLED``, and raises :class:`~amberstudio.primitives.PipelineRunError`
+   only for a failed ``fails_system=True`` node; an analysis node (``fails_system=False``,
+   every node here) failing alone ends the run normally.  ``_analyze_one`` therefore
+   copies ``scheduler.failures`` (a ``FailureLedger``) onto
+   :attr:`RerunResult.node_failures` after every launch.  When there is any failure and
+   the unit has a ``ScopeRerunS3AnalysisBackup`` node that did not end ``COMPLETED``, it raises,
    so the unit fails -- or, in a keep-going sweep, lands on
    :attr:`S3BackupAnalysisRunner.failures` without stopping the others.  Otherwise
    the unit is kept as a *partial* result (no uploader means no ``s3_analysis_url``,
@@ -216,9 +217,8 @@ _SYMBOLIC_STATES = ("first", "last")
 def _describe_failures(pipeline: Any) -> list[str]:
     """Return one line per failure in ``pipeline.scheduler.failures``.
 
-    ``BaseScheduler.launch`` rebuilds its ``FailureLedger`` on every launch, so after a
-    :class:`~amberstudio.primitives.PipelineRunError` it holds exactly that run's
-    failures.  A scheduler that never launched has no ledger; that yields ``[]``.
+    ``BaseScheduler.launch`` rebuilds its ``FailureLedger`` on every launch, so after
+    it returns or raises the ledger holds exactly that run's failures.  A scheduler that never launched has no ledger; that yields ``[]``.
 
     Parameters
     ----------
@@ -430,8 +430,7 @@ class RerunResult:
         The legs this unit analysed.
     node_failures : list[str]
         One line per worknode failure the scheduler recorded
-        (``NodeFailure.describe()``), when the launch ended in
-        :class:`~amberstudio.primitives.PipelineRunError` but the unit was kept: its
+        (``NodeFailure.describe()``), when nodes failed but the unit was kept: its
         uploader still COMPLETED, or it has none.  Non-empty means the unit produced a
         **partial** analysis.
     uploader_completed : bool
@@ -1514,8 +1513,8 @@ class S3BackupAnalysisRunner:
         try:
             pipeline.launch()
         except PipelineRunError as exc:
-            # Raised after the whole DAG ran, for any failed node -- `fails_system=False`
-            # ones included. Whether the unit survives it is decided below.
+            # Raised after the whole DAG ran, for a failed `fails_system=True` node (the
+            # staging nodes). Analysis failures alone do not raise; both are judged below.
             run_error = exc
         finally:
             # Per unit, not per sweep. FD growth is per *node run*, and a 72-pipeline
@@ -1523,13 +1522,20 @@ class S3BackupAnalysisRunner:
             close_pipeline_loggers(pipeline)
         result.launched = True
         result.uploader_completed = self._uploader_completed(pipeline, flow)
-        if run_error is None:
+        # amberstudio raises only for a failed `fails_system=True` node; every analysis node
+        # here is `fails_system=False`, so the ledger, not the raise, says whether any failed.
+        result.node_failures = _describe_failures(pipeline)
+        if run_error is None and not result.node_failures:
             return result
 
-        result.node_failures = _describe_failures(pipeline)
         if flow.s3_analysis_node is not None and not result.uploader_completed:
             # The unit's deliverable is what its uploader publishes; it did not run to
             # completion, so nothing it published can be trusted: the unit failed.
+            if run_error is None:
+                run_error = PipelineRunError(
+                    f"Unit {unit.key}: the analysis uploader did not complete; worknode failures:\n"
+                    + "\n".join(f"  - {line}" for line in result.node_failures)
+                )
             raise run_error
         # Either the uploader completed, or there is none and the analysis output stays
         # local anyway: whatever the surviving nodes produced is the unit's (partial) result.

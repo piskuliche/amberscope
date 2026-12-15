@@ -41,7 +41,7 @@ from typing import Any, Optional, Union
 import networkx as nx
 
 from amberstudio.primitives import AttachmentError
-from amberstudio.grafts import BaseGraft, Duty, FacetMatches, Facets, FacetWant, GraphDraft
+from amberstudio.grafts import BaseGraft, Duty, FacetMatches, Facets, FacetWant, GraphDraft, Role
 from amberstudio.worknodes import BaseWorkNode
 from amberstudio.worknodes.mdalchemical import LambdaMDRun
 
@@ -130,11 +130,19 @@ class GraftScopeAnalysis(BaseGraft):
     One instance attaches to one flow: :attr:`result` belongs to that flow, so attaching the same
     instance again raises. Build a new graft per flow (and per launch).
 
+    ``ligands`` left at ``None`` is read from the production nodes' ``role`` facet: no role (ABFE,
+    ASFE) keeps the spec's ligand selection (``resname LIG``); ``Role.BOTH`` on every node (an RBFE
+    dual-topology edge) uses :func:`~amberscope.injection.dual_topology_ligands`, because the edge's
+    ligands are ``L01``/``L02`` and ``resname LIG`` would match no atom. Pass ``ligands=()`` to keep
+    the spec's selection on any flow.
+
     Raises
     ------
     AttachmentError
         From ``attach``, when the flow labels no node ``duty=PRODUCTION`` (an unfaceted flow), when
-        none of those nodes is an analysable trial, or when this instance was already applied.
+        none of those nodes is an analysable trial, when this instance was already applied, or when
+        ``ligands`` is ``None`` and a production node carries ``Role.SRC``/``Role.DST`` (CBFE legs:
+        use :class:`GraftScopeCBFEAnalysis`).
     """
 
     def __init__(
@@ -152,7 +160,7 @@ class GraftScopeAnalysis(BaseGraft):
         s3_analysis_url: Optional[str] = None,
         s3_mover: Optional[Any] = None,
         s3_analysis_kwargs: Optional[Mapping[str, Any]] = None,
-        ligands: Sequence[LigandTarget] = (),
+        ligands: Optional[Sequence[LigandTarget]] = None,
         results_h5: str = RESULTS_H5_DEFAULT_TIER,
     ) -> None:
         self.spec = AnalysisSpec.default() if spec is None else spec
@@ -190,13 +198,30 @@ class GraftScopeAnalysis(BaseGraft):
         # A `RESULTS_ARCHIVE` with no successor is not wired into the flow (nothing downstream reads
         # it), so a payload edged into it would never reach `leaf`; the injector path skips it too.
         archives = [node for node in matches["archive"] if draft.base.out_degree(node) > 0]
+        options = dict(self.options)
+        if options["ligands"] is None:
+            options["ligands"] = _default_ligands(matches["production"])
         self.result = _inject(
             _DraftWriter(draft),
             self.spec,
             select=self._selector(matches["production"]),
             archives=archives,
-            **self.options,
+            **options,
         )
+
+
+def _default_ligands(production: Sequence[BaseWorkNode]) -> tuple[LigandTarget, ...]:
+    """The ligands a relative flow's production holds, read from the ``role`` facet; ``()`` keeps the spec's."""
+    roles = {getattr(node.facets, "role", None) for node in production} - {None}
+    if not roles:
+        return ()
+    if roles == {Role.BOTH}:
+        logger.info("GraftScopeAnalysis: relative-edge production (role=both); ligands default to L01/L02.")
+        return dual_topology_ligands()
+    raise AttachmentError(
+        f"GraftScopeAnalysis: production nodes carry roles {sorted(str(r) for r in roles)}, i.e. CBFE legs "
+        "holding one ligand each. Use GraftScopeCBFEAnalysis, or pass ligands= explicitly."
+    )
 
 
 class GraftScopeCBFEAnalysis(GraftScopeAnalysis):
@@ -213,7 +238,8 @@ class GraftScopeCBFEAnalysis(GraftScopeAnalysis):
     ) -> None:
         if spec is None:
             spec = AnalysisSpec.default() | AnalysisSpec.report()
-        super().__init__(spec, **kwargs)
+        # Each leg is scoped by `cbfe_leg_scoped`; the shared selection stays the spec's.
+        super().__init__(spec, ligands=(), **kwargs)
         self.leg_ligands: tuple[LigandTarget, ...] = dual_topology_ligands() if ligands is None else tuple(ligands)
 
     def _selector(self, production: Sequence[BaseWorkNode]) -> Callable[[nx.DiGraph], list[TargetNode]]:
