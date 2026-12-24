@@ -1421,6 +1421,8 @@ class _FailedNodePipeline(_FakePipeline):
 
     failed_ids: tuple[str, ...] = ()
     uploader_status: WorkNodeStatus = WorkNodeStatus.COMPLETED
+    #: ``False``: only ``fails_system=False`` nodes failed, so ``launch`` returns (amberstudio#261).
+    raises: bool = True
 
     def launch(self) -> None:
         super().launch()
@@ -1433,7 +1435,8 @@ class _FailedNodePipeline(_FakePipeline):
         if flow.s3_analysis_node is not None:
             flow.s3_analysis_node.status = self.uploader_status
         self.scheduler = SimpleNamespace(failures=SimpleNamespace(failures=failures))
-        raise PipelineRunError(f"Pipeline run failed: {len(failures)} worknodes failed")
+        if self.raises:
+            raise PipelineRunError(f"Pipeline run failed: {len(failures)} worknodes failed")
 
 
 class _FakeNodeFailure:
@@ -1456,8 +1459,7 @@ def failed_node_pipeline(monkeypatch: pytest.MonkeyPatch) -> type[_FailedNodePip
 def test_a_failed_analysis_node_with_a_completed_uploader_is_a_partial_unit(
     backup_root: Path, tmp_path: Path, failed_node_pipeline: type[_FailedNodePipeline]
 ) -> None:
-    """d618ef05: ``launch`` raises ``PipelineRunError`` for a ``fails_system=False``
-    node too. The uploader still ran, so the unit is kept -- with the failure on it --
+    """A launch that raised (a fatal node failed too) with the uploader complete. The uploader still ran, so the unit is kept -- with the failure on it --
     rather than thrown away with everything it did publish."""
     runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, keep_going=True)
     (result,) = runner.analyze()
@@ -1496,6 +1498,33 @@ def test_a_failed_uploader_re_raises_when_failing_fast(
     runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, keep_going=False)
     with pytest.raises(PipelineRunError):
         runner.analyze()
+
+
+@pytest.mark.parametrize(
+    ("uploader_status", "kept"), [(WorkNodeStatus.COMPLETED, True), (WorkNodeStatus.CANCELLED, False)]
+)
+def test_non_fatal_failures_are_read_from_the_ledger_when_launch_returns(
+    backup_root: Path,
+    tmp_path: Path,
+    failed_node_pipeline: type[_FailedNodePipeline],
+    monkeypatch: pytest.MonkeyPatch,
+    uploader_status: WorkNodeStatus,
+    kept: bool,
+) -> None:
+    """amberstudio#261: analysis failures alone end ``launch`` normally; the ledger still
+    decides between a partial unit and a failed one."""
+    monkeypatch.setattr(_FailedNodePipeline, "raises", False)
+    monkeypatch.setattr(_FailedNodePipeline, "uploader_status", uploader_status)
+    runner = _runner(backup_root, tmp_path, s3_analysis_url=ANALYSIS_URL, keep_going=True)
+    results = runner.analyze()
+    if kept:
+        (result,) = results
+        assert runner.failures == []
+        assert result.node_failures == [f"scope_trial_collect on system '{SYSNAME}': RuntimeError: boom"]
+    else:
+        assert results == []
+        (failure,) = runner.failures
+        assert failure.error.startswith("PipelineRunError") and "uploader did not complete" in failure.error
 
 
 def test_a_unit_without_an_uploader_keeps_its_partial_result(
