@@ -5,6 +5,7 @@ DAG-only. Skipped on an amberstudio without :mod:`amberstudio.grafts` and ``Duty
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import networkx as nx
@@ -22,7 +23,14 @@ from amberstudio.flows import (  # noqa: E402
 )
 from amberstudio.primitives import AttachmentError  # noqa: E402
 
-from amberscope.grafts import GraftScopeAnalysis, GraftScopeCBFEAnalysis, facet_production_trials  # noqa: E402
+from amberstudio.grafts import Duty, Facets, Role  # noqa: E402
+
+from amberscope.grafts import (  # noqa: E402
+    GraftScopeAnalysis,
+    GraftScopeCBFEAnalysis,
+    _default_ligands,
+    facet_production_trials,
+)
 from amberscope.injection import (  # noqa: E402
     AnalysisSpec,
     dual_topology_ligands,
@@ -205,3 +213,9 @@ def test_cbfe_legs_are_refused_without_ligands() -> None:
     flow = FlowCBFEProduction("cbfe", results_h5=True, **RELATIVE)
     with pytest.raises(AttachmentError, match="GraftScopeCBFEAnalysis"):
         flow.attach(GraftScopeAnalysis(SPEC))
+
+
+def test_production_with_a_role_on_only_some_nodes_has_no_default_ligands() -> None:
+    production = [SimpleNamespace(facets=Facets(duty=Duty.PRODUCTION, role=role)) for role in (Role.BOTH, None)]
+    with pytest.raises(AttachmentError, match="only some production nodes carry a role"):
+        _default_ligands(production)

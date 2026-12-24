@@ -142,7 +142,8 @@ class GraftScopeAnalysis(BaseGraft):
         From ``attach``, when the flow labels no node ``duty=PRODUCTION`` (an unfaceted flow), when
         none of those nodes is an analysable trial, when this instance was already applied, or when
         ``ligands`` is ``None`` and a production node carries ``Role.SRC``/``Role.DST`` (CBFE legs:
-        use :class:`GraftScopeCBFEAnalysis`).
+        use :class:`GraftScopeCBFEAnalysis`) or only some of the production nodes carry a
+        role.
     """
 
     def __init__(
@@ -212,14 +213,20 @@ class GraftScopeAnalysis(BaseGraft):
 
 def _default_ligands(production: Sequence[BaseWorkNode]) -> tuple[LigandTarget, ...]:
     """The ligands a relative flow's production holds, read from the ``role`` facet; ``()`` keeps the spec's."""
-    roles = {getattr(node.facets, "role", None) for node in production} - {None}
-    if not roles:
+    roles = {getattr(node.facets, "role", None) for node in production}
+    if roles == {None}:
         return ()
     if roles == {Role.BOTH}:
         logger.info("GraftScopeAnalysis: relative-edge production (role=both); ligands default to L01/L02.")
         return dual_topology_ligands()
+    named = sorted("none" if r is None else str(r) for r in roles)
+    if None in roles:
+        raise AttachmentError(
+            f"GraftScopeAnalysis: only some production nodes carry a role ({named}), so no one ligand selection "
+            "fits them all. Pass ligands= explicitly."
+        )
     raise AttachmentError(
-        f"GraftScopeAnalysis: production nodes carry roles {sorted(str(r) for r in roles)}, i.e. CBFE legs "
+        f"GraftScopeAnalysis: production nodes carry roles {named}, i.e. CBFE legs "
         "holding one ligand each. Use GraftScopeCBFEAnalysis, or pass ligands= explicitly."
     )
 
