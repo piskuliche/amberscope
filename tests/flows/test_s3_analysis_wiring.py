@@ -100,6 +100,20 @@ def test_trajectory_flow_without_url_creates_no_node() -> None:
     assert not any(isinstance(node, ScopeS3AnalysisBackup) for node in flow.dag.nodes)
 
 
+def test_trajectory_flow_threads_one_contact_stride_to_every_strided_node() -> None:
+    default = TrajectoryAnalysisFlow("tjstride", logger=False)
+    strided = TrajectoryAnalysisFlow("tjstride5", contacts_step=5, logger=False)
+    for flow, expected in ((default, 1), (strided, 5)):
+        steps = {
+            type(node).__name__: node.step
+            for node in flow.dag.nodes
+            if type(node).__name__
+            in {"ProteinLigandContacts", "ProteinLigandSaltBridgeAnalysis", "ProteinLigandWaterBridgeAnalysis"}
+        }
+        assert steps == dict.fromkeys(steps, expected)
+        assert len(steps) == 3
+
+
 def test_trajectory_flow_wires_a_single_side_branch_funnel() -> None:
     flow = TrajectoryAnalysisFlow("tjs3", s3_analysis_url=_S3_URL, logger=False)
 

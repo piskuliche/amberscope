@@ -710,7 +710,13 @@ class AnalysisSpec:
     block_average, block_n_blocks, block_size, block_confidence_level
         Block-averaging configuration forwarded to every block-aware node.
     contacts_step, contacts_cores, contacts_parallel_strategy, contacts_min_occupancy
-        ProLIF contact-analysis knobs.  ``contacts_cores`` is the scheduler core
+        ProLIF contact-analysis knobs.  ``contacts_step`` is the frame stride of the
+        contact fingerprint and of the salt- and water-bridge analyses; the default
+        of 1 analyses every stored frame, which takes about 0.4 s per frame for a
+        4,600-atom protein on 4 cores.  Raise it only for trajectories with thousands
+        of frames: an occupancy is a fraction of the *analysed* frames, so a stride
+        that leaves a handful of them leaves a handful of possible values.
+        ``contacts_cores`` is the scheduler core
         request of the ProLIF node (``compute=ResourceRequest(cores=...)``) and its
         worker count.
     contacts_barcode_top_n : int
@@ -759,7 +765,7 @@ class AnalysisSpec:
     block_size: Optional[int] = None
     block_confidence_level: float = 0.95
 
-    contacts_step: int = 100
+    contacts_step: int = 1
     contacts_cores: int = 4
     contacts_parallel_strategy: Literal["chunk", "queue"] = "queue"
     contacts_min_occupancy: float = 0.10

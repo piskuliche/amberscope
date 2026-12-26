@@ -109,6 +109,9 @@ def _prolif_contacts_to_long_dataframe(filepath: Path) -> pd.DataFrame:
     present = dataframe.astype(bool)
     long_df = present.stack(list(range(present.columns.nlevels))).reset_index()
     long_df.columns = ["frame", "ligand", "protein", "interaction", "atoms", "present"]
+    # ProLIF writes three header levels (ligand, protein, interaction).  The reader asks
+    # for a fourth, which pandas fills with a placeholder; that is not an atom list.
+    long_df["atoms"] = long_df["atoms"].where(~long_df["atoms"].astype(str).str.startswith("Unnamed:"), "")
     long_df["present"] = long_df["present"].astype(bool)
     return long_df
 
