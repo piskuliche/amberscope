@@ -161,7 +161,22 @@ salt_node = ProteinLigandSaltBridgeAnalysis(wnid="salt_bridges")
 water_node = ProteinLigandWaterBridgeAnalysis(wnid="water_bridges")
 ```
 
-Analyze salt and water bridge interactions between protein and ligand.
+Analyze salt and water bridge interactions between protein and ligand. Both nodes measure
+minimum-image distances whenever the trajectory carries a periodic box, so a wrapped water or ion is
+found next to the solute it touches.
+
+- **Salt bridge:** a charged protein side-chain atom (Arg `NE`/`NH1`/`NH2`, Lys `NZ`, `HIP`
+  `ND1`/`NE2`; Asp `OD1`/`OD2`, Glu `OE1`/`OE2`) within 4.0 Å of a ligand atom of the opposite role.
+  The ligand's net charge picks the role: at least `+ligand_charge_threshold` (0.5 e) searches the
+  ligand's N atoms against the anionic side chains, at most `-ligand_charge_threshold` searches its
+  O and S atoms against the cationic ones. A neutral ligand, and a zwitterion, gives an empty table;
+  pass `ligand_charge_threshold=None` with selections naming the charged groups to search anyway.
+- **Water bridge:** a water oxygen within 3.5 Å of any ligand atom and within 3.5 Å of any protein
+  atom in the same frame.
+
+`ProteinLigandContacts` reads the stored coordinates as they are. It logs a warning, counting the
+frames, when the ligand and the protein are stored in different periodic images
+(`amberscope.worknodes.analysis.bridges.split_image_frames`).
 
 **Input artifacts:** `BaseTopologyFile`, `BaseTrajectoryFile`
 
