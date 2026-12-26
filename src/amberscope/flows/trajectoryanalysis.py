@@ -236,8 +236,8 @@ class TrajectoryAnalysisFlow(BaseFlow):
         block_size: int | None = None,
         block_confidence_level: float = 0.95,
         protein_rmsd_mask: str = "protein and backbone",
-        binding_site_rmsd_selection: str = "protein and around 5 resname LIG",
-        binding_site_mask: str = "protein and around 5 resname LIG",
+        binding_site_rmsd_selection: str = "(byres (protein and around 5 (resname LIG))) and not name H*",
+        binding_site_mask: str = "(byres (protein and around 5 (resname LIG))) and not name H*",
         pocket_selection: str = "protein and around 5 resname LIG",
         water_selection: str = "resname WAT HOH H2O TIP3 TIP4 TIP5 SOL",
         contacts_cores: int = 4,
@@ -257,7 +257,7 @@ class TrajectoryAnalysisFlow(BaseFlow):
 
         ligand_rmsd = LigandRMSD(
             f"ligand_rmsd_{self.name}",
-            ligand_selection=ligand_selection,
+            ligand_selection=f"({ligand_selection}) and not name H*",
             fit_selection=None,
             reference_frame=0,
             block_average=block_average,

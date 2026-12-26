@@ -96,6 +96,18 @@ def test_spec_validates_its_parameters() -> None:
         AnalysisSpec(contacts_min_occupancy=1.5)
 
 
+def test_default_selections_are_heavy_atoms_of_whole_residues() -> None:
+    """The ligand RMSD skips hydrogens; the binding site is whole residues, not stray atoms."""
+    spec = AnalysisSpec()
+    assert spec.effective_binding_site_selection == "(byres (protein and around 5 (resname LIG))) and not name H*"
+    ligand, _, site = (
+        bound(f"node{index}", _target()) for index, bound in enumerate(AnalysisSpec.rmsd().bound_factories())
+    )
+    assert ligand.selection == "(resname LIG) and not name H*"
+    assert ligand.fit_selection is None
+    assert site.selection == spec.effective_binding_site_selection
+
+
 def test_bound_factories_match_the_documented_two_argument_signature() -> None:
     spec = AnalysisSpec.rmsd(ligand_selection="resname UNL")
     bound = spec.bound_factories()
@@ -104,7 +116,7 @@ def test_bound_factories_match_the_documented_two_argument_signature() -> None:
     node = bound[0]("my_ligand_rmsd", _target())
     assert isinstance(node, LigandRMSD)
     assert node.id == "my_ligand_rmsd"
-    assert node.selection == "resname UNL"  # BaseMaskedRMSD stores it as `selection`
+    assert node.selection == "(resname UNL) and not name H*"  # BaseMaskedRMSD stores it as `selection`
 
 
 def test_spec_is_frozen() -> None:
@@ -424,7 +436,7 @@ def test_effective_selections_fall_back_to_the_shared_ones() -> None:
 def test_effective_selections_follow_a_bound_ligand() -> None:
     spec = replace(AnalysisSpec.default(), ligand=LigandTarget(label="lig1", selection="resid 1"))
     assert spec.effective_ligand_selection == "resid 1"
-    assert spec.effective_binding_site_selection == "protein and around 5 (resid 1)"
+    assert spec.effective_binding_site_selection == "(byres (protein and around 5 (resid 1))) and not name H*"
     assert spec.analysis_label == "lig1"
 
 
