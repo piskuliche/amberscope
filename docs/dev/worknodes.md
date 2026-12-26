@@ -311,8 +311,8 @@ one-predecessor invariant holds.
 | `ScopeREMOccupancy` | `ScopeREMOccupancyCSV` | occupancy profile per starting window |
 | `ScopeREMExchangeAcceptance` † | `ScopeREMExchangeAcceptanceCSV` | `P(accept \| walker, window)` and its attempt counts |
 | `ScopeREMExchangeFlux` | `ScopeREMExchangeFluxCSV` | per-window rate constants, per-boundary flux |
-| `ScopeREMReplicaFlow` | `ScopeREMReplicaFlowCSV` | Trebst–Troyer `f(lambda)` and suggested window density |
-| `ScopeREMRoundTrips` | `ScopeREMRoundTripCSV`, `ScopeREMTraversalTimeCSV` | round trips per window; pooled traversal durations |
+| `ScopeREMReplicaFlow` | `ScopeREMReplicaFlowCSV` | Trebst–Troyer `f(lambda)` and suggested window density (blank where `f` does not fall) |
+| `ScopeREMRoundTrips` | `ScopeREMRoundTripCSV`, `ScopeREMTraversalTimeCSV` | one-way traversals and round trips (two traversals by one walker) per starting window; pooled traversal durations |
 | `ScopeREMConvergence` | `ScopeREMConvergenceCSV` | replica flow per block, as a stationarity check |
 | `ScopeREMWalkerDrift` | `ScopeREMWalkerDriftCSV` | per-`(walker, window)` net drift `k_up - k_down` |
 

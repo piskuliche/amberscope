@@ -622,10 +622,12 @@ class ScopeREMReplicaFlow(_REMNodeMixin, BaseSingleWorkNode):
 
     Labels each walker by the ladder end it most recently visited, then measures the
     net current of "up-going" walkers through each window.  In a ladder with no
-    bottleneck that fraction falls linearly from 1 to 0 across the windows; a plateau
-    marks a boundary the walkers struggle to cross, and the local slope is what the
-    Trebst-Troyer prescription turns into a *suggested* window density -- add windows
-    where the flow is slow.  This is the one diagnostic here that tells you what to
+    bottleneck that fraction falls linearly from 1 to 0 across the windows; a steep
+    local drop marks a boundary the walkers struggle to cross, and the size of each
+    drop is what the Trebst-Troyer prescription turns into a *suggested* window
+    density -- add windows where the drop is steep.  The suggestion is blank at a
+    boundary where the fraction does not fall, which only happens when too few walkers
+    have crossed the ladder for the profile to be trusted.  This is the one diagnostic here that tells you what to
     change, not just that something is wrong.
 
     Input: :class:`~amberscope.artifacts.analysis.ScopeREMWalkerTrajectoryCSV`.
@@ -692,7 +694,7 @@ class ScopeREMReplicaFlow(_REMNodeMixin, BaseSingleWorkNode):
         )
         bottleneck = int(flow.boundaries[int(np.argmax(flow.f_drop))]) if len(flow.f_drop) else 0
         self.node_logger.info(
-            f"Replica flow: {flow.round_trips} round trips, "
+            f"Replica flow: {flow.traversals} end-to-end traversals ({flow.round_trips} round trips), "
             f"largest flow drop at the boundary between windows {bottleneck} and {bottleneck + 1}."
         )
 
@@ -727,10 +729,11 @@ class ScopeREMReplicaFlow(_REMNodeMixin, BaseSingleWorkNode):
     output_artifact_types=(ScopeREMRoundTripCSV, ScopeREMTraversalTimeCSV),
 )
 class ScopeREMRoundTrips(_REMNodeMixin, BaseSingleWorkNode):
-    """Round-trip counts per starting window, and the pooled traversal durations.
+    """Traversal and round-trip counts per starting window, and the pooled traversal durations.
 
-    A **round trip** is one walker travelling from one end of the ladder to the other
-    and back.  It is the standard unit of replica-exchange throughput: the number of
+    A **traversal** is one walker travelling from one end of the ladder to the other.
+    A **round trip** is one walker travelling to the other end and back: two
+    traversals.  The round trip is the standard unit of replica-exchange throughput: the number of
     independent samples the ladder actually delivered is bounded by how many round
     trips it completed, and a run with none of them has gained nothing from exchange
     however high its acceptance rates look.  The traversal-time distribution is the
@@ -767,11 +770,11 @@ class ScopeREMRoundTrips(_REMNodeMixin, BaseSingleWorkNode):
             return self.output_artifacts  # type: ignore[has-type]
 
         traj = self._trajectory()
-        counts = rem.roundtrips_by_window(traj)
+        traversals = rem.traversals_by_window(traj)
         write_csv_rows(
             trips_csv,
-            ["window", "round_trips_count"],
-            [[index + 1, int(counts[index])] for index in range(len(counts))],
+            ["window", "traversals_count", "round_trips_count"],
+            [[index + 1, int(traversals[index]), int(traversals[index] // 2)] for index in range(len(traversals))],
         )
 
         durations = rem.traversal_times(traj) * self.exchange_interval
@@ -854,11 +857,13 @@ class ScopeREMConvergence(_REMNodeMixin, BaseSingleWorkNode):
             self._trajectory(), n_blocks=self.n_blocks, exchange_interval=self.exchange_interval
         )
         rows = [
-            [block_index, window + 1, _blank(block.f_up[window]), block.round_trips]
+            [block_index, window + 1, _blank(block.f_up[window]), block.traversals, block.round_trips]
             for block_index, block in enumerate(blocks)
             for window in range(len(block.f_up))
         ]
-        write_csv_rows(out_csv, ["block_index", "window", "f_up_fraction", "round_trips_count"], rows)
+        write_csv_rows(
+            out_csv, ["block_index", "window", "f_up_fraction", "traversals_count", "round_trips_count"], rows
+        )
 
         self.output_artifacts = self.fill_output_artifacts(sysname, out_csv=out_csv)
         return self.output_artifacts
@@ -1031,6 +1036,8 @@ class ScopeREMSummary(_REMNodeMixin, BaseSingleWorkNode):
                 "mean": float(np.nanmean(accept)),
                 "per_window_marginal": marginal,
             },
+            "traversals": flow.traversals,
+            "traversal_rate": flow.traversal_rate,
             "round_trips": flow.round_trips,
             "round_trip_rate": flow.round_trip_rate,
             "traversal_time": {

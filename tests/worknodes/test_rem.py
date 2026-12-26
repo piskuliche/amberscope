@@ -245,7 +245,46 @@ def test_round_trips_writes_an_empty_traversal_table_rather_than_no_file(tmp_pat
     assert list(times.columns) == ["traversal_index", "traversal_time_attempt"]
     assert times.empty
     trips = pd.read_csv(Path(result[ScopeREMRoundTripCSV.__name__].filepath))
+    assert list(trips.columns) == ["window", "traversals_count", "round_trips_count"]
+    assert (trips["traversals_count"] == 0).all()
     assert (trips["round_trips_count"] == 0).all()
+
+
+def test_round_trip_tables_report_traversals_beside_round_trips(replay) -> None:
+    """A round trip is two traversals by the same walker, in every table that counts them."""
+    import pandas as pd
+
+    outputs, workdir = replay
+    trips = pd.read_csv(
+        Path(
+            ScopeREMRoundTrips(wnid="scope_rem_round_trips")
+            .run(outputs, cwd=workdir, sysname=SYSNAME)[ScopeREMRoundTripCSV.__name__]
+            .filepath
+        )
+    )
+    assert trips["traversals_count"].sum() > 0, "the fixture ladder mixes"
+    assert (trips["round_trips_count"] == trips["traversals_count"] // 2).all()
+
+    summary = json.loads(
+        Path(
+            ScopeREMSummary(wnid="scope_rem_summary")
+            .run(outputs, cwd=workdir, sysname=SYSNAME)[ScopeREMSummaryJSON.__name__]
+            .filepath
+        ).read_text(encoding="utf-8")
+    )
+    assert summary["traversals"] == int(trips["traversals_count"].sum())
+    assert summary["round_trips"] == int(trips["round_trips_count"].sum())
+    assert summary["traversal_rate"] == pytest.approx(summary["traversals"] / summary["n_exchanges"])
+
+    blocks = pd.read_csv(
+        Path(
+            ScopeREMConvergence(wnid="scope_rem_convergence")
+            .run(outputs, cwd=workdir, sysname=SYSNAME)[ScopeREMConvergenceCSV.__name__]
+            .filepath
+        )
+    )
+    assert list(blocks.columns) == ["block_index", "window", "f_up_fraction", "traversals_count", "round_trips_count"]
+    assert (blocks["round_trips_count"] <= blocks["traversals_count"] // 2).all()
 
 
 def test_exchange_interval_is_validated_in_the_constructor() -> None:
