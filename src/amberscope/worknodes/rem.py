@@ -692,7 +692,7 @@ class ScopeREMReplicaFlow(_REMNodeMixin, BaseSingleWorkNode):
             ],
             rows,
         )
-        bottleneck = int(flow.boundaries[int(np.argmax(flow.f_drop))]) if len(flow.f_drop) else 0
+        bottleneck = _bottleneck_boundary(flow) or 0
         self.node_logger.info(
             f"Replica flow: {flow.traversals} end-to-end traversals ({flow.round_trips} round trips), "
             f"largest flow drop at the boundary between windows {bottleneck} and {bottleneck + 1}."
@@ -1026,7 +1026,7 @@ class ScopeREMSummary(_REMNodeMixin, BaseSingleWorkNode):
         flux = rem.exchange_flux(traj, exchange_interval=self.exchange_interval, warn=self._warn)
         flow = rem.replica_flow(traj, exchange_interval=self.exchange_interval)
         durations = rem.traversal_times(traj)
-        bottleneck = int(flow.boundaries[int(np.argmax(flow.f_drop))]) if len(flow.f_drop) else None
+        bottleneck = _bottleneck_boundary(flow)
 
         summary = {
             "n_windows": rem.n_windows(traj),
@@ -1038,6 +1038,7 @@ class ScopeREMSummary(_REMNodeMixin, BaseSingleWorkNode):
             },
             "traversals": flow.traversals,
             "traversal_rate": flow.traversal_rate,
+            "round_trip_definition": ROUND_TRIP_DEFINITION,
             "round_trips": flow.round_trips,
             "round_trip_rate": flow.round_trip_rate,
             "traversal_time": {
@@ -1080,6 +1081,22 @@ class ScopeREMSummary(_REMNodeMixin, BaseSingleWorkNode):
         container = ArtifactContainer(sysname, [ScopeREMSummaryJSON(_require(out_json, self, out_json.name))])
         write_manifest(self.work_dir, container, sysname=sysname, node_id=self.id)
         return container
+
+
+#: Written into the summary JSON so a file states which definition its round-trip numbers use.
+ROUND_TRIP_DEFINITION = "there-and-back: one round trip is two end-to-end traversals by the same walker"
+
+
+def _bottleneck_boundary(flow: Any) -> Optional[int]:
+    """Lower window of the boundary with the steepest fall in the up-moving fraction.
+
+    Boundaries whose fall is undefined (a window no labelled walker visited) are ignored;
+    ``None`` when there is no boundary with a defined fall.
+    """
+    drops = np.asarray(flow.f_drop, dtype=float)
+    if drops.size == 0 or np.all(np.isnan(drops)):
+        return None
+    return int(flow.boundaries[int(np.nanargmax(drops))])
 
 
 def _json_safe(value: Any) -> Any:

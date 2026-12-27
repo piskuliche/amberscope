@@ -274,6 +274,7 @@ def test_round_trip_tables_report_traversals_beside_round_trips(replay) -> None:
     )
     assert summary["traversals"] == int(trips["traversals_count"].sum())
     assert summary["round_trips"] == int(trips["round_trips_count"].sum())
+    assert "two end-to-end traversals" in summary["round_trip_definition"]
     assert summary["traversal_rate"] == pytest.approx(summary["traversals"] / summary["n_exchanges"])
 
     blocks = pd.read_csv(
@@ -501,3 +502,17 @@ def test_output_path_accepts_an_rbfe_edge_sysname(tmp_path: Path) -> None:
     assert path.name == f"{ScopeREMOccupancyCSV.prefix}_{sysname}{ScopeREMOccupancyCSV.suffix}"
     # The separator guard still holds: '~' is safe, '/' is what could escape work_dir.
     assert path.parent == tmp_path
+
+
+def test_bottleneck_ignores_boundaries_with_an_undefined_drop() -> None:
+    """A window no labelled walker visited leaves a NaN drop; it must not be named the bottleneck."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from amberscope.worknodes.rem import _bottleneck_boundary
+
+    boundaries = [1, 2, 3, 4]
+    assert _bottleneck_boundary(SimpleNamespace(f_drop=[float("nan"), 0.1, 0.6, 0.3], boundaries=boundaries)) == 3
+    assert _bottleneck_boundary(SimpleNamespace(f_drop=[float("nan")] * 4, boundaries=boundaries)) is None
+    assert _bottleneck_boundary(SimpleNamespace(f_drop=np.array([]), boundaries=[])) is None

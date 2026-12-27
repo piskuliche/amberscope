@@ -14,7 +14,7 @@ A round trip is two end-to-end traversals by one walker; the replica-exchange ta
 - `analysis/rem.py` now diverges from upstream REMAnalysis in four places (module docstring lists them). Upstream's `roundtrip_count` is this module's `traversal_count`; carry that across by hand on a re-sync.
 - Traversal durations are arrival-to-arrival and skip each walker's first traversal, so the traversal-time table has fewer rows than `traversals` (68 against 102 on the binder leg). Definition kept; now documented.
 - Checked and left alone: net flux is zero at every boundary by construction (one walker per window), and gross flux per attempt equals the pair acceptance.
-- (DEFERRED) `bottleneck = argmax(f_drop)` in `ScopeREMReplicaFlow` and `ScopeREMSummary` does not guard a `nan` drop.
+- The bottleneck is chosen by `_bottleneck_boundary` (`nanargmax`; `None` when no drop is defined), in both `ScopeREMReplicaFlow` and `ScopeREMSummary`. The summary JSON carries `round_trip_definition` so a file states which definition its round-trip numbers use.
 
 ## Validation
 - 1481 passed, 26 skipped (`pytest -n 12`); `ruff check src tests` clean.
