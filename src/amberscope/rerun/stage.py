@@ -256,6 +256,8 @@ def classify_file(path: Path) -> str:
     'restart'
     >>> classify_file(Path("complexref_jmc28.rst7"))
     'reference'
+    >>> classify_file(Path("complexref_jmc28_0.00000.rst7"))
+    'reference'
     >>> classify_file(Path("remd_jmc28.log"))
     'remlog'
     >>> classify_file(Path("complex_jmc28_0.00000.mdout"))
@@ -271,6 +273,10 @@ def classify_file(path: Path) -> str:
     if suffix in _TRAJECTORY_SUFFIXES:
         return KIND_TRAJECTORY
     if suffix == ".rst7":
+        # A production trial's own folder names its reference per window
+        # (``complexref_x_0.00000.rst7``), so the ``ref`` stem decides before the λ key does.
+        if name.split("_", 1)[0].endswith("ref"):
+            return KIND_REFERENCE
         return KIND_RESTART if _is_lambda_keyed(path) else KIND_REFERENCE
     if suffix == ".log" and name.startswith(f"{Remlog.prefix}_"):
         return KIND_REMLOG
