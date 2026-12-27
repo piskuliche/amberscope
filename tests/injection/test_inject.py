@@ -817,8 +817,9 @@ def test_inject_dual_topology_analysis_defaults_to_the_amberstudio_resnames() ->
     rmsd_nodes = [node for node in result.analysis_nodes if node.id.startswith("scope_ligand_rmsd_")]
     assert rmsd_nodes
     selections = {node.id: node.selection for node in rmsd_nodes}
-    assert all(sel in ("resname L01", "resname L02") for sel in selections.values()), selections
-    assert not any(sel in ("resid 1", "resid 2") for sel in selections.values()), selections
+    heavy = ("(resname L01) and not name H*", "(resname L02) and not name H*")
+    assert all(sel in heavy for sel in selections.values()), selections
+    assert not any("resid" in sel for sel in selections.values()), selections
 
 
 def test_inject_dual_topology_analysis_defaults_match_dual_topology_ligands() -> None:
@@ -837,8 +838,8 @@ def test_inject_dual_topology_analysis_defaults_match_dual_topology_ligands() ->
     rmsd_nodes = [node for node in result.analysis_nodes if node.id.startswith("scope_ligand_rmsd_")]
     lig1_selections = {node.selection for node in rmsd_nodes if node.id.endswith("_lig1")}
     lig2_selections = {node.selection for node in rmsd_nodes if node.id.endswith("_lig2")}
-    assert lig1_selections == {ligand1.selection}
-    assert lig2_selections == {ligand2.selection}
+    assert lig1_selections == {f"({ligand1.selection}) and not name H*"}
+    assert lig2_selections == {f"({ligand2.selection}) and not name H*"}
 
 
 def test_per_ligand_nodes_carry_their_ligands_selection_and_label() -> None:
@@ -849,8 +850,8 @@ def test_per_ligand_nodes_carry_their_ligands_selection_and_label() -> None:
     by_id = {node.id: node for node in result.analysis_nodes}
     lig1 = by_id["scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1"]
     lig2 = by_id["scope_ligand_rmsd_t1_complex_rbfeopt_last_lig2"]
-    assert (lig1.selection, lig1.analysis_label) == ("resid 1", "lig1")
-    assert (lig2.selection, lig2.analysis_label) == ("resid 2", "lig2")
+    assert (lig1.selection, lig1.analysis_label) == ("(resid 1) and not name H*", "lig1")
+    assert (lig2.selection, lig2.analysis_label) == ("(resid 2) and not name H*", "lig2")
 
 
 # ---------------------------------------------------------------------------

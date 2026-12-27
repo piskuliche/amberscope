@@ -107,8 +107,8 @@ def test_the_defaults_are_mdanalysis_resnames_not_amber_masks() -> None:
     rmsd = [n for n in result.analysis_nodes if n.id.startswith("scope_ligand_rmsd_")]
     selections = {node.selection for node in rmsd}
 
-    assert selections == {"resname L01", "resname L02"}
-    assert not selections & {":1", ":2", "resid 1", "resid 2"}
+    assert selections == {"(resname L01) and not name H*", "(resname L02) and not name H*"}
+    assert not any(token in selection for selection in selections for token in (":1", ":2", "resid"))
 
 
 def test_custom_ligand_targets_replace_the_defaults() -> None:
@@ -128,7 +128,7 @@ def test_custom_ligand_targets_replace_the_defaults() -> None:
     assert all(i.endswith(("_src", "_dst")) for i in ids), ids
 
     rmsd = [n for n in result.analysis_nodes if n.id.startswith("scope_ligand_rmsd_")]
-    assert {node.selection for node in rmsd} == {"resname MOL", "resname LIG"}
+    assert {node.selection for node in rmsd} == {"(resname MOL) and not name H*", "(resname LIG) and not name H*"}
 
 
 def test_a_ligand_target_validates_its_own_label() -> None:
@@ -137,4 +137,4 @@ def test_a_ligand_target_validates_its_own_label() -> None:
     target = LigandTarget(label="lig1", selection="resname L01")
     assert target.selection == "resname L01"
     assert target.binding_site_selection is None
-    assert target.binding_site_for() == "protein and around 5 (resname L01)"
+    assert target.binding_site_for() == "(byres (protein and around 5 (resname L01))) and not name H*"

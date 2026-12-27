@@ -318,13 +318,15 @@ class LigandTarget:
         mask: ``FlowRBFEOptProduction`` places its two ligands at ``:1``/``:2``, but
         passing ``":1"`` here selects no atoms.
     binding_site_selection : str, optional
-        Defaults to ``"protein and around 5 (<selection>)"`` -- the shipped default
-        rewritten around this ligand rather than around ``resname LIG``.
+        Defaults to ``"(byres (protein and around 5 (<selection>))) and not name H*"``
+        -- the shipped default rewritten around this ligand rather than around
+        ``resname LIG``: the heavy atoms of every protein residue with an atom within
+        5 angstrom of the ligand.
 
     Examples
     --------
     >>> LigandTarget(label="lig1", selection="resid 1").binding_site_for()
-    'protein and around 5 (resid 1)'
+    '(byres (protein and around 5 (resid 1))) and not name H*'
     """
 
     label: str
@@ -340,7 +342,7 @@ class LigandTarget:
         """Return the binding-site selection to use for this ligand."""
         if self.binding_site_selection is not None:
             return self.binding_site_selection
-        return f"protein and around 5 ({self.selection})"
+        return f"(byres (protein and around 5 ({self.selection}))) and not name H*"
 
 
 def _split_by_env(
@@ -383,7 +385,9 @@ def _ligand_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWor
     del target
     return LigandRMSD(
         wnid,
-        ligand_selection=spec.effective_ligand_selection,
+        # Heavy atoms, fitted on themselves: the ligand's internal shape.  Hydrogens are
+        # left out because methyl and hydroxyl rotation would otherwise dominate.
+        ligand_selection=f"({spec.effective_ligand_selection}) and not name H*",
         fit_selection=None,
         reference_frame=0,
         analysis_label=spec.analysis_label,
@@ -702,7 +706,11 @@ class AnalysisSpec:
         Node factories wired *after* every node from ``factories`` and
         ``derived_factories``.
     ligand_selection, protein_selection, binding_site_selection : str
-        MDAnalysis selection strings shared by every factory.
+        MDAnalysis selection strings shared by every factory.  The ligand RMSD uses
+        the heavy atoms of ``ligand_selection`` fitted on themselves, so it measures
+        the ligand's internal shape and not its position in the pocket.  The binding
+        site is chosen once, on the reference frame, as whole residues: the heavy
+        atoms of every protein residue with an atom within 5 angstrom of the ligand.
     protein_rmsd_mask : str
         Selection used both as the protein RMSD mask and as the fit selection.
     water_selection : str
@@ -756,7 +764,7 @@ class AnalysisSpec:
 
     ligand_selection: str = "resname LIG"
     protein_selection: str = "protein"
-    binding_site_selection: str = "protein and around 5 resname LIG"
+    binding_site_selection: str = "(byres (protein and around 5 (resname LIG))) and not name H*"
     protein_rmsd_mask: str = "protein and backbone"
     water_selection: str = "resname WAT HOH H2O TIP3 TIP4 TIP5 SOL"
 

@@ -186,11 +186,14 @@ def test_an_empty_selection_is_refused() -> None:
 
 
 def _ligand_selections(result: Any) -> set[str]:
-    """The ``selection`` of every created node that selects a ligand by resname (the ligand RMSDs)."""
+    """The ligand selection of every ligand RMSD node, without its heavy-atom clause."""
+    suffix = ") and not name H*"
     return {
-        n.selection
+        n.selection[1 : -len(suffix)]
         for n in result.created_nodes
-        if isinstance(getattr(n, "selection", None), str) and n.selection.startswith("resname")
+        if isinstance(getattr(n, "selection", None), str)
+        and n.selection.startswith("(resname")
+        and n.selection.endswith(suffix)
     }
 
 
