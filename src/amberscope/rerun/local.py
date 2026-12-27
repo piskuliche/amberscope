@@ -36,7 +36,10 @@ class LocalTrial:
     directory : Path
         Folder holding the trial's topology (``.parm7``), per-window trajectories
         (``<leg>_<system>_<lambda>.nc``) and, optionally, its exchange log
-        (``remd_<system>.log``).  The files are linked or copied from here; the folder
+        (``remd_<system>.log``) and reference structure
+        (``<leg>ref_<system>_<lambda>.rst7``).  With the reference structure present the
+        RMSD analyses measure from it, as in a live run; without it they measure from
+        the first analysed frame.  The files are linked or copied from here; the folder
         itself is not modified.
     trial : int
         Trial number.

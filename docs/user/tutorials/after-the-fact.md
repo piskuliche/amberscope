@@ -124,6 +124,10 @@ windows of 100 frames each, take about five minutes on 8 cores.
 A spec with the replica-exchange diagnostics needs an exchange log in every trial folder, and is
 refused otherwise.
 
+If a trial folder also holds the run's reference structure (`<leg>ref_<system>_<lambda>.rst7`, the
+file the engine was given as `-ref`), the RMSD analyses measure from it, as they do in a live run.
+Without it they measure from the first analysed frame, and the numbers differ.
+
 ### If you need to wire the flow yourself
 
 `ScopeRerunFlow` is the narrow, no-S3 layer: hand it `ScopeRerunSource` nodes and it wires the

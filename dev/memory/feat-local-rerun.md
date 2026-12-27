@@ -10,6 +10,7 @@ Adds a public one-call way to re-analyse a finished run whose files are on local
 ## Gotchas & decisions
 - A local rerun previously needed two private staging helpers (`_seed_system_dir`, `write_artifact_map`) because `Pipeline` refuses a system directory with no declared starting artifact.
 - `ScopeRerunFlow` attaches every factory to every source, so a replica-exchange spec on a trial without an exchange log builds nodes whose input never arrives; the helper refuses that combination up front.
+- `classify_file` took a production trial's per-window reference (`complexref_x_0.00000.rst7`) for a window restart and `write_artifact_map` then refused the folder; the `ref` stem now decides first. With the reference present the RMSD nodes measure from it (frame 0 is non-zero); without it they fall back to the first frame, so the two reruns give different numbers (TYK2 decoupled pose RMSD, three trials: 3.53 / 3.45 / 3.28 A from the reference, 5.07 / 3.51 / 2.82 A from the first frame).
 - Node ids are `t<trial>_<leg>_<flow_name>` (default `flow_name="abfe"`); the analysis folder names follow from them.
 
 ## Validation

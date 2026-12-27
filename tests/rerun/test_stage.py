@@ -69,6 +69,9 @@ def test_a_reference_restart_is_not_mistaken_for_a_lambda_window() -> None:
     """
     assert stage.classify_file(Path("complex_jmc28_0.00000.rst7")) == stage.KIND_RESTART
     assert stage.classify_file(Path("complexref_jmc28.rst7")) == stage.KIND_REFERENCE
+    # A production trial's own folder carries the λ key on the reference too.
+    assert stage.classify_file(Path("complexref_jmc28_0.00000.rst7")) == stage.KIND_REFERENCE
+    assert stage.classify_file(Path("binderref_jmc28_0.00000.rst7")) == stage.KIND_REFERENCE
 
 
 # ---------------------------------------------------------------------------
