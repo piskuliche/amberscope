@@ -44,8 +44,10 @@ token is stored. The source archive carries `src/amberscope`, `pyproject.toml`, 
 
 Two things are set up once, outside this repository: a trusted publisher for the `amberscope`
 project on PyPI that names the mirror, the workflow file and the `pypi` environment; and the `pypi`
-environment in the mirror. Give that environment a required reviewer, so that a pushed tag waits
-for approval before anything is uploaded. A version cannot be uploaded to PyPI twice.
+environment in the mirror. That environment accepts deployments from version tags only. It has no
+required reviewer (the mirror's plan does not offer one for a private repository), so a version tag
+that reaches the mirror publishes without a further approval step. A version cannot be uploaded to
+PyPI twice.
 
 amberscope is also available in the GitLab mirror (`gitlab.com/RutgersLBSR/amberscope`) for anyone who prefers to install from there, though the GitHub repository is the primary source.
 
