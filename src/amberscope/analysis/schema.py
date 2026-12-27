@@ -86,6 +86,8 @@ from amberstudio.artifacts.analysis import (
 )
 
 from amberscope.artifacts.analysis import (
+    ScopeLigandPoseRMSDBlockSummaryCSVFile,
+    ScopeLigandPoseRMSDDataFile,
     AnalysisReportHTML,
     ContactBarcodePlotPNG,
     ContactFrequencyBlockSummaryCSVFile,
@@ -469,6 +471,7 @@ _RMSF_KEYS: tuple[Column, ...] = (
 SCHEMAS: dict[type, AnalysisSchema] = {
     # ------------------------------------------------------------ frame-dense
     LigandRMSDDataFile: _dat_series("Ligand RMSD"),
+    ScopeLigandPoseRMSDDataFile: _dat_series("Ligand pose RMSD"),
     ProteinRMSDDataFile: _dat_series("Protein RMSD"),
     BindingSiteRMSDDataFile: _dat_series("Binding-site RMSD"),
     WatpocketCSVFile: AnalysisSchema(
@@ -562,6 +565,7 @@ SCHEMAS: dict[type, AnalysisSchema] = {
     ),
     # ------------------------------------------------------------- reductions
     LigandRMSDBlockSummaryCSVFile: _block_summary("Ligand RMSD", "angstrom"),
+    ScopeLigandPoseRMSDBlockSummaryCSVFile: _block_summary("Ligand pose RMSD", "angstrom"),
     ProteinRMSDBlockSummaryCSVFile: _block_summary("Protein RMSD", "angstrom"),
     BindingSiteRMSDBlockSummaryCSVFile: _block_summary("Binding-site RMSD", "angstrom"),
     ProteinLigandHBondBlockSummaryCSVFile: _block_summary("Hydrogen bonds", "count"),

@@ -51,6 +51,8 @@ from amberscope.artifacts.analysis import (  # noqa: E402
     ProLIFLigNetworkHTML,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
+    ScopeLigandPoseRMSDBlockSummaryCSVFile,
+    ScopeLigandPoseRMSDDataFile,
     ScopeTrialReportHTML,
     ScopeREMConvergenceCSV,
     ScopeREMDiffusionCSV,
@@ -164,11 +166,12 @@ def _write_prolif_contacts(directory: Path) -> Path:
 def _write_all(directory: Path) -> dict[type, Path]:
     """Materialize one hand-built fixture per artifact class that has a plotter."""
     paths: dict[type, Path] = {}
-    for dat_type in (LigandRMSDDataFile, ProteinRMSDDataFile, BindingSiteRMSDDataFile):
+    for dat_type in (LigandRMSDDataFile, ScopeLigandPoseRMSDDataFile, ProteinRMSDDataFile, BindingSiteRMSDDataFile):
         paths[dat_type] = _write_dat(directory, dat_type)
 
     for block_type, label in (
         (LigandRMSDBlockSummaryCSVFile, "ligand-rmsd"),
+        (ScopeLigandPoseRMSDBlockSummaryCSVFile, "scope-ligand-pose-rmsd"),
         (ProteinRMSDBlockSummaryCSVFile, "protein-rmsd"),
         (BindingSiteRMSDBlockSummaryCSVFile, "binding-site-rmsd"),
         (ProteinLigandHBondBlockSummaryCSVFile, "protein-ligand-hbonds"),

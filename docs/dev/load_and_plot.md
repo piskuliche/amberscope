@@ -145,7 +145,7 @@ plot.ridgeline(frame, *, group, x, y, title=None, overlap=0.7)
 ```
 
 `overlay=` names a column whose distinct values become one trace each — that is how the report
-draws three RMSD selections on a shared axis.
+draws its four RMSD selections on a shared axis.
 
 `ridgeline` stacks one filled curve per distinct value of `group`, offset vertically, on a shared
 `x` axis — the replica-exchange occupancy profiles use it. It is built as offset traces on a single

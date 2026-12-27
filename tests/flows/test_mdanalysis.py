@@ -18,6 +18,7 @@ def test_flow_wires_one_node_per_factory_off_the_root() -> None:
 
     assert sorted(node.id for node in flow.analysis_nodes) == [
         "binding_site_rmsd_demo",
+        "ligand_pose_rmsd_demo",
         "ligand_rmsd_demo",
         "protein_rmsd_demo",
     ]

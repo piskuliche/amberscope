@@ -44,8 +44,8 @@ def test_the_tutorial_snippet_builds_the_quoted_graph() -> None:
     assert nx.is_directed_acyclic_graph(flow.dag)
     assert len(result.targets) == 2  # one complex, one binder
     assert len(result.slices) == 2  # one window each
-    assert len(result.analysis_nodes) == 17
-    assert len(result.created_nodes) == 21  # 2 slices + 17 + collector + reporter
+    assert len(result.analysis_nodes) == 19
+    assert len(result.created_nodes) == 23  # 2 slices + 19 + collector + reporter
 
 
 def test_ligand_scoped_factories_run_twice_and_shared_ones_once() -> None:
@@ -70,6 +70,8 @@ def test_ligand_scoped_factories_run_twice_and_shared_ones_once() -> None:
         "scope_contacts_t1_complex_rbfeopt_last_lig2",
         "scope_hbonds_t1_complex_rbfeopt_last_lig1",
         "scope_hbonds_t1_complex_rbfeopt_last_lig2",
+        "scope_ligand_pose_rmsd_t1_complex_rbfeopt_last_lig1",
+        "scope_ligand_pose_rmsd_t1_complex_rbfeopt_last_lig2",
         "scope_ligand_rmsd_t1_binder_rbfeopt_last_lig1",
         "scope_ligand_rmsd_t1_binder_rbfeopt_last_lig2",
         "scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1",

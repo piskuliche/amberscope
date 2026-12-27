@@ -237,6 +237,51 @@ Renders an interactive HTML dashboard combining all available analysis outputs.
 
 **Note:** Because this node requires every analysis artifact as input, it is a *terminal* factory and is only usable with a spec that produces all of them. It is excluded from `AnalysisSpec.default()`.
 
+## Ligand pose RMSD
+
+### ScopeLigandPoseRMSD
+
+```python
+from amberscope.worknodes import ScopeLigandPoseRMSD
+
+node = ScopeLigandPoseRMSD(
+    wnid="ligand_pose_rmsd",
+    ligand_selection="(resname LIG) and not name H*",
+    fit_selection="protein and backbone",
+)
+```
+
+Reports the ligand heavy-atom RMSD after superposing each frame on the protein backbone, so it
+measures how far the ligand has moved or turned in the pocket. amberstudio's `LigandRMSD` fits each
+frame on the ligand itself and therefore measures only a change of its internal shape: a ligand that
+leaves the pocket intact scores near zero there. Defined in
+`src/amberscope/worknodes/analysis/poses.py` as a subclass of amberstudio's `BaseMaskedRMSD`.
+
+**Inputs:** `BaseTopologyFile` + `BaseTrajectoryFile`; optional `BaseStructureReferenceFile`.
+
+**Outputs:**
+- `ScopeLigandPoseRMSDDataFile` -- `frame time_ps ligand_pose_rmsd_angstrom` series
+- `ScopeLigandPoseRMSDBlockSummaryCSVFile` -- only with `block_average=True`
+
+**Parameters:**
+- `ligand_selection` : `str`, default `"resname LIG and not name H*"` -- MDAnalysis selection of the reported atoms.
+- `fit_selection` : `str`, default `"protein and backbone"` -- MDAnalysis selection each frame is superposed on. Must not include the ligand.
+- `reference_frame` : `int`, default `0` -- used unless a `BaseStructureReferenceFile` is supplied.
+- Block-averaging knobs, `analysis_label` and `logger` as in `BaseMaskedRMSD`.
+
+**Injection:** the `_ligand_pose_rmsd` factory, part of `AnalysisSpec.rmsd()` and
+`AnalysisSpec.default()`. It is `@per_ligand` and `@requires("protein", "ligand")`: it builds
+`ligand_selection` as `"(<ligand selection>) and not name H*"`, fits on `protein_rmsd_mask`, and is
+gated off the binder, vacuum and target legs.
+
+**Why a separate node, not a second `LigandRMSD`:** `ScopeTrialCollector`, `AnalysisHTMLReport` and
+`ScopeS3AnalysisBackup` all key on the artifact class, so two `LigandRMSD` nodes in one chain would
+write the same artifact type and could not be told apart downstream.
+
+**Caveat:** the fit uses the stored coordinates, so the ligand and the protein must be in the same
+periodic image in every frame; a trajectory where the engine wrapped one away from the other shows a
+jump of a box length.
+
 ## Pocket hydration: migrated from amberstudio
 
 ### Watpocket

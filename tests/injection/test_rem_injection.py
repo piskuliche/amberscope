@@ -120,7 +120,7 @@ def test_rem_preset_is_one_root_nine_derived_and_a_terminal() -> None:
 
 
 def test_rem_is_not_in_the_default_preset() -> None:
-    """Opt-in on purpose: a default ABFE run already injects 72 nodes.
+    """Opt-in on purpose: a default ABFE run already injects 80 nodes.
 
     REM only applies to exchange-enabled runs, so adding eleven unconditional nodes per
     target would be a large cost for a diagnostic most runs cannot use.
@@ -128,13 +128,13 @@ def test_rem_is_not_in_the_default_preset() -> None:
     default = AnalysisSpec.default()
     assert not any(is_target_attached(f) for f in default.factories)
     assert not any(is_target_attached(f) for f in default.derived_factories)
-    assert len(default) == 7
+    assert len(default) == 8
 
 
 def test_rem_composes_with_default_under_or() -> None:
     combined = AnalysisSpec.default() | AnalysisSpec.rem()
-    assert len(combined) == 7 + 11
-    assert len(combined.factories) == 6  # 5 default + the replay root
+    assert len(combined) == 8 + 11
+    assert len(combined.factories) == 7  # 6 default + the replay root
 
 
 def test_rem_factories_carry_no_capability_requirements() -> None:

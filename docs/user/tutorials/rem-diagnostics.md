@@ -121,7 +121,7 @@ spec = AnalysisSpec.rem(rem_exchange_interval=2.0, rem_blocks=4)
 ## Combining with trajectory analysis
 
 `.rem()` is deliberately **not** part of `.default()`: a default ABFE production run already adds
-72 nodes, and this puts 11 more on every target. When you do want both, compose them and use the
+80 nodes, and this puts 11 more on every target. When you do want both, compose them and use the
 narrower selector:
 
 ```python

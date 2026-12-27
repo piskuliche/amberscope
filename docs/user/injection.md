@@ -182,19 +182,27 @@ spec = AnalysisSpec.rmsd(
 
 | Preset | Factories | Count | Notes |
 |--------|-----------|-------|-------|
-| `.rmsd()` | Ligand RMSD, Protein RMSD, Binding-site RMSD | 3 | From amberstudio |
+| `.rmsd()` | Ligand RMSD, Ligand pose RMSD, Protein RMSD, Binding-site RMSD | 4 | Ligand pose RMSD from amberscope; the rest from amberstudio |
 | `.rmsf()` | Binding-site RMSF | 1 | From amberstudio |
 | `.hbonds()` | Protein-ligand hydrogen bonds | 1 | From amberstudio |
 | `.contacts()` | Protein-ligand contacts (ProLIF), **+ derived** contact-frequency summary and contact barcode | 1 + 2 derived | From amberscope |
 | `.bridges()` | Salt bridges, water bridges | 2 | From amberscope |
 | `.dihedrals()` | Ligand rotatable-bond dihedrals | 1 | From amberscope |
 | `.report()` | Analysis HTML report | 1 terminal | Fans in over both levels |
-| `.default()` | Ligand / protein / binding-site RMSD, Contacts, HBonds, **+ the 2 derived contact factories** | 5 + 2 derived | Excludes `.report()`, RMSF, bridges and dihedrals |
+| `.default()` | Ligand / ligand pose / protein / binding-site RMSD, Contacts, HBonds, **+ the 2 derived contact factories** | 6 + 2 derived | Excludes `.report()`, RMSF, bridges and dihedrals |
 | `.rem()` | Replica-exchange walker diffusion | 1 + 9 derived + 1 terminal | Attaches to the **target**, not a slice |
 
-**`.default()` is exactly** `_ligand_rmsd`, `_protein_rmsd`, `_binding_site_rmsd`, `_contacts`,
-`_hbonds`, plus the derived `_contact_frequency` and `_contact_barcode`. It does **not** include
-RMSF, bridges, dihedrals or the report — compose those in explicitly.
+**`.default()` is exactly** `_ligand_rmsd`, `_ligand_pose_rmsd`, `_protein_rmsd`,
+`_binding_site_rmsd`, `_contacts`, `_hbonds`, plus the derived `_contact_frequency` and
+`_contact_barcode`. It does **not** include RMSF, bridges, dihedrals or the report — compose those
+in explicitly.
+
+**Two ligand RMSDs, two questions.** `_ligand_rmsd` (`LigandRMSD`) fits each frame on the ligand
+itself, so it removes the ligand's translation and rotation and reports only a change of its
+internal shape; a ligand that slides out of the pocket intact scores near zero. `_ligand_pose_rmsd`
+(`ScopeLigandPoseRMSD`) fits each frame on `protein_rmsd_mask` and measures the ligand heavy atoms
+without fitting them, so it reports how far the ligand has moved or turned in the pocket. It needs
+both a protein and a ligand, so it is gated off the binder, vacuum and target legs.
 
 **`.report()` is excluded from `.default()`** because `AnalysisHTMLReport` is only worth building
 over a spec that produces the artifacts its cards draw. (It no longer *crashes* on a partial input
@@ -247,7 +255,7 @@ Its shared parameters are `rem_exchange_interval` (default `1.0`, i.e. rates per
 and `rem_blocks` (default `2`, the convergence-check block count).
 
 `.rem()` is deliberately **not** part of `.default()`: a default ABFE production run already injects
-72 nodes, and this adds 11 per target on top.
+80 nodes, and this adds 11 per target on top.
 
 ### Shared parameters
 
@@ -291,19 +299,19 @@ The injector enforces this by creating one complete analysis chain per `(target,
 
 `FlowABFEProduction` with the shipped defaults has 4 complex + 2 binder production trials.
 
-With `states=("first", "last")` (2 windows), `AnalysisSpec.default()` (5 factories + 2 derived) and
-the default `enforce_env=True`, the complex leg keeps all 5 factories and both derived nodes, while
+With `states=("first", "last")` (2 windows), `AnalysisSpec.default()` (6 factories + 2 derived) and
+the default `enforce_env=True`, the complex leg keeps all 6 factories and both derived nodes, while
 the ligand-only binder leg keeps only `_ligand_rmsd`:
 
 ```
-4 × 2 × (1 slice + 5 analysis + 2 derived)  =  64
+4 × 2 × (1 slice + 6 analysis + 2 derived)  =  72
 2 × 2 × (1 slice + 1 analysis)              =   8
                                              ----
-                                               72  slices + analysis nodes
+                                               80  slices + analysis nodes
                                              +  1  collector
                                              +  1  reporter
                                              ----
-                                               74  == len(result.created_nodes)
+                                               82  == len(result.created_nodes)
 ```
 
 Keep `AnalysisSpec.default()` lean, and narrow `select=` / `states=` when the graph gets uncomfortable.
@@ -374,7 +382,7 @@ inject_analysis(flow, spec, ligands=(
 
 ### What is shared, and what is duplicated
 
-Duplicated per ligand: everything marked `@per_ligand` — ligand RMSD, binding-site RMSD/RMSF,
+Duplicated per ligand: everything marked `@per_ligand` — ligand RMSD, ligand pose RMSD, binding-site RMSD/RMSF,
 H-bonds, contacts (and the contact-frequency and barcode nodes derived from them), salt and water
 bridges, dihedrals — plus one `AnalysisHTMLReport` each.
 

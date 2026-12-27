@@ -71,6 +71,8 @@ from amberstudio.artifacts.analysis import (
 from amberstudio.primitives import dirpath_t
 
 from amberscope.artifacts.analysis import (
+    ScopeLigandPoseRMSDBlockSummaryCSVFile,
+    ScopeLigandPoseRMSDDataFile,
     AnalysisReportHTML,
     ContactBarcodePlotPNG,
     ContactFrequencyBlockSummaryCSVFile,
@@ -170,6 +172,8 @@ SCOPE_ANALYSIS_ARTIFACT_TYPES: tuple[Type[BaseArtifact], ...] = (
     ContactBarcodePlotPNG,
     WatpocketCSVFile,
     WatpocketDrawPDB,
+    ScopeLigandPoseRMSDDataFile,
+    ScopeLigandPoseRMSDBlockSummaryCSVFile,
     ScopeREMWalkerTrajectoryCSV,
     ScopeREMAcceptanceMatrixCSV,
     ScopeREMDiffusionCSV,

@@ -61,18 +61,18 @@ Expected output:
 ```
 Targets: 6
 Slices: 12
-Analysis nodes: 28
+Analysis nodes: 36
 Collector: <ScopeTrialCollector ...>
 Reporter: <ScopeTrialReport ...>
-Total new nodes: 42
+Total new nodes: 50
 ```
 
 The math: 6 production trials (4 complex + 2 binder) × 2 windows (first, last) = 12 slices.
-`AnalysisSpec.rmsd()` has 3 factories — ligand, protein, and binding-site RMSD — but only the
-ligand one survives on the **binder** leg, which is ligand-only and has no protein to align to
-(`enforce_env=True`, the default, gates the other two out). So the analysis nodes are
-`4 × 2 × 3 + 2 × 2 × 1 = 28`, and the total is `12 slices + 28 analysis + 1 collector + 1 reporter
-= 42`.
+`AnalysisSpec.rmsd()` has 4 factories — ligand, ligand pose, protein, and binding-site RMSD — but
+only the ligand one survives on the **binder** leg, which is ligand-only and has no protein to align
+to (`enforce_env=True`, the default, gates the other three out). So the analysis nodes are
+`4 × 2 × 4 + 2 × 2 × 1 = 36`, and the total is `12 slices + 36 analysis + 1 collector + 1 reporter
+= 50`.
 
 The gated factories are not lost silently — each one is listed in `result.skipped` as a
 `(target_id, factory_name, missing_capabilities)` triple.
@@ -105,7 +105,7 @@ Mind these invariants when designing your analysis:
 
 1. **One analysis chain per (target, window).** Two `ScopeStateSlice` nodes feeding one analysis node both emit the same trajectory artifact and trip the scheduler's ancestor-collision guard.
 
-2. **Window count drives node explosion.** A default `FlowABFEProduction` (6 production trials) with `states=("first", "last")` (2 windows) and `AnalysisSpec.default()` (5 factories) = `6 × 2 × (1 slice + 5 analysis) = 72` new nodes plus collector and reporter. Keep your spec and state list lean, and narrow `select=` when needed.
+2. **Window count drives node explosion.** A default `FlowABFEProduction` (6 production trials) with `states=("first", "last")` (2 windows) and `AnalysisSpec.default()` (6 factories + 2 derived) = `4 × 2 × (1 slice + 6 analysis + 2 derived) + 2 × 2 × (1 slice + 1 analysis) = 80` new nodes plus collector and reporter (the binder leg keeps only the ligand RMSD). Keep your spec and state list lean, and narrow `select=` when needed.
 
 3. **Matched amberstudio version required.** An old amberstudio that still defines `ProteinLigandContacts` et al. crashes at import time when installed alongside amberscope, because class-name and artifact-prefix namespaces are global and flat. Always use a matched pair.
 

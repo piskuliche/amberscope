@@ -39,6 +39,7 @@ from amberscope.artifacts.analysis import (
     ProLIFContactsCSVFile,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
+    ScopeLigandPoseRMSDDataFile,
     WatpocketCSVFile,
 )
 from amberstudio.artifacts.analysis import (
@@ -197,7 +198,12 @@ def test_rmsd_dat_classes_resolve_to_the_whitespace_dialect() -> None:
 
     from amberscope.analysis.schema import DIALECT_WHITESPACE_DAT
 
-    for artifact_type in (LigandRMSDDataFile, ProteinRMSDDataFile, BindingSiteRMSDDataFile):
+    for artifact_type in (
+        LigandRMSDDataFile,
+        ScopeLigandPoseRMSDDataFile,
+        ProteinRMSDDataFile,
+        BindingSiteRMSDDataFile,
+    ):
         schema = schema_for(artifact_type)
         assert schema is not None
         assert schema.dialect == DIALECT_WHITESPACE_DAT, (

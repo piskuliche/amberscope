@@ -65,6 +65,8 @@ from amberscope.analysis import (
     schema_for,
 )
 from amberscope.artifacts.analysis import (
+    ScopeLigandPoseRMSDBlockSummaryCSVFile,
+    ScopeLigandPoseRMSDDataFile,
     AnalysisReportHTML,
     ContactBarcodePlotPNG,
     ContactFrequencyBlockSummaryCSVFile,
@@ -82,9 +84,10 @@ __all__ = ("AnalysisHTMLReport",)
 
 logger = logging.getLogger(__name__)
 
-#: The three RMSD series, in the order they are drawn on the shared axis.
+#: The four RMSD series, in the order they are drawn on the shared axis.
 _RMSD_SERIES: tuple[tuple[str, type, type], ...] = (
     ("ligand", LigandRMSDDataFile, LigandRMSDBlockSummaryCSVFile),
+    ("ligand_pose", ScopeLigandPoseRMSDDataFile, ScopeLigandPoseRMSDBlockSummaryCSVFile),
     ("protein", ProteinRMSDDataFile, ProteinRMSDBlockSummaryCSVFile),
     ("binding_site", BindingSiteRMSDDataFile, BindingSiteRMSDBlockSummaryCSVFile),
 )
@@ -223,8 +226,8 @@ def _tidy(series: dict[str, pd.DataFrame], *, value_columns: Optional[dict[str, 
 def _rmsd_overlay_html(series: dict[str, pd.DataFrame], bundle: plot.PlotlyBundle) -> str:
     """One plot, one trace per RMSD selection, on a shared time axis.
 
-    Replaces three near-identical single-trace cards: the whole point of the
-    three RMSDs is to compare them, which three separate y-scales prevent.
+    One card rather than one per series: the whole point of the RMSDs is to
+    compare them, which separate y-scales prevent.
     """
     if not series:
         return _missing_html("No RMSD series found.")
@@ -486,6 +489,8 @@ def _torsion_trace_plot_html(
     input_artifact_types=(
         LigandRMSDDataFile,
         LigandRMSDBlockSummaryCSVFile,
+        ScopeLigandPoseRMSDDataFile,
+        ScopeLigandPoseRMSDBlockSummaryCSVFile,
         ProteinRMSDDataFile,
         ProteinRMSDBlockSummaryCSVFile,
         BindingSiteRMSDDataFile,
@@ -679,6 +684,8 @@ class AnalysisHTMLReport(BaseSingleWorkNode):
             for name in (
                 "LigandRMSDDataFile",
                 "LigandRMSDBlockSummaryCSVFile",
+                "ScopeLigandPoseRMSDDataFile",
+                "ScopeLigandPoseRMSDBlockSummaryCSVFile",
                 "ProteinRMSDDataFile",
                 "ProteinRMSDBlockSummaryCSVFile",
                 "BindingSiteRMSDDataFile",

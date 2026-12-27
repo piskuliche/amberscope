@@ -44,17 +44,17 @@ def test_the_tutorial_snippet_builds_the_quoted_graph() -> None:
 
     assert len(result.targets) == 6  # 4 complex + 2 binder production trials
     assert len(result.slices) == 12  # 6 targets x 2 windows
-    assert len(result.analysis_nodes) == 68
+    assert len(result.analysis_nodes) == 76
     assert isinstance(result.collector, ScopeTrialCollector)
     assert isinstance(result.reporter, ScopeTrialReport)
-    assert len(result.created_nodes) == 82  # 12 + 68 + collector + reporter
+    assert len(result.created_nodes) == 90  # 12 + 76 + collector + reporter
 
     assert nx.is_directed_acyclic_graph(flow.dag)
 
 
 def test_the_arithmetic_the_page_walks_through() -> None:
-    """``4 x 2 x 8 + 2 x 2 x 1 = 68``: the complex leg keeps all eight factories
-    (5 direct + 2 derived + 1 terminal report), the ligand-only binder leg keeps one."""
+    """``4 x 2 x 9 + 2 x 2 x 1 = 76``: the complex leg keeps all nine factories
+    (6 direct + 2 derived + 1 terminal report), the ligand-only binder leg keeps one."""
     require_prolif()
     require_plotly()
     _, result = _inject()
@@ -62,9 +62,9 @@ def test_the_arithmetic_the_page_walks_through() -> None:
     complex_nodes = [n for n in result.analysis_nodes if "_complex_" in n.id]
     binder_nodes = [n for n in result.analysis_nodes if "_binder_" in n.id]
 
-    assert len(complex_nodes) == 4 * 2 * 8 == 64
+    assert len(complex_nodes) == 4 * 2 * 9 == 72
     assert len(binder_nodes) == 2 * 2 * 1 == 4
-    assert len(complex_nodes) + len(binder_nodes) == 68
+    assert len(complex_nodes) + len(binder_nodes) == 76
 
 
 def test_environment_gating_leaves_the_binder_leg_only_ligand_rmsd() -> None:
@@ -84,11 +84,13 @@ def test_environment_gating_leaves_the_binder_leg_only_ligand_rmsd() -> None:
         "contact_frequency",
         "contacts",
         "hbonds",
+        "ligand_pose_rmsd",
         "protein_rmsd",
         "report",
     }
-    # Two binder targets x two windows x seven gated factories.
-    assert len(result.skipped) == 14
+    # Two binder targets x eight gated factories (`skipped` is keyed per target,
+    # not per window: gating depends only on the environment).
+    assert len(result.skipped) == 2 * 8
     for _target, _factory, missing in result.skipped:
         assert "protein" in missing
 
