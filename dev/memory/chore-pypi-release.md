@@ -19,5 +19,6 @@ Makes amberscope publishable on PyPI: packaging fixes and a tag-triggered publis
 - 1526 tests pass against amberstudio 1.1.3 from PyPI; wheel built with `python -m build` holds 54 modules, installs into an empty venv with PyPI dependencies only, imports, and provides `scopererun`.
 
 ## Promotion candidates
+- [RESOURCES] PyPI release path: project `amberscope`; publishing repository `piskuliche/amberscope` (mirror); workflow `publish-pypi.yml`; GitHub environment `pypi`; trigger = bare-version tag on `main` — the trusted publisher on PyPI must name exactly these four.
 - [SKILL:operator] A PyPI release is a bare-version tag on `main`; `publish-pypi.yml` runs in the piskuliche/amberscope mirror and uploads by trusted publishing from its `pypi` environment — the same tag triggers the GitLab registry job and the docs release.
 - [SKILL:techlead] hatch `packages` belongs under `[tool.hatch.build.targets.wheel]`, never `[tool.hatch.build]` — otherwise a wheel built from the sdist is empty.

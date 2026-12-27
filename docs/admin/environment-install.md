@@ -42,6 +42,11 @@ package, and uploads them through PyPI trusted publishing from the `pypi` GitHub
 token is stored. The source archive carries `src/amberscope`, `pyproject.toml`, `README.rst` and
 `LICENSE.txt` only. The same tag also runs the GitLab registry job and the docs release.
 
+Two things are set up once, outside this repository: a trusted publisher for the `amberscope`
+project on PyPI that names the mirror, the workflow file and the `pypi` environment; and the `pypi`
+environment in the mirror. Give that environment a required reviewer, so that a pushed tag waits
+for approval before anything is uploaded. A version cannot be uploaded to PyPI twice.
+
 amberscope is also available in the GitLab mirror (`gitlab.com/RutgersLBSR/amberscope`) for anyone who prefers to install from there, though the GitHub repository is the primary source.
 
 ## Required runtime dependencies
