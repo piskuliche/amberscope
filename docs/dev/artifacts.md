@@ -207,8 +207,8 @@ The derived diagnostics, all plain CSV:
 | `ScopeREMExchangeAcceptanceCSV` | `scope-rem-exchange-acceptance` | `P(accept \| walker, window)` and its attempt counts |
 | `ScopeREMExchangeFluxCSV` | `scope-rem-exchange-flux` | per-window rate constants, per-boundary walker flux |
 | `ScopeREMReplicaFlowCSV` | `scope-rem-replica-flow` | Trebst–Troyer `f(lambda)` and the suggested window density |
-| `ScopeREMRoundTripCSV` | `scope-rem-round-trip` | completed round trips per starting window |
-| `ScopeREMTraversalTimeCSV` | `scope-rem-traversal-time` | endpoint-to-endpoint durations, one row per traversal |
+| `ScopeREMRoundTripCSV` | `scope-rem-round-trip` | one-way end-to-end traversals (`traversals_count`) and there-and-back round trips (`round_trips_count`) per starting window |
+| `ScopeREMTraversalTimeCSV` | `scope-rem-traversal-time` | arrival-to-arrival durations between the two ends, one row per traversal after a walker's first |
 | `ScopeREMConvergenceCSV` | `scope-rem-convergence` | replica flow recomputed per block, as a stationarity check |
 | `ScopeREMWalkerDriftCSV` | `scope-rem-walker-drift` | per-`(walker, window)` net drift `k_up - k_down` |
 

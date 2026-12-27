@@ -131,7 +131,7 @@ result = inject_dual_topology_analysis(
 
 For finer control, build `LigandTarget` objects yourself and hand them to
 `inject_analysis(..., ligands=(...))`. A `LigandTarget` takes a `label`, a `selection`, and an
-optional `binding_site_selection` that defaults to `"protein and around 5 (<selection>)"`:
+optional `binding_site_selection` that defaults to `"(byres (protein and around 5 (<selection>))) and not name H*"`:
 
 ```python
 from amberscope.injection import AnalysisSpec, LigandTarget, inject_analysis
