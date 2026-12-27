@@ -3,7 +3,7 @@
 Contents, by submodule: ``csvfile`` and ``misc`` hold the classes migrated out of
 amberstudio (names, prefixes, suffixes and tags unchanged, deliberately); ``trialsummary``
 holds the per-trial aggregation artifacts; ``rem`` the thirteen replica-exchange classes;
-``manifest`` the derived ``ScopeAnalysisManifestJSON`` sidecar.
+``rmsd`` the ligand pose RMSD pair; ``manifest`` the derived ``ScopeAnalysisManifestJSON`` sidecar.
 
 **Importing this package has a side effect**: ``@fileartifact`` registers each class with
 ``ArtifactRegistry``.  Note that
@@ -23,6 +23,7 @@ from .csvfile import *  # noqa: F401,F403
 from .manifest import *  # noqa: F401,F403
 from .misc import *  # noqa: F401,F403
 from .rem import *  # noqa: F401,F403
+from .rmsd import *  # noqa: F401,F403
 from .trialsummary import *  # noqa: F401,F403
 
 __all__ = (
@@ -42,6 +43,8 @@ __all__ = (
     "ContactBarcodePlotPNG",
     "WatpocketCSVFile",
     "WatpocketDrawPDB",
+    "ScopeLigandPoseRMSDDataFile",
+    "ScopeLigandPoseRMSDBlockSummaryCSVFile",
     # -- replica-exchange walker diffusion (exchange axis, not the MD frame axis)
     "ScopeREMWalkerTrajectoryCSV",
     "ScopeREMAcceptanceMatrixCSV",

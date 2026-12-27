@@ -28,7 +28,7 @@ def _target() -> TargetNode:
 
 
 def test_presets_have_the_documented_node_counts() -> None:
-    assert len(AnalysisSpec.rmsd().factories) == 3
+    assert len(AnalysisSpec.rmsd().factories) == 4
     assert len(AnalysisSpec.ligand_rmsd().factories) == 1
     assert len(AnalysisSpec.protein_rmsd().factories) == 1
     assert len(AnalysisSpec.binding_site_rmsd().factories) == 1
@@ -37,14 +37,14 @@ def test_presets_have_the_documented_node_counts() -> None:
     assert len(AnalysisSpec.contacts().factories) == 1
     assert len(AnalysisSpec.bridges().factories) == 2
     assert len(AnalysisSpec.dihedrals().factories) == 1
-    assert len(AnalysisSpec.default().factories) == 5
+    assert len(AnalysisSpec.default().factories) == 6
 
     # Both contact presets carry the second level that feeds the report's three
     # contact cards and the S3 uploader.
     assert len(AnalysisSpec.contacts().derived_factories) == 2
     assert len(AnalysisSpec.default().derived_factories) == 2
     assert len(AnalysisSpec.contacts()) == 3
-    assert len(AnalysisSpec.default()) == 7
+    assert len(AnalysisSpec.default()) == 8
     assert len(AnalysisSpec.rmsd().derived_factories) == 0
 
 
@@ -61,6 +61,18 @@ def test_granular_rmsd_presets_build_the_documented_node_type() -> None:
     assert isinstance(site_node, BindingSiteRMSD)
 
 
+def test_ligand_pose_rmsd_factory_fits_on_the_protein_and_reads_ligand_heavy_atoms() -> None:
+    from amberscope.worknodes.analysis.poses import ScopeLigandPoseRMSD
+
+    spec = AnalysisSpec.rmsd()
+    assert spec.factories[1] is spec_module._ligand_pose_rmsd  # second in `.rmsd()`
+    node = spec_module._ligand_pose_rmsd(spec, "pose", _target())
+    assert isinstance(node, ScopeLigandPoseRMSD)
+    assert node.id == "pose"
+    assert node.selection == "(resname LIG) and not name H*"
+    assert node.fit_selection == spec.protein_rmsd_mask
+
+
 def test_report_preset_only_contributes_a_terminal_node() -> None:
     spec = AnalysisSpec.report()
     assert spec.factories == ()
@@ -71,8 +83,8 @@ def test_report_preset_only_contributes_a_terminal_node() -> None:
 
 def test_or_merges_factories_without_duplicates() -> None:
     merged = AnalysisSpec.rmsd() | AnalysisSpec.rmsd() | AnalysisSpec.hbonds()
-    assert len(merged.factories) == 4
-    assert len(merged) == 4
+    assert len(merged.factories) == 5  # four RMSD factories + hbonds
+    assert len(merged) == 5
 
 
 def test_or_keeps_the_left_hand_parameters() -> None:
@@ -100,7 +112,7 @@ def test_default_selections_are_heavy_atoms_of_whole_residues() -> None:
     """The ligand RMSD skips hydrogens; the binding site is whole residues, not stray atoms."""
     spec = AnalysisSpec()
     assert spec.effective_binding_site_selection == "(byres (protein and around 5 (resname LIG))) and not name H*"
-    ligand, _, site = (
+    ligand, _, _, site = (
         bound(f"node{index}", _target()) for index, bound in enumerate(AnalysisSpec.rmsd().bound_factories())
     )
     assert ligand.selection == "(resname LIG) and not name H*"
@@ -116,7 +128,7 @@ def test_contacts_are_analysed_on_every_frame_by_default() -> None:
 def test_bound_factories_match_the_documented_two_argument_signature() -> None:
     spec = AnalysisSpec.rmsd(ligand_selection="resname UNL")
     bound = spec.bound_factories()
-    assert len(bound) == 3
+    assert len(bound) == 4
 
     node = bound[0]("my_ligand_rmsd", _target())
     assert isinstance(node, LigandRMSD)
@@ -155,6 +167,7 @@ _FACTORY_REQUIREMENTS = {
     "_ligand_rmsd": (AnalysisSpec.ligand_rmsd().factories, frozenset({"ligand"})),
     "_dihedrals": (AnalysisSpec.dihedrals().factories, frozenset({"ligand"})),
     "_protein_rmsd": (AnalysisSpec.protein_rmsd().factories, frozenset({"protein"})),
+    "_ligand_pose_rmsd": ((spec_module._ligand_pose_rmsd,), frozenset({"protein", "ligand"})),
     "_binding_site_rmsd": (AnalysisSpec.binding_site_rmsd().factories, frozenset({"protein", "ligand"})),
     "_binding_site_rmsf": (AnalysisSpec.rmsf().factories, frozenset({"protein", "ligand"})),
     "_hbonds": (AnalysisSpec.hbonds().factories, frozenset({"protein", "ligand"})),
@@ -325,24 +338,37 @@ class TestFactoriesFor:
 
     def test_complex_env_keeps_every_default_factory(self) -> None:
         kept, skipped = AnalysisSpec.default().factories_for("complex")
-        assert len(kept) == 5
+        assert len(kept) == 6
         assert skipped == ()
 
     def test_binder_env_keeps_only_ligand_rmsd(self) -> None:
         spec = AnalysisSpec.default()
         kept, skipped = spec.factories_for("binder")
-        assert kept == (spec.factories[0],)  # `_ligand_rmsd` is first in `.default()`
-        assert len(skipped) == 4
+        assert kept == (spec_module._ligand_rmsd,)
+        assert spec.factories[0] is spec_module._ligand_rmsd  # first in `.default()`
+        # Pose RMSD, protein RMSD, binding-site RMSD, contacts, hbonds.
+        assert len(skipped) == 5
         for _factory, missing in skipped:
             assert "protein" in missing
 
     def test_target_env_keeps_only_protein_rmsd(self) -> None:
         spec = AnalysisSpec.default()
         kept, skipped = spec.factories_for("target")
-        assert kept == (spec.factories[1],)  # `_protein_rmsd` is second in `.default()`
-        assert len(skipped) == 4
+        assert kept == (spec_module._protein_rmsd,)
+        assert spec.factories[2] is spec_module._protein_rmsd  # third in `.default()`
+        # Ligand RMSD, pose RMSD, binding-site RMSD, contacts, hbonds.
+        assert len(skipped) == 5
         for _factory, missing in skipped:
             assert "ligand" in missing
+
+    def test_complex_env_keeps_the_ligand_pose_rmsd(self) -> None:
+        kept, _skipped = AnalysisSpec.rmsd().factories_for("complex")
+        assert spec_module._ligand_pose_rmsd in kept
+
+    def test_binder_env_drops_the_ligand_pose_rmsd(self) -> None:
+        kept, skipped = AnalysisSpec.rmsd().factories_for("binder")
+        assert spec_module._ligand_pose_rmsd not in kept
+        assert (spec_module._ligand_pose_rmsd, frozenset({"protein"})) in skipped
 
     def test_env_none_is_a_passthrough(self) -> None:
         spec = AnalysisSpec.default()
@@ -407,6 +433,7 @@ def test_a_derived_factory_inherits_its_parents_ligand_scope() -> None:
     "factory_name",
     [
         "_ligand_rmsd",
+        "_ligand_pose_rmsd",
         "_binding_site_rmsd",
         "_binding_site_rmsf",
         "_hbonds",

@@ -299,7 +299,7 @@ entry, its `__all__` export, and its line in the registry test's literal list.
 If the artifact should be consumed by an existing node, add it to that node's
 `input_artifact_types` — `AnalysisHTMLReport` (`src/amberscope/worknodes/analysis/report.py`) or
 `ScopeTrialCollector`'s `_CSV_TYPES` / `_TIME_SERIES_DAT_TYPES`
-(`src/amberscope/worknodes/trialcollect.py:128-150`, whose comment explains which artifacts are
+(`src/amberscope/worknodes/trialcollect.py:131-154`, whose comment explains which artifacts are
 deliberately excluded and why).
 
 ## S3 upload

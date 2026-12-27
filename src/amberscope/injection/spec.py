@@ -396,6 +396,23 @@ def _ligand_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWor
     )
 
 
+@per_ligand
+@requires("protein", "ligand")
+def _ligand_pose_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
+    del target
+    from amberscope.worknodes.analysis.poses import ScopeLigandPoseRMSD
+
+    return ScopeLigandPoseRMSD(
+        wnid,
+        ligand_selection=f"({spec.effective_ligand_selection}) and not name H*",
+        fit_selection=spec.protein_rmsd_mask,
+        reference_frame=0,
+        analysis_label=spec.analysis_label,
+        logger=spec.logger,
+        **_block_kwargs(spec),
+    )
+
+
 @requires("protein")
 def _protein_rmsd(spec: "AnalysisSpec", wnid: str, target: TargetNode) -> BaseWorkNode:
     del target
@@ -753,7 +770,7 @@ class AnalysisSpec:
     --------
     >>> spec = AnalysisSpec.rmsd() | AnalysisSpec.hbonds()
     >>> len(spec.factories)
-    4
+    5
     >>> AnalysisSpec.rmsd(ligand_selection="resname UNL").ligand_selection
     'resname UNL'
     """
@@ -937,9 +954,9 @@ class AnalysisSpec:
         --------
         >>> kept, skipped = AnalysisSpec.default().factories_for("binder")
         >>> len(kept), len(skipped)
-        (1, 4)
+        (1, 5)
         >>> len(AnalysisSpec.default().factories_for("complex")[0])
-        5
+        6
         """
         return _split_by_env(self.factories, env)
 
@@ -994,8 +1011,12 @@ class AnalysisSpec:
 
     @classmethod
     def rmsd(cls, **kwargs) -> "AnalysisSpec":
-        """Ligand, protein, and binding-site RMSD (3 nodes)."""
-        return cls(factories=(_ligand_rmsd, _protein_rmsd, _binding_site_rmsd), **kwargs)
+        """Ligand, ligand-pose, protein, and binding-site RMSD (4 nodes).
+
+        The ligand RMSD is fitted on the ligand and reports its internal shape; the
+        pose RMSD is fitted on the protein and reports where the ligand sits.
+        """
+        return cls(factories=(_ligand_rmsd, _ligand_pose_rmsd, _protein_rmsd, _binding_site_rmsd), **kwargs)
 
     @classmethod
     def ligand_rmsd(cls, **kwargs) -> "AnalysisSpec":
@@ -1081,7 +1102,7 @@ class AnalysisSpec:
         nodes per *target*, not per ``(target, window)``.
 
         Deliberately **not** part of :meth:`default`.  It only applies to exchange-enabled
-        runs, and a default ABFE production run already injects 72 nodes.  Compose it:
+        runs, and a default ABFE production run already injects 80 nodes.  Compose it:
 
         >>> spec = AnalysisSpec.default() | AnalysisSpec.rem()   # doctest: +SKIP
 
@@ -1107,15 +1128,15 @@ class AnalysisSpec:
 
     @classmethod
     def default(cls, **kwargs) -> "AnalysisSpec":
-        """The lean default: RMSD (3) + contacts (1 + 2 derived) + hydrogen bonds (1).
+        """The lean default: RMSD (4) + contacts (1 + 2 derived) + hydrogen bonds (1).
 
         Kept small on purpose.  ``FlowABFEProduction`` with the shipped defaults
         has 4 complex + 2 binder production trials.  With
         ``states=("first", "last")`` and ``inject_analysis``'s default
-        ``enforce_env=True``, the complex leg keeps all 5 factories *and* both
+        ``enforce_env=True``, the complex leg keeps all 6 factories *and* both
         derived contact factories, while the ligand-only binder leg keeps only
         ``_ligand_rmsd``, so this is
-        ``4 x 2 x (1 slice + 5 analysis + 2 derived) + 2 x 2 x (1 slice + 1 analysis) = 72``
+        ``4 x 2 x (1 slice + 6 analysis + 2 derived) + 2 x 2 x (1 slice + 1 analysis) = 80``
         new nodes.
 
         The two derived nodes are what give ``AnalysisSpec.report()`` real
@@ -1124,7 +1145,7 @@ class AnalysisSpec:
         ``ScopeS3AnalysisBackup``.
         """
         return cls(
-            factories=(_ligand_rmsd, _protein_rmsd, _binding_site_rmsd, _contacts, _hbonds),
+            factories=(_ligand_rmsd, _ligand_pose_rmsd, _protein_rmsd, _binding_site_rmsd, _contacts, _hbonds),
             derived_factories=(_contact_frequency, _contact_barcode),
             **kwargs,
         )

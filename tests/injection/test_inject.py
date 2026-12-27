@@ -71,20 +71,20 @@ def test_inject_creates_one_slice_per_target_and_window() -> None:
     assert len(result.targets) == 6
     assert len(result.slices) == 6 * 2
 
-    # Under the default `enforce_env=True`, the complex leg (4 targets) keeps all 3
+    # Under the default `enforce_env=True`, the complex leg (4 targets) keeps all 4
     # `rmsd()` factories, but the ligand-only binder leg (2 targets) keeps only
-    # `_ligand_rmsd`: 4 * 2 * 3 + 2 * 2 * 1 = 28.
+    # `_ligand_rmsd`: 4 * 2 * 4 + 2 * 2 * 1 = 36.
     n_complex_targets, n_binder_targets = 4, 2
     n_windows = 2
     n_complex_factories, n_binder_factories = len(spec.factories), 1
     expected_analysis = (
         n_complex_targets * n_windows * n_complex_factories + n_binder_targets * n_windows * n_binder_factories
     )
-    assert expected_analysis == 28
+    assert expected_analysis == 36
     assert len(result.analysis_nodes) == expected_analysis
     assert isinstance(result.collector, ScopeTrialCollector)
     assert isinstance(result.reporter, ScopeTrialReport)
-    # 12 slices + 28 analysis + collector + reporter
+    # 12 slices + 36 analysis + collector + reporter
     assert len(result.created_nodes) == 12 + expected_analysis + 2
 
 
@@ -97,10 +97,10 @@ def test_inject_node_and_edge_counts_match_the_wiring_rules() -> None:
     result = inject_analysis(flow, spec, states=("first", "last"))
 
     n_slices = 12
-    # 4 complex targets x 2 windows x 3 factories + 2 binder targets x 2 windows x 1
+    # 4 complex targets x 2 windows x 4 factories + 2 binder targets x 2 windows x 1
     # factory (`_ligand_rmsd` only, under the default `enforce_env=True`).
     n_analysis = 4 * 2 * len(spec.factories) + 2 * 2 * 1
-    assert n_analysis == 28
+    assert n_analysis == 36
     assert flow.dag.number_of_nodes() == nodes_before + n_slices + n_analysis + 2
 
     expected_new_edges = (
@@ -332,8 +332,8 @@ def test_enforce_env_true_drops_protein_factories_on_the_binder_leg() -> None:
     # 2 binder targets x 1 window x 1 kept factory (`_ligand_rmsd`). Both derived
     # contact factories require protein, so they gate out with their parent.
     assert len(binder_nodes) == 2
-    # 4 complex targets x 1 window x (5 factories + 2 derived), all of `.default()`.
-    assert len(complex_nodes) == 4 * (5 + 2)
+    # 4 complex targets x 1 window x (6 factories + 2 derived), all of `.default()`.
+    assert len(complex_nodes) == 4 * (6 + 2)
 
 
 def test_enforce_env_false_builds_every_factory_regardless_of_environment() -> None:
@@ -343,8 +343,8 @@ def test_enforce_env_false_builds_every_factory_regardless_of_environment() -> N
     binder_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "binder"]
     complex_nodes = [n for n in result.analysis_nodes if result.provenance[n.id]["env"] == "complex"]
 
-    assert len(binder_nodes) == 2 * (5 + 2)
-    assert len(complex_nodes) == 4 * (5 + 2)
+    assert len(binder_nodes) == 2 * (6 + 2)
+    assert len(complex_nodes) == 4 * (6 + 2)
     assert result.skipped == []
 
 
@@ -360,12 +360,13 @@ def test_injection_result_skipped_names_the_gated_factories_and_missing_capabili
         assert "protein" in missing
         skipped_by_target.setdefault(target_id, set()).add(factory_name)
 
-    # Every binder target gates out the same 6 protein-requiring `.default()`
-    # factories -- 4 direct, plus both derived contact factories, which carry the
+    # Every binder target gates out the same 7 protein-requiring `.default()`
+    # factories -- 5 direct, plus both derived contact factories, which carry the
     # same `requires` as their parent so they never outlive it.
     assert set(skipped_by_target) == binder_ids
     for names in skipped_by_target.values():
         assert names == {
+            "ligand_pose_rmsd",
             "protein_rmsd",
             "binding_site_rmsd",
             "contacts",
@@ -422,6 +423,7 @@ def test_regression_default_spec_creates_zero_protein_nodes_on_binder_targets() 
     result = inject_analysis(flow, AnalysisSpec.default(), states=("first", "last"))
 
     protein_requiring = {
+        "ligand_pose_rmsd",
         "protein_rmsd",
         "binding_site_rmsd",
         "contacts",
@@ -442,7 +444,7 @@ def test_regression_default_spec_creates_zero_protein_nodes_on_binder_targets() 
     assert "complex" in complex_envs
     n_complex_nodes = sum(1 for env in complex_envs if env == "complex")
     n_binder_nodes = sum(1 for env in complex_envs if env == "binder")
-    assert n_complex_nodes == 4 * 2 * (5 + 2)
+    assert n_complex_nodes == 4 * 2 * (6 + 2)
     assert n_binder_nodes == 2 * 2 * 1
 
 
@@ -506,9 +508,9 @@ def test_inject_into_a_pipeline_adds_the_nodes(abfe_pipeline: Pipeline) -> None:
     nodes_before = abfe_pipeline.flow.number_of_nodes()
     result = inject_analysis(abfe_pipeline, AnalysisSpec.rmsd(), states=("first", "last"))
 
-    # 12 slices + 28 analysis (gated, see test_inject_creates_one_slice_per_target_and_window)
+    # 12 slices + 36 analysis (gated, see test_inject_creates_one_slice_per_target_and_window)
     # + collector + reporter.
-    expected = 42
+    expected = 12 + 36 + 2
     assert len(result.created_nodes) == expected
     assert abfe_pipeline.flow.number_of_nodes() == nodes_before + expected
     for node in result.created_nodes:

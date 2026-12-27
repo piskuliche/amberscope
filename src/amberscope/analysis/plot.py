@@ -80,6 +80,8 @@ from amberscope.analysis.schema import (
     schema_for,
 )
 from amberscope.artifacts.analysis import (
+    ScopeLigandPoseRMSDBlockSummaryCSVFile,
+    ScopeLigandPoseRMSDDataFile,
     ContactFrequencyBlockSummaryCSVFile,
     ContactFrequencySummaryCSVFile,
     LigandRotatableBondDihedralsCSVFile,
@@ -1473,6 +1475,7 @@ def _bind(function: Callable[..., Any], **bound: Any) -> Callable[..., Any]:
 PLOTTERS: dict[type, Callable[..., Union[Figure, list[Figure]]]] = {
     # ------------------------------------------------------------ frame-dense
     LigandRMSDDataFile: _bind(_dat_series_plot, artifact=LigandRMSDDataFile),
+    ScopeLigandPoseRMSDDataFile: _bind(_dat_series_plot, artifact=ScopeLigandPoseRMSDDataFile),
     ProteinRMSDDataFile: _bind(_dat_series_plot, artifact=ProteinRMSDDataFile),
     BindingSiteRMSDDataFile: _bind(_dat_series_plot, artifact=BindingSiteRMSDDataFile),
     WatpocketCSVFile: _watpocket_plot,
@@ -1484,6 +1487,7 @@ PLOTTERS: dict[type, Callable[..., Union[Figure, list[Figure]]]] = {
     ProLIFContactsCSVFile: barcode,
     # ------------------------------------------------------------- reductions
     LigandRMSDBlockSummaryCSVFile: _bind(_block_summary_plot, artifact=LigandRMSDBlockSummaryCSVFile),
+    ScopeLigandPoseRMSDBlockSummaryCSVFile: _bind(_block_summary_plot, artifact=ScopeLigandPoseRMSDBlockSummaryCSVFile),
     ProteinRMSDBlockSummaryCSVFile: _bind(_block_summary_plot, artifact=ProteinRMSDBlockSummaryCSVFile),
     BindingSiteRMSDBlockSummaryCSVFile: _bind(_block_summary_plot, artifact=BindingSiteRMSDBlockSummaryCSVFile),
     ProteinLigandHBondBlockSummaryCSVFile: _bind(_block_summary_plot, artifact=ProteinLigandHBondBlockSummaryCSVFile),

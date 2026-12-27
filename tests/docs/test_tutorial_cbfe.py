@@ -70,8 +70,8 @@ def test_the_tutorial_snippet_builds_the_quoted_graph() -> None:
     assert nx.is_directed_acyclic_graph(flow.dag)
     assert len(result.targets) == 8  # 4 complex + 2 binder_src + 2 binder_dst
     assert len(result.slices) == 16  # 8 targets x 2 windows
-    assert len(result.analysis_nodes) == 128
-    assert len(result.created_nodes) == 146  # 16 + 128 + collector + reporter
+    assert len(result.analysis_nodes) == 144
+    assert len(result.created_nodes) == 162  # 16 + 144 + collector + reporter
 
 
 def test_each_leg_is_analysed_with_the_ligand_it_actually_holds() -> None:
@@ -85,7 +85,7 @@ def test_each_leg_is_analysed_with_the_ligand_it_actually_holds() -> None:
     dst = _ids_for_leg(result, "binder_dst")
     cpx = _ids_for_leg(result, "complex")
 
-    assert len(src) == 4 and len(dst) == 4 and len(cpx) == 120
+    assert len(src) == 4 and len(dst) == 4 and len(cpx) == 136
     assert all(i.endswith("_lig1") for i in src), src
     assert all(i.endswith("_lig2") for i in dst), dst
     assert any(i.endswith("_lig1") for i in cpx)

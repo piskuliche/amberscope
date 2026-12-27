@@ -38,11 +38,11 @@ else. Its defaults are `resname L01` / `resname L02`, labelled `lig1` / `lig2`.
 ```
 Targets:         2
 Slices:          2
-Analysis nodes:  17
-Total new nodes: 21
+Analysis nodes:  19
+Total new nodes: 23
 ```
 
-## What got built, and why it is 17
+## What got built, and why it is 19
 
 ```
 scope_binding_site_rmsd_t1_complex_rbfeopt_last_lig1
@@ -55,6 +55,8 @@ scope_contacts_t1_complex_rbfeopt_last_lig1
 scope_contacts_t1_complex_rbfeopt_last_lig2
 scope_hbonds_t1_complex_rbfeopt_last_lig1
 scope_hbonds_t1_complex_rbfeopt_last_lig2
+scope_ligand_pose_rmsd_t1_complex_rbfeopt_last_lig1
+scope_ligand_pose_rmsd_t1_complex_rbfeopt_last_lig2
 scope_ligand_rmsd_t1_binder_rbfeopt_last_lig1
 scope_ligand_rmsd_t1_binder_rbfeopt_last_lig2
 scope_ligand_rmsd_t1_complex_rbfeopt_last_lig1

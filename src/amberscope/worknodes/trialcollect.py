@@ -87,6 +87,7 @@ from amberscope.analysis import (
     write_manifest,
 )
 from amberscope.artifacts.analysis import (
+    ScopeLigandPoseRMSDDataFile,
     LigandRotatableBondDihedralsCSVFile,
     ProteinLigandSaltBridgeCSVFile,
     ProteinLigandWaterBridgeCSVFile,
@@ -129,6 +130,7 @@ STATS_HEADER: tuple[str, ...] = (
 
 _TIME_SERIES_DAT_TYPES: tuple[type, ...] = (
     LigandRMSDDataFile,
+    ScopeLigandPoseRMSDDataFile,
     ProteinRMSDDataFile,
     BindingSiteRMSDDataFile,
 )

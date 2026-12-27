@@ -45,7 +45,7 @@ Three arguments carry the meaning:
   first, falling back to the `t{n}_{leg}_{flow}` id pattern.
 
 `AnalysisSpec.default() | AnalysisSpec.report()`
-: What to build. `.default()` is 5 factories plus 2 derived; `.report()` adds the terminal HTML
+: What to build. `.default()` is 6 factories plus 2 derived; `.report()` adds the terminal HTML
   dashboard that fans in over both levels. Specs compose with `|`, and the left-hand side's shared
   parameters win on a conflict. See {doc}`../injection` for the full preset table.
 
@@ -69,9 +69,9 @@ print(f"Gated factories: {len(result.skipped)}")
 ```
 Targets:         6
 Slices:          12
-Analysis nodes:  68
-Total new nodes: 82
-Gated factories: 14
+Analysis nodes:  76
+Total new nodes: 90
+Gated factories: 16
 ```
 
 `InjectionResult` carries, in full:
@@ -91,16 +91,16 @@ Gated factories: 14
 ## Where the numbers come from
 
 ```
-complex leg:  4 targets × 2 windows × (5 direct + 2 derived + 1 report)  = 64
+complex leg:  4 targets × 2 windows × (6 direct + 2 derived + 1 report)  = 72
 binder leg:   2 targets × 2 windows × 1                                  =  4
-                                                            analysis    = 68
+                                                            analysis    = 76
                                                           + 12 slices
                                                           +  1 collector
                                                           +  1 reporter
-                                                       created_nodes    = 82
+                                                       created_nodes    = 90
 ```
 
-The binder leg keeps **one** factory, not eight. That is environment gating.
+The binder leg keeps **one** factory, not nine. That is environment gating.
 
 ## Environment gating
 
@@ -111,8 +111,8 @@ physically contains:
 - `binder` → `{ligand, water}`
 - `target` → `{protein, water}`
 
-The binder leg of an ABFE run is a ligand in water. It has no protein, so a protein RMSD, a
-binding-site RMSD, a protein-ligand contact fingerprint, an H-bond analysis and the report that
+The binder leg of an ABFE run is a ligand in water. It has no protein, so a ligand pose RMSD
+(fitted on the protein), a protein RMSD, a binding-site RMSD, a protein-ligand contact fingerprint, an H-bond analysis and the report that
 draws them are all impossible there. With the default `enforce_env=True` those factories are
 **never created**, rather than created and left to fail at run time with `Protein selection matched
 0 atoms`.
@@ -122,9 +122,10 @@ for target_id, factory, missing in result.skipped:
     print(f"{factory:<20} gated off {target_id}: needs {sorted(missing)}")
 ```
 
-Seven factory names appear across the 14 entries — `binding_site_rmsd`, `contact_barcode`,
-`contact_frequency`, `contacts`, `hbonds`, `protein_rmsd`, `report` — two binder targets × two
-windows × seven. Only `ligand_rmsd` survives.
+Eight factory names appear across the 16 entries — `binding_site_rmsd`, `contact_barcode`,
+`contact_frequency`, `contacts`, `hbonds`, `ligand_pose_rmsd`, `protein_rmsd`, `report` — two
+binder targets × eight. Gating depends only on the environment, so `skipped` has one entry per
+target, not per window. Only `ligand_rmsd` survives.
 
 A target whose factories all gate out gets **no slice either**: an orphan slice would sit as a
 graph leaf copying a trajectory for nodes that do not exist.

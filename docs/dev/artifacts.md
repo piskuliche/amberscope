@@ -155,6 +155,27 @@ These are produced by amberstudio RMSD/RMSF nodes, which are imported by ambersc
 
 These are referenced by `ScopeTrialCollector` so they are aggregated correctly into trial summaries.
 
+## Ligand pose RMSD artifacts
+
+New amberscope classes (`Scope*`, `scope-*` prefixes), in `src/amberscope/artifacts/analysis/rmsd.py`.
+
+### ScopeLigandPoseRMSDDataFile
+
+- **Class:** `amberscope.artifacts.analysis.rmsd.ScopeLigandPoseRMSDDataFile`
+- **Prefix/suffix/tags:** `scope-ligand-pose-rmsd` / `.dat` / `("scope", "rmsd", "ligand", "pose")`
+- **Schema:** `frame time_ps ligand_pose_rmsd_angstrom` (whitespace `.dat`, like the amberstudio RMSD series)
+- **Produced by:** `ScopeLigandPoseRMSD`
+- **Used by:** `ScopeTrialCollector`, `AnalysisHTMLReport`, `ScopeS3AnalysisBackup`
+- **Description:** Ligand heavy-atom RMSD after fitting each frame on the protein backbone, so it measures the ligand's displacement in the pocket. `LigandRMSDDataFile` is fitted on the ligand itself and measures only its internal shape.
+
+### ScopeLigandPoseRMSDBlockSummaryCSVFile
+
+- **Class:** `amberscope.artifacts.analysis.rmsd.ScopeLigandPoseRMSDBlockSummaryCSVFile`
+- **Prefix/suffix/tags:** `scope-ligand-pose-rmsd-block-summary` / `.csv` / `("scope", "rmsd", "ligand", "pose", "block")`
+- **Produced by:** `ScopeLigandPoseRMSD` with `block_average=True`
+- **Used by:** `AnalysisHTMLReport`, `ScopeS3AnalysisBackup`
+- **Description:** Block-averaged summary of the ligand pose RMSD, one row per block of frames, in the same columns as the amberstudio RMSD block summaries.
+
 ## H-bond artifacts (from amberstudio)
 
 - `ProteinLigandHBondCSVFile` -- produced by `ProteinLigandHBondAnalysis` (from amberstudio)

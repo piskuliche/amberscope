@@ -53,15 +53,15 @@ omit `ligands` and it uses the standard `resname L01` / `resname L02` pair.
 ```
 Targets:         8      (4 complex + 2 binder_src + 2 binder_dst)
 Slices:          16     (8 targets × 2 windows)
-Analysis nodes:  128
-Total new nodes: 146
+Analysis nodes:  144
+Total new nodes: 162
 ```
 
 ## What each leg got
 
 | Leg | Analysis nodes | Which |
 |---|---|---|
-| `complex` | 120 | every factory, once per ligand where ligand-scoped |
+| `complex` | 136 | every factory, once per ligand where ligand-scoped |
 | `binder_src` | 4 | `scope_ligand_rmsd`, **`_lig1` only** |
 | `binder_dst` | 4 | `scope_ligand_rmsd`, **`_lig2` only** |
 

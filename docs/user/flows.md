@@ -54,7 +54,7 @@ flow = ScopeMDAnalysisFlow(
 )
 
 print(f"Analysis nodes: {[n.id for n in flow.analysis_nodes]}")
-# Output: ['ligand_rmsd_demo', 'protein_rmsd_demo', 'binding_site_rmsd_demo', 'prolif_contacts_demo']
+# Output: ['ligand_rmsd_demo', 'ligand_pose_rmsd_demo', 'protein_rmsd_demo', 'binding_site_rmsd_demo', 'contacts_demo']
 ```
 
 ## Trajectory analysis flows: migrated from ideayacustom

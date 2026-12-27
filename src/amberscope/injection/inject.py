@@ -29,10 +29,10 @@ Cost arithmetic
 ---------------
 ``FlowABFEProduction`` with the shipped defaults has 4 complex + 2 binder
 production trials.  With ``states=("first", "last")``, ``AnalysisSpec.default()``
-(5 factories + 2 derived) and the default ``enforce_env=True``, the complex leg
-keeps all 5 factories and both derived nodes while the ligand-only binder leg
+(6 factories + 2 derived) and the default ``enforce_env=True``, the complex leg
+keeps all 6 factories and both derived nodes while the ligand-only binder leg
 keeps just ``ligand_rmsd``, so that is
-``4 x 2 x (1 + 5 + 2) + 2 x 2 x (1 + 1) = 72`` new work nodes, plus a collector
+``4 x 2 x (1 + 6 + 2) + 2 x 2 x (1 + 1) = 80`` new work nodes, plus a collector
 and a report.  Keep ``AnalysisSpec.default()`` lean, and narrow
 ``select``/``states`` when the graph gets uncomfortable.
 
