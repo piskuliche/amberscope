@@ -41,6 +41,12 @@ That workflow checks out **ATTMOS/amberstudio** and installs it from source befo
 amberscope, so the docs are built against amberstudio's source rather than its PyPI release.
 Checking out the sibling repository mirrors how the amberform worktrees already work locally.
 
+**GitHub Pages** (`.github/workflows/pages.yml`) is the public copy, at
+<https://piskuliche.github.io/amberscope/>. It runs only in the public mirror
+`piskuliche/amberscope`, on every push of `main` that the mirror receives, and publishes the user
+and dev guides; the admin guide is not published. It installs amberstudio from PyPI, so the dev
+guide's API reference is built against the released amberstudio.
+
 **GitLab Pages** (`.gitlab-ci.yml`) is a second copy, served from the RutgersLBSR mirror and built
 from `main`. It builds the same three guides in full, the `python/` API reference included.
 

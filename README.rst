@@ -5,7 +5,7 @@ amberscope
 Trajectory-analysis worknodes, artifacts, and flows built on top of `amberstudio <https://github.com/ATTMOS/amberstudio>`__.
 
 * Free software: MIT license
-* Documentation: three Sphinx guides under `docs/ <https://github.com/ATTMOS/amberscope/tree/main/docs>`__ (user, admin, dev). Build them locally (see `Build documentation`_) or read the sources; the published sites are access-controlled, so there is no public URL. The publish pipeline itself is described in ``docs/admin/docs-pipeline.md``.
+* Documentation: https://piskuliche.github.io/amberscope/ (user and developer guides). The sources are the three Sphinx guides under ``docs/`` (user, admin, dev); see `Build documentation`_ to build them locally. The publish pipelines are described in ``docs/admin/docs-pipeline.md``.
 
 Overview
 --------

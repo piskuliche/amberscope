@@ -75,9 +75,9 @@ dev = ["scipy-stubs", "ruff>=0.12.8", "pytest", "pytest-xdist", "mypy>=1.0.0"]
 all = ["amberscope[analysis,watpocket,aws,docs,dev]"]
 
 [project.urls]
-Documentation = "https://github.com/ATTMOS/amberscope/tree/main/docs"
-Issues = "https://github.com/ATTMOS/amberscope/issues"
-Source = "https://github.com/ATTMOS/amberscope"
+Documentation = "https://piskuliche.github.io/amberscope/"
+Issues = "https://github.com/piskuliche/amberscope/issues"
+Source = "https://github.com/piskuliche/amberscope"
 
 [tool.hatch.build.targets.sdist]
 include = [
