@@ -128,7 +128,6 @@ def local_rerun_pipeline(
 
     cwd = Path(out).resolve()
     system_dir = cwd / sysname
-    system_dir.mkdir(parents=True, exist_ok=True)
 
     payloads = [
         collect_trial_payload(
@@ -145,6 +144,8 @@ def local_rerun_pipeline(
                 f"none found for: {', '.join(without_log)}."
             )
 
+    # Nothing is created on disk until every check above has passed.
+    system_dir.mkdir(parents=True, exist_ok=True)
     write_artifact_map(system_dir, _seed_system_dir(system_dir, payloads[0]), target=target)
 
     sources = [

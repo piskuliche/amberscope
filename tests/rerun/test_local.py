@@ -66,6 +66,7 @@ def test_replica_exchange_diagnostics_need_a_log_in_every_trial_folder(tmp_path:
         local_rerun_pipeline(
             SYSNAME, trials, out=tmp_path / "rerun", spec=AnalysisSpec.rem(), collect=False, report=False
         )
+    assert not (tmp_path / "rerun").exists()
 
 
 def test_local_rerun_refuses_bad_trial_lists(tmp_path: Path) -> None:
