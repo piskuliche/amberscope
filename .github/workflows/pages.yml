@@ -1,0 +1,66 @@
+name: Public docs (GitHub Pages)
+
+# Publishes the user and dev guides to https://piskuliche.github.io/amberscope/.
+# Runs only in the public mirror, which receives `main` from ATTMOS/amberscope.
+# The admin guide is not published.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'piskuliche/amberscope'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # hatch-vcs derives the package version from git tags
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install amberscope and the docs tools
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[docs]"
+
+      - name: Build the user and dev guides
+        run: |
+          set -euo pipefail
+          rm -rf docs/dev/api # generated API pages; rebuilt by the dev guide
+          for guide in user dev; do
+            sphinx-build -W -b html "docs/${guide}" "site/${guide}"
+          done
+          printf '%s\n' '<!doctype html>' '<meta charset="utf-8">' '<title>amberscope documentation</title>' \
+            '<meta http-equiv="refresh" content="0; url=user/">' \
+            '<p><a href="user/">User guide</a> · <a href="dev/">Developer guide</a></p>' > site/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
