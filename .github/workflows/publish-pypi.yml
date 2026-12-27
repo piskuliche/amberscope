@@ -10,7 +10,7 @@ permissions: {}
 
 jobs:
   build:
-    if: github.repository == 'ATTMOS/amberscope' && !github.event.deleted
+    if: github.repository == 'piskuliche/amberscope' && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -27,7 +27,7 @@ jobs:
             exit 1
           fi
           if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::The tagged commit is absent from main."
+            echo "::error::The tagged commit is absent from the mirror's main history. Re-run after main is mirrored."
             exit 1
           fi
 

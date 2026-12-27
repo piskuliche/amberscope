@@ -34,7 +34,9 @@ pip install .
 ## Releasing to PyPI
 
 `.github/workflows/publish-pypi.yml` publishes a release when a bare version tag (`0.2.0`,
-`0.2.0rc1`) is pushed to ATTMOS/amberscope. The tagged commit must be on `main`. The job builds the
+`0.2.0rc1`) reaches the `piskuliche/amberscope` mirror, which `mirror-to-remotes.yml` pushes it to
+when the tag is pushed to ATTMOS/amberscope. The job runs only in the mirror, and the tagged commit
+must be on `main`. The job builds the
 source archive and the wheel, checks that their names match the tag and that the wheel holds the
 package, and uploads them through PyPI trusted publishing from the `pypi` GitHub environment; no
 token is stored. The source archive carries `src/amberscope`, `pyproject.toml`, `README.rst` and
