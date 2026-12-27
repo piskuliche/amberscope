@@ -267,8 +267,9 @@ node = Watpocket(
 
 Analyzes water penetration into protein pockets using the `watpocket` library.
 
-`watpocket` does not apply periodic images: on a wrapped trajectory (`iwrap=1`) a pocket water
-stored in another image is not counted, so `water_count` is a lower bound. Re-image the trajectory
+`watpocket` (checked with 0.1.7) does not apply periodic images: on a wrapped trajectory (`iwrap=1`)
+a pocket water stored in another image is not counted, so `water_count` is typically an undercount,
+and a protein split across the cell can make it wrong in either direction. Re-image the trajectory
 around the protein first when the count matters.
 
 **Input artifacts (one of):**

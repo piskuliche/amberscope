@@ -120,12 +120,14 @@ class Watpocket(BaseSingleWorkNode):
     ``water_resids`` is an identifier column and is not.
     :data:`amberscope.analysis.schema.SCHEMAS` is the authority.
 
-    **Periodic images are not applied.**  ``watpocket`` tests the stored water
-    coordinates against the pocket hull.  In a trajectory written with wrapping on
-    (``iwrap=1``), a water that occupies the pocket through a periodic image is
-    stored elsewhere in the cell and is not counted, so ``water_count`` is a lower
-    bound.  Re-image the trajectory around the protein before this node when the
-    count matters.
+    **Periodic images are not applied** (checked with ``watpocket`` 0.1.7).  The
+    package tests the stored water coordinates against the pocket hull.  In a
+    trajectory written with wrapping on (``iwrap=1``), a water that occupies the
+    pocket through a periodic image is stored elsewhere in the cell and is not
+    counted, so ``water_count`` is typically an undercount; if the protein itself is
+    split across the cell the hull is wrong and the count can err either way.
+    Re-image the trajectory around the protein before this node when the count
+    matters.
 
     Examples
     --------
