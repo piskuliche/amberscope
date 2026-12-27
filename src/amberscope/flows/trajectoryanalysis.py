@@ -255,6 +255,8 @@ class TrajectoryAnalysisFlow(BaseFlow):
         logger: str | bool = "file",
     ) -> None:
         super().__init__(name)
+        if contacts_step < 1:
+            raise ValueError(f"contacts_step must be >= 1. Got: {contacts_step}")
 
         ligand_rmsd = LigandRMSD(
             f"ligand_rmsd_{self.name}",

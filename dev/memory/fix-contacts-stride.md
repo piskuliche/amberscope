@@ -7,6 +7,7 @@ Contacts and bridges are analysed on every frame by default, and the contact sum
 - EDIT `src/amberscope/flows/trajectoryanalysis.py` — `TrajectoryAnalysisFlow(contacts_step=1)` replaces three hard-coded `step=100`.
 - EDIT `src/amberscope/worknodes/analysis/prolifcontacts.py`, `src/amberscope/analysis/plot.py` — the `atoms` value is blank for a three-level ProLIF table.
 - test `tests/injection/test_spec.py` (1), `tests/flows/test_s3_analysis_wiring.py` (1), `tests/worknodes/test_contact_analysis.py` (1)
+- `TrajectoryAnalysisFlow` refuses `contacts_step < 1`; the ProLIF node warns when it is about to analyse more than `MANY_FRAMES_WARNING` (2000) frames and names the knob to raise.
 
 ## Gotchas & decisions
 - Results change. With a stride of 100, a 100-frame trajectory (the usual ABFE end-window output) gave one analysed frame, so every "occupancy" was 0 or 1 (`n_frames` 1 in the summary). Occupancies from such runs are not comparable with the new default.

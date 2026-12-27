@@ -64,6 +64,10 @@ __all__ = (
 )
 
 
+#: Frame count above which the node warns that the fingerprint will take a long time.
+MANY_FRAMES_WARNING = 2000
+
+
 def _load_prolif_contacts_dataframe(filepath: Path) -> pd.DataFrame:
     """Read a ProLIF contact matrix through the package's canonical reader.
 
@@ -352,6 +356,14 @@ class ProteinLigandContacts(BaseSingleWorkNode):
             err_msg = f"Protein selection matched 0 atoms: {self.protein_selection}"
             self.node_logger.error(err_msg)
             raise ValueError(err_msg)
+
+        n_analysed = len(range(*slice(self.start, self.stop, self.step).indices(len(universe.trajectory))))
+        if n_analysed > MANY_FRAMES_WARNING:
+            self.node_logger.warning(
+                f"Contact fingerprint over {n_analysed} frames (step={self.step}); expect roughly 0.4 s per frame "
+                "for a protein of a few thousand atoms on 4 cores. Raise `step` (AnalysisSpec.contacts_step) "
+                "to shorten it."
+            )
 
         fingerprint = prolif.Fingerprint(self.interactions)
         fingerprint.run(

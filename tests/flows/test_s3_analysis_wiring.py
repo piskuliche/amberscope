@@ -114,6 +114,12 @@ def test_trajectory_flow_threads_one_contact_stride_to_every_strided_node() -> N
         assert len(steps) == 3
 
 
+@pytest.mark.parametrize("step", [0, -1])
+def test_trajectory_flow_refuses_a_stride_below_one(step: int) -> None:
+    with pytest.raises(ValueError, match="contacts_step must be >= 1"):
+        TrajectoryAnalysisFlow("tjbadstride", contacts_step=step, logger=False)
+
+
 def test_trajectory_flow_wires_a_single_side_branch_funnel() -> None:
     flow = TrajectoryAnalysisFlow("tjs3", s3_analysis_url=_S3_URL, logger=False)
 
