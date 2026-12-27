@@ -52,6 +52,7 @@ from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 from amberstudio.worknodes.analysis.common import labeled_output_path, validate_analysis_label
 
 from amberscope.analysis import read_table, write_manifest
+from amberscope.worknodes.analysis.bridges import split_image_frames
 from amberscope.artifacts.analysis import (
     ProLIFContactsCSVFile,
     ProLIFLigNetworkHTML,
@@ -363,6 +364,16 @@ class ProteinLigandContacts(BaseSingleWorkNode):
                 f"Contact fingerprint over {n_analysed} frames (step={self.step}); expect roughly 0.4 s per frame "
                 "for a protein of a few thousand atoms on 4 cores. Raise `step` (AnalysisSpec.contacts_step) "
                 "to shorten it."
+            )
+
+        # ProLIF reads the stored coordinates as they are, so a ligand the engine wrapped
+        # away from the protein would show no contacts.  Say so rather than report zeros.
+        split = split_image_frames(universe.trajectory[self.start : self.stop : self.step], ligand_atoms, protein_atoms)
+        if split:
+            self.node_logger.warning(
+                f"Ligand and protein are stored in different periodic images in {len(split)} analysed frame(s) "
+                f"(first: {split[0]}). Contacts in those frames are missed; re-image the trajectory around the "
+                "complex before analysing it."
             )
 
         fingerprint = prolif.Fingerprint(self.interactions)

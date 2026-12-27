@@ -455,11 +455,45 @@ def test_direction_labels_are_zero_until_an_endpoint_is_touched() -> None:
     assert labels[0, 2] == -1, "walker 2 starts at the top window"
 
 
-def test_roundtrip_count_needs_both_endpoints() -> None:
-    """Touching one end repeatedly is not a round trip."""
-    assert rem.roundtrip_count(np.array([1, 2, 1, 2, 1]), 4) == 0
-    assert rem.roundtrip_count(np.array([1, 2, 3, 4]), 4) == 1
-    assert rem.roundtrip_count(np.array([1, 4, 1, 4]), 4) == 3
+def test_traversal_count_needs_both_endpoints() -> None:
+    """Touching one end repeatedly is not a traversal."""
+    assert rem.traversal_count(np.array([1, 2, 1, 2, 1]), 4) == 0
+    assert rem.traversal_count(np.array([1, 2, 3, 4]), 4) == 1
+    assert rem.traversal_count(np.array([1, 4, 1, 4]), 4) == 3
+
+
+def test_a_round_trip_is_two_traversals() -> None:
+    """One way across the ladder is not a round trip; there and back is one."""
+    assert rem.roundtrip_count(np.array([1, 2, 3, 4]), 4) == 0
+    assert rem.roundtrip_count(np.array([1, 4, 1]), 4) == 1
+    assert rem.roundtrip_count(np.array([1, 4, 1, 4]), 4) == 1
+    assert rem.roundtrip_count(np.array([1, 4, 1, 4, 1]), 4) == 2
+
+
+def test_replica_flow_counts_round_trips_per_walker() -> None:
+    """Two walkers with one traversal each have made no round trip between them."""
+    traj = np.array([[1, 2, 3], [2, 1, 3], [3, 1, 2], [3, 2, 1]])
+    flow = rem.replica_flow(traj)
+    assert flow.traversals == 2
+    assert flow.round_trips == 0
+    assert list(rem.traversals_by_window(traj)) == [1, 0, 1]
+    assert list(rem.roundtrips_by_window(traj)) == [0, 0, 0]
+
+
+def test_replica_flow_leaves_density_undefined_where_f_up_does_not_fall() -> None:
+    """A sealed boundary makes ``f_up`` flat on both sides of it.
+
+    Those flat steps carry no information about diffusivity, so they are ``nan``, and the
+    one real drop is normalized on its own rather than against a clipped outlier.
+    """
+    blocks = _simulate(6, 2000, accept=lambda low: 0.0 if low == 3 else 0.8, seed=11)
+    flow = rem.replica_flow(rem.build_trajectory(blocks))
+
+    defined = np.isfinite(flow.optimal_density)
+    assert list(flow.boundaries[defined]) == [3]
+    assert flow.optimal_density[defined] == pytest.approx([1.0])
+    assert flow.diffusivity[defined] == pytest.approx([1.0])
+    assert np.isnan(flow.diffusivity[~defined]).all()
 
 
 def test_traversal_times_are_gaps_between_endpoint_events() -> None:
