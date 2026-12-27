@@ -31,6 +31,15 @@ Or for a non-development install:
 pip install .
 ```
 
+## Releasing to PyPI
+
+`.github/workflows/publish-pypi.yml` publishes a release when a bare version tag (`0.2.0`,
+`0.2.0rc1`) is pushed to ATTMOS/amberscope. The tagged commit must be on `main`. The job builds the
+source archive and the wheel, checks that their names match the tag and that the wheel holds the
+package, and uploads them through PyPI trusted publishing from the `pypi` GitHub environment; no
+token is stored. The source archive carries `src/amberscope`, `pyproject.toml`, `README.rst` and
+`LICENSE.txt` only. The same tag also runs the GitLab registry job and the docs release.
+
 amberscope is also available in the GitLab mirror (`gitlab.com/RutgersLBSR/amberscope`) for anyone who prefers to install from there, though the GitHub repository is the primary source.
 
 ## Required runtime dependencies

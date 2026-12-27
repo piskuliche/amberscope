@@ -38,10 +38,8 @@ expansion is currently a no-op here but keeps the payload template aligned with 
 tags include a project prefix.
 
 That workflow checks out **ATTMOS/amberstudio** and installs it from source before installing
-amberscope. It has to: amberscope depends on amberstudio, and amberstudio is published only to a
-private GitLab package registry, not to PyPI, so `pip install amberscope` cannot resolve it on a
-clean runner. Checking out the sibling repository mirrors how the amberform worktrees already work
-locally and avoids putting registry credentials in a second CI system.
+amberscope, so the docs are built against amberstudio's source rather than its PyPI release.
+Checking out the sibling repository mirrors how the amberform worktrees already work locally.
 
 **GitLab Pages** (`.gitlab-ci.yml`) is a second copy, served from the RutgersLBSR mirror and built
 from `main`. It builds the same three guides in full, the `python/` API reference included.

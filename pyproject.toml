@@ -21,30 +21,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: Implementation :: CPython",
 ]
-# amberstudio is a source dependency (not on PyPI), so this cannot express a floor as a
-# version specifier. Two hard requirements it must satisfy, both currently only on `dev`:
-#
-# 1. It must NOT still define ProteinLigandContacts et al. -- those moved into amberscope, and
-#    an amberstudio that also defines them crashes at import because WorkNodeRegistryMeta and
-#    ArtifactRegistry reject duplicate class names.
-# 2. It must provide `worknodes/analysis/common.py`'s ANALYSIS_LABEL_SEPARATOR,
-#    validate_analysis_label, labeled_filename, labeled_output_path, labeled_value_label, and
-#    `worknodes/s3backup.py`'s BaseS3Backup (ATTMOS/amberstudio#21). `amberscope.analysis.schema`
-#    imports the first from module scope, so without them `import amberscope` fails outright --
-#    not a degraded feature, an unimportable package.
-# 3. It must include ATTMOS/amberstudio#138 (worknodes declare `compute=ResourceRequest(...)`;
-#    `min_cores`/`min_gpus`/`cores`/`gpus` kwargs raise TypeError) -- ProteinLigandContacts,
-#    Watpocket and AnalysisSpec.contacts_cores are written against it.
-# 4. It must include amberstudio d618ef05 (FAILED nodes stay FAILED, `BaseScheduler.launch` ends
-#    with PipelineRunError, `scheduler.failures` is a FailureLedger) -- the rerun runner's
-#    reap/partial-unit logic reads both.
-# 5. It must include the upcoming ResultsH5Archive attachment hook (ResultsH5Attachment), which
-#    amberscope's archive payload node will emit.
-#
-# TODO(amberscope#1): replace all of these with one `>=` pin on the first amberstudio tag
-# containing 1-5. Leave the dependency unpinned until that tag exists.
 dependencies = [
-    "amberstudio",
+    "amberstudio>=1.1.3",
     # The analysis worknodes *are* the package: AnalysisSpec.default() builds
     # contact/report nodes, so these cannot be optional without making the
     # default install unusable. See ATTMOS/amberscope#3.
@@ -101,7 +79,15 @@ Documentation = "https://github.com/ATTMOS/amberscope/tree/main/docs"
 Issues = "https://github.com/ATTMOS/amberscope/issues"
 Source = "https://github.com/ATTMOS/amberscope"
 
-[tool.hatch.build]
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/amberscope",
+    "/pyproject.toml",
+    "/README.rst",
+    "/LICENSE.txt",
+]
+
+[tool.hatch.build.targets.wheel]
 packages = ["src/amberscope"]
 
 [tool.hatch.envs.types]
