@@ -11,13 +11,18 @@ and the upload list all key on the artifact class: two ``LigandRMSD`` nodes in o
 chain would write the same artifact type and could not be told apart downstream.
 """
 
-from typing import Optional
+import warnings
+from pathlib import Path
+from typing import Any, Optional
+
+import MDAnalysis as mda
 
 from amberstudio.artifacts import BaseStructureReferenceFile, BaseTopologyFile, BaseTrajectoryFile
 from amberstudio.worknodes import worknodehelper
 from amberstudio.worknodes.analysis.rmsd import BaseMaskedRMSD
 
 from amberscope.artifacts.analysis import ScopeLigandPoseRMSDBlockSummaryCSVFile, ScopeLigandPoseRMSDDataFile
+from amberscope.worknodes.analysis.bridges import split_image_frames
 
 __all__ = ("ScopeLigandPoseRMSD",)
 
@@ -53,7 +58,8 @@ class ScopeLigandPoseRMSD(BaseMaskedRMSD):
     -----
     The fit uses the stored coordinates, so the ligand and the protein must be in the
     same periodic image in every frame; a trajectory where the engine wrapped one away
-    from the other shows a jump of a box length.  The protein fit also folds any
+    from the other shows a jump of a box length.  The node logs a warning naming the
+    affected frames and does not correct them.  The protein fit also folds any
     motion of the fitted atoms into the number: a pose RMSD below the protein RMSD
     of the same frame is not evidence that the ligand moved.
 
@@ -87,3 +93,30 @@ class ScopeLigandPoseRMSD(BaseMaskedRMSD):
             analysis_label=analysis_label,
             **kwargs,
         )
+
+    def _run(self, *, cwd: Any, sysname: str, binpath: Any = None, **kwargs: Any) -> Any:
+        """Warn about split periodic images, then compute the RMSD as the base node does."""
+        self._warn_on_split_images()
+        return super()._run(cwd=cwd, sysname=sysname, binpath=binpath, **kwargs)
+
+    def _warn_on_split_images(self) -> None:
+        """Log a warning when the ligand and the fitted atoms are stored in different images.
+
+        The fit reads the stored coordinates, so such a frame shows a jump of about a box
+        length that is not a change of pose.
+        """
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            universe = mda.Universe(
+                Path(self.input_artifacts["BaseTopologyFile"]), Path(self.input_artifacts["BaseTrajectoryFile"])
+            )
+        ligand, fitted = universe.select_atoms(self.selection), universe.select_atoms(self.fit_selection)
+        if len(ligand) == 0 or len(fitted) == 0:
+            return  # the base node reports an empty selection
+        split = split_image_frames(universe.trajectory, ligand, fitted)
+        if split:
+            self.node_logger.warning(
+                f"Ligand and fitted atoms are stored in different periodic images in {len(split)} frame(s) "
+                f"(first: {split[0]}). The pose RMSD of those frames includes the image jump; re-image the "
+                "trajectory around the complex before analysing it."
+            )

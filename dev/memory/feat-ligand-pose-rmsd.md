@@ -12,6 +12,7 @@ RMSD), to `AnalysisSpec.rmsd()` and `AnalysisSpec.default()`, beside the self-fi
 - EDIT docs: `docs/user/{injection,quickstart,flows}.md`, `docs/user/tutorials/{inject-abfe,inject-rbfe,inject-cbfe,rem-diagnostics}.md`, `docs/dev/{worknodes,artifacts,load_and_plot,extension-points}.md`
 - test `tests/worknodes/test_ligand_pose_rmsd.py` (1 numerical test on an in-memory MDAnalysis universe)
 - test `tests/injection/test_spec.py` (factory build test, two env-gating tests, capability and per-ligand parametrizations extended); expected counts updated across `tests/injection/`, `tests/docs/`, `tests/flows/test_mdanalysis.py`, `tests/analysis/`, `tests/test_registry.py`
+- The node warns (it does not correct) when the ligand and the fitted atoms are stored in different periodic images, reusing `split_image_frames` from the bridges module.
 
 ## Gotchas & decisions
 - Measured on one ABFE complex trajectory: the self-fitted heavy-atom ligand RMSD is 0.28 Å mean, while the pose RMSD is 0.63 Å mean / 1.57 Å max in the coupled window; in the decoupled window it is 1.40 Å vs 5.07 Å (max 7.77 Å). The self-fitted number hides the ligand drifting in the pocket.

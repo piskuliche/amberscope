@@ -112,7 +112,7 @@ def test_default_selections_are_heavy_atoms_of_whole_residues() -> None:
     """The ligand RMSD skips hydrogens; the binding site is whole residues, not stray atoms."""
     spec = AnalysisSpec()
     assert spec.effective_binding_site_selection == "(byres (protein and around 5 (resname LIG))) and not name H*"
-    ligand, _, site = (
+    ligand, _, _, site = (
         bound(f"node{index}", _target()) for index, bound in enumerate(AnalysisSpec.rmsd().bound_factories())
     )
     assert ligand.selection == "(resname LIG) and not name H*"
