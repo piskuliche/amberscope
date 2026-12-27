@@ -96,6 +96,11 @@ def test_spec_validates_its_parameters() -> None:
         AnalysisSpec(contacts_min_occupancy=1.5)
 
 
+def test_contacts_are_analysed_on_every_frame_by_default() -> None:
+    """An occupancy needs frames; a stride tuned for long trajectories leaves short ones with one."""
+    assert AnalysisSpec().contacts_step == 1
+
+
 def test_bound_factories_match_the_documented_two_argument_signature() -> None:
     spec = AnalysisSpec.rmsd(ligand_selection="resname UNL")
     bound = spec.bound_factories()

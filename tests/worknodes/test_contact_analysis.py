@@ -842,6 +842,28 @@ def test_contact_frequency_summary_writes_ranked_csv(tmp_path: Path) -> None:
     assert out_csvs[0].filepath == out_csv
 
 
+def test_contact_frequency_summary_leaves_atoms_blank_for_a_three_level_prolif_table(tmp_path: Path) -> None:
+    """ProLIF's own table has no atoms level; the reader's placeholder must not pass for one."""
+    in_csv = tmp_path / "prolif-contacts.csv"
+    dataframe = pd.DataFrame(
+        {
+            ("LIG1.0", "VAL93.0", "HBAcceptor"): [True, True, False],
+            ("LIG1.0", "ARG13.0", "VdWContact"): [True, False, False],
+        },
+        index=pd.Index([0, 1, 2], name="Frame"),
+    )
+    dataframe.columns = pd.MultiIndex.from_tuples(dataframe.columns, names=["ligand", "protein", "interaction"])
+    dataframe.to_csv(in_csv)
+
+    node = _make_contact_summary_node(tmp_path, min_occupancy=0.0)
+    node.input_artifacts = ArtifactContainer("sys", [ProLIFContactsCSVFile(in_csv)])
+    node._run(cwd=tmp_path, sysname="sys")
+
+    summary = pd.read_csv(node.work_dir / "contact-frequency-summary.csv")
+    assert summary["atoms"].isna().all()
+    assert dict(zip(summary["protein"], summary["n_frames"], strict=True)) == {"VAL93.0": 2, "ARG13.0": 1}
+
+
 def test_contact_frequency_summary_writes_block_summary_csv(tmp_path: Path) -> None:
     in_csv = tmp_path / "prolif-contacts.csv"
     _write_prolif_contacts_csv(in_csv)

@@ -240,6 +240,7 @@ class TrajectoryAnalysisFlow(BaseFlow):
         binding_site_mask: str = "protein and around 5 resname LIG",
         pocket_selection: str = "protein and around 5 resname LIG",
         water_selection: str = "resname WAT HOH H2O TIP3 TIP4 TIP5 SOL",
+        contacts_step: int = 1,
         contacts_cores: int = 4,
         contacts_parallel_strategy: Literal["chunk", "queue"] = "queue",
         contacts_min_occupancy: float = 0.10,
@@ -254,6 +255,8 @@ class TrajectoryAnalysisFlow(BaseFlow):
         logger: str | bool = "file",
     ) -> None:
         super().__init__(name)
+        if contacts_step < 1:
+            raise ValueError(f"contacts_step must be >= 1. Got: {contacts_step}")
 
         ligand_rmsd = LigandRMSD(
             f"ligand_rmsd_{self.name}",
@@ -307,7 +310,7 @@ class TrajectoryAnalysisFlow(BaseFlow):
             interactions=None,
             start=None,
             stop=None,
-            step=100,
+            step=contacts_step,
             compute=ResourceRequest(cores=contacts_cores),
             parallel_strategy=contacts_parallel_strategy,
             write_lignetwork_html=True,
@@ -340,7 +343,7 @@ class TrajectoryAnalysisFlow(BaseFlow):
             ligand_negative_selection=f"{ligand_selection} and (name O* or name S*)",
             start=None,
             stop=None,
-            step=100,
+            step=contacts_step,
             logger=logger,
         )
 
@@ -353,7 +356,7 @@ class TrajectoryAnalysisFlow(BaseFlow):
             protein_distance_cutoff=3.5,
             start=None,
             stop=None,
-            step=100,
+            step=contacts_step,
             logger=logger,
         )
 
