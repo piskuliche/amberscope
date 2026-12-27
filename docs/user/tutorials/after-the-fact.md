@@ -3,7 +3,7 @@
 **Goal:** get analysis out of a run that is over. Two situations, two answers:
 
 **(a)** The run wrote an `S3Backup`, and you want to re-run the pipeline over it —
-`scopererun`, or `ScopeRerunFlow` if the payload is already on local disk.
+`scopererun`, or `local_rerun_pipeline` if the run's files are already on local disk.
 
 **(b)** There is no pipeline to re-run, and you just have output files in a directory —
 `amberscope.analysis` reads them directly.
@@ -96,7 +96,35 @@ results = runner.run()     # index -> plan -> fetch -> analyze
 Each unit's staged tree is reaped as soon as its analysis is **verified** at the destination, so
 peak local usage is one unit rather than the whole sweep. Pass `keep_local=True` to keep them.
 
-### If the payload is already staged locally
+### If the run's files are on local disk
+
+`local_rerun_pipeline` takes one folder per trial and returns a pipeline ready to launch. Each
+folder holds that trial's topology (`.parm7`), the trajectories of the windows you want
+(`<leg>_<system>_<lambda>.nc`) and, for the replica-exchange diagnostics, its exchange log
+(`remd_<system>.log`) — the files a production trial's own node folder already contains.
+
+```python
+from amberscope.injection import AnalysisSpec
+from amberscope.rerun.local import LocalTrial, local_rerun_pipeline
+
+pipeline = local_rerun_pipeline(
+    "ejm31",
+    [LocalTrial(f"abfe/ejm31/t{n}_{leg}_abfe", n, leg) for n in (1, 2, 3) for leg in ("complex", "binder")],
+    out="rerun",
+    spec=AnalysisSpec.default() | AnalysisSpec.rem(),
+    max_cores=8,
+)
+pipeline.launch()
+```
+
+Outputs land in `rerun/ejm31/`, one folder per analysis node, named as a live run names them. The
+trial folders are read, never written. Three trials per leg of a 36-window ABFE, first and last
+windows of 100 frames each, take about five minutes on 8 cores.
+
+A spec with the replica-exchange diagnostics needs an exchange log in every trial folder, and is
+refused otherwise.
+
+### If you need to wire the flow yourself
 
 `ScopeRerunFlow` is the narrow, no-S3 layer: hand it `ScopeRerunSource` nodes and it wires the
 analysis subgraph below them through the *live* injector, so a rerun cannot drift from a live run.
