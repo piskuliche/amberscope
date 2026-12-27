@@ -76,7 +76,7 @@ The ligand-in-water leg has the ligand RMSD only: 1.3 to 2.1 Å.
 
 **Reading it.** In the coupled window the ligand keeps its shape (0.3 Å) and its place (under
 1 Å) in all three trials: a stable pose. In the decoupled window it sits about 3.4 Å from the
-reference pose, which is the room its restraint leaves it.
+reference pose; there it no longer interacts with the protein and only its restraint holds it.
 
 **What misleads.**
 
@@ -105,8 +105,8 @@ an atom within 5 Å of the ligand in the first analysed frame, taken whole.
 **Reading it.** Compare windows and trials residue by residue. A residue that is mobile only when
 the ligand is decoupled is one the ligand was holding.
 
-**What misleads.** RMSF is about the mean of the frames analysed, so it grows with the length of
-the trajectory and with the stride; compare only runs analysed the same way. With 100 frames a
+**What misleads.** RMSF is about the mean of the frames analysed, so it depends on the time span
+the frames cover and usually grows with it; compare only runs analysed the same way. With 100 frames a
 single excursion can dominate a residue's value.
 
 ## Contacts
