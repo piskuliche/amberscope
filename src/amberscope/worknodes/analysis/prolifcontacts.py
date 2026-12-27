@@ -52,6 +52,7 @@ from amberstudio.worknodes import BaseSingleWorkNode, worknodehelper
 from amberstudio.worknodes.analysis.common import labeled_output_path, validate_analysis_label
 
 from amberscope.analysis import read_table, write_manifest
+from amberscope.worknodes.analysis.bridges import split_image_frames
 from amberscope.artifacts.analysis import (
     ProLIFContactsCSVFile,
     ProLIFLigNetworkHTML,
@@ -62,6 +63,10 @@ __all__ = (
     "_load_prolif_contacts_dataframe",
     "_prolif_contacts_to_long_dataframe",
 )
+
+
+#: Frame count above which the node warns that the fingerprint will take a long time.
+MANY_FRAMES_WARNING = 2000
 
 
 def _load_prolif_contacts_dataframe(filepath: Path) -> pd.DataFrame:
@@ -109,6 +114,9 @@ def _prolif_contacts_to_long_dataframe(filepath: Path) -> pd.DataFrame:
     present = dataframe.astype(bool)
     long_df = present.stack(list(range(present.columns.nlevels))).reset_index()
     long_df.columns = ["frame", "ligand", "protein", "interaction", "atoms", "present"]
+    # ProLIF writes three header levels (ligand, protein, interaction).  The reader asks
+    # for a fourth, which pandas fills with a placeholder; that is not an atom list.
+    long_df["atoms"] = long_df["atoms"].where(~long_df["atoms"].astype(str).str.startswith("Unnamed:"), "")
     long_df["present"] = long_df["present"].astype(bool)
     return long_df
 
@@ -349,6 +357,24 @@ class ProteinLigandContacts(BaseSingleWorkNode):
             err_msg = f"Protein selection matched 0 atoms: {self.protein_selection}"
             self.node_logger.error(err_msg)
             raise ValueError(err_msg)
+
+        n_analysed = len(range(*slice(self.start, self.stop, self.step).indices(len(universe.trajectory))))
+        if n_analysed > MANY_FRAMES_WARNING:
+            self.node_logger.warning(
+                f"Contact fingerprint over {n_analysed} frames (step={self.step}); expect roughly 0.4 s per frame "
+                "for a protein of a few thousand atoms on 4 cores. Raise `step` (AnalysisSpec.contacts_step) "
+                "to shorten it."
+            )
+
+        # ProLIF reads the stored coordinates as they are, so a ligand the engine wrapped
+        # away from the protein would show no contacts.  Say so rather than report zeros.
+        split = split_image_frames(universe.trajectory[self.start : self.stop : self.step], ligand_atoms, protein_atoms)
+        if split:
+            self.node_logger.warning(
+                f"Ligand and protein are stored in different periodic images in {len(split)} analysed frame(s) "
+                f"(first: {split[0]}). Contacts in those frames are missed; re-image the trajectory around the "
+                "complex before analysing it."
+            )
 
         fingerprint = prolif.Fingerprint(self.interactions)
         fingerprint.run(

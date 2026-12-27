@@ -929,6 +929,9 @@ def _contacts_to_long(contacts: Optional[pd.DataFrame]) -> Optional[pd.DataFrame
     if long_df.shape[1] != 6:
         return None
     long_df.columns = pd.Index(["frame", "ligand", "protein", "interaction", "atoms", "present"])
+    # ProLIF writes three header levels (ligand, protein, interaction).  The reader asks
+    # for a fourth, which pandas fills with a placeholder; that is not an atom list.
+    long_df["atoms"] = long_df["atoms"].where(~long_df["atoms"].astype(str).str.startswith("Unnamed:"), "")
     long_df["present"] = long_df["present"].astype(bool)
     return long_df
 

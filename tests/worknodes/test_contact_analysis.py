@@ -324,9 +324,9 @@ class _FakeBridgeUniverse:
         return _DynamicGroup()
 
     def select_atoms(self, selection: str):
-        if selection == "protein and (resname ARG LYS) and not name H*":
+        if selection == bridges_analysis.PROTEIN_POSITIVE_SELECTION:
             return self._dynamic_group(self._protein_pos_atoms, self._protein_pos_positions)
-        if selection == "protein and (resname ASP GLU) and not name H*":
+        if selection == bridges_analysis.PROTEIN_NEGATIVE_SELECTION:
             return self._dynamic_group(self._protein_neg_atoms, self._protein_neg_positions)
         if selection == "resname LIG and name N*":
             return self._dynamic_group(self._ligand_pos_atoms, self._ligand_pos_positions)
@@ -722,6 +722,105 @@ def test_proteinligandwaterbridgeanalysis_writes_csv(tmp_path: Path, monkeypatch
     assert list(dataframe["water_resid"]) == [101]
 
 
+def _real_bridge_universe(*, ligand_charges: tuple[float, float], box, water_shift=(0.0, 0.0, 0.0)):
+    """A real one-frame MDAnalysis universe: Arg and Glu, a two-atom ligand, one water.
+
+    The ligand N sits 3 A from the Glu carboxylate *and* from the Glu backbone O; the
+    ligand O sits 3 A from the Arg guanidinium.  The water oxygen is 2 A from both
+    solutes before ``water_shift`` is added.
+    """
+    import MDAnalysis as mda
+
+    names = ["NH1", "CA", "OE1", "O", "N1", "O1", "O"]
+    resnames = ["ARG", "GLU", "LIG", "WAT"]
+    universe = mda.Universe.empty(7, n_residues=4, atom_resindex=[0, 0, 1, 1, 2, 2, 3], trajectory=True)
+    universe.add_TopologyAttr("names", names)
+    universe.add_TopologyAttr("resnames", resnames)
+    universe.add_TopologyAttr("resids", [1, 2, 3, 4])
+    universe.add_TopologyAttr("segids", ["SYSTEM"])
+    universe.add_TopologyAttr("charges", [1.0, 0.0, -1.0, 0.0, *ligand_charges, 0.0])
+    universe.atoms.positions = np.array(
+        [
+            [0.0, 0.0, 0.0],  # ARG NH1
+            [0.0, 9.0, 0.0],  # ARG CA
+            [12.0, 0.0, 0.0],  # GLU OE1
+            [9.0, 3.0, 0.0],  # GLU backbone O
+            [9.0, 0.0, 0.0],  # LIG N1
+            [3.0, 0.0, 0.0],  # LIG O1
+            [1.5, 1.3, 0.0],  # WAT O
+        ]
+    ) + np.array([[0.0, 0.0, 0.0]] * 6 + [list(water_shift)])
+    universe.dimensions = box
+    return universe
+
+
+_TRUNCATED_OCTAHEDRON = [40.0, 40.0, 40.0, 109.4712190, 109.4712190, 109.4712190]
+
+
+def _run_bridge_node_on(node, universe, tmp_path: Path, monkeypatch) -> pd.DataFrame:
+    top_path = tmp_path / "binder_demo.parm7"
+    traj_path = tmp_path / "binder_demo.nc"
+    top_path.write_text("parm\n", encoding="utf-8")
+    traj_path.write_text("traj\n", encoding="utf-8")
+    node.input_artifacts = ArtifactContainer(
+        "sys", [BinderLigandTopology(top_path), BinderLigandTrajectoryNC(traj_path)]
+    )
+    monkeypatch.setattr(bridges_analysis.mda, "Universe", lambda *args, **kwargs: universe)
+    result = node._run(cwd=tmp_path, sysname="sys")
+    return pd.read_csv(next(iter(result.values()))[0].filepath)
+
+
+@pytest.mark.parametrize("cells", [(0, 0, 0), (0, 0, 1), (1, -1, 2)])
+def test_water_bridge_is_found_through_the_periodic_box(tmp_path: Path, monkeypatch, cells) -> None:
+    """A wrapped water is stored lattice vectors away from the solute it touches."""
+    from MDAnalysis.lib.mdamath import triclinic_vectors
+
+    shift = np.array(cells) @ triclinic_vectors(np.array(_TRUNCATED_OCTAHEDRON, dtype=np.float32))
+    universe = _real_bridge_universe(ligand_charges=(0.0, 0.0), box=_TRUNCATED_OCTAHEDRON, water_shift=shift)
+    frame = _run_bridge_node_on(_make_water_bridge_node(tmp_path), universe, tmp_path, monkeypatch)
+    assert list(frame["water_resid"]) == [4]
+    assert frame["ligand_min_distance_angstrom"].iloc[0] == pytest.approx(1.985, abs=2e-3)
+    assert frame["protein_min_distance_angstrom"].iloc[0] == pytest.approx(1.985, abs=2e-3)
+
+
+def test_water_bridge_without_a_box_uses_plain_distances(tmp_path: Path, monkeypatch) -> None:
+    universe = _real_bridge_universe(ligand_charges=(0.0, 0.0), box=None, water_shift=(40.0, 0.0, 0.0))
+    frame = _run_bridge_node_on(_make_water_bridge_node(tmp_path), universe, tmp_path, monkeypatch)
+    assert frame.empty
+
+
+def test_salt_bridge_is_not_reported_for_a_neutral_ligand(tmp_path: Path, monkeypatch) -> None:
+    universe = _real_bridge_universe(ligand_charges=(-0.4, 0.4), box=_TRUNCATED_OCTAHEDRON)
+    frame = _run_bridge_node_on(_make_salt_bridge_node(tmp_path), universe, tmp_path, monkeypatch)
+    assert frame.empty
+
+
+def test_salt_bridge_role_follows_the_ligand_net_charge(tmp_path: Path, monkeypatch) -> None:
+    """A cation pairs with the carboxylate only: not with Arg, and not with a backbone O."""
+    universe = _real_bridge_universe(ligand_charges=(0.8, 0.2), box=_TRUNCATED_OCTAHEDRON)
+    frame = _run_bridge_node_on(_make_salt_bridge_node(tmp_path), universe, tmp_path, monkeypatch)
+    assert list(frame["protein_role"]) == ["protein_negative"]
+    assert list(frame["protein_name"]) == ["OE1"]
+
+
+def test_salt_bridge_charge_test_can_be_switched_off(tmp_path: Path, monkeypatch) -> None:
+    universe = _real_bridge_universe(ligand_charges=(-0.4, 0.4), box=_TRUNCATED_OCTAHEDRON)
+    node = _make_salt_bridge_node(tmp_path, ligand_charge_threshold=None)
+    frame = _run_bridge_node_on(node, universe, tmp_path, monkeypatch)
+    assert sorted(zip(frame["protein_name"], frame["ligand_name"], strict=True)) == [("NH1", "O1"), ("OE1", "N1")]
+
+
+def test_salt_bridge_is_found_through_the_periodic_box(tmp_path: Path, monkeypatch) -> None:
+    from MDAnalysis.lib.mdamath import triclinic_vectors
+
+    universe = _real_bridge_universe(ligand_charges=(0.8, 0.2), box=_TRUNCATED_OCTAHEDRON)
+    ligand = universe.select_atoms("resname LIG")
+    ligand.positions = ligand.positions + triclinic_vectors(np.array(_TRUNCATED_OCTAHEDRON, dtype=np.float32))[1]
+    frame = _run_bridge_node_on(_make_salt_bridge_node(tmp_path), universe, tmp_path, monkeypatch)
+    assert list(frame["protein_name"]) == ["OE1"]
+    assert frame["distance_angstrom"].iloc[0] == pytest.approx(3.0, abs=2e-3)
+
+
 def test_contact_frequency_summary_writes_ranked_csv(tmp_path: Path) -> None:
     in_csv = tmp_path / "prolif-contacts.csv"
     _write_prolif_contacts_csv(in_csv)
@@ -741,6 +840,28 @@ def test_contact_frequency_summary_writes_ranked_csv(tmp_path: Path) -> None:
     out_csvs = result.get_as_list("ContactFrequencySummaryCSVFile")
     assert len(out_csvs) == 1
     assert out_csvs[0].filepath == out_csv
+
+
+def test_contact_frequency_summary_leaves_atoms_blank_for_a_three_level_prolif_table(tmp_path: Path) -> None:
+    """ProLIF's own table has no atoms level; the reader's placeholder must not pass for one."""
+    in_csv = tmp_path / "prolif-contacts.csv"
+    dataframe = pd.DataFrame(
+        {
+            ("LIG1.0", "VAL93.0", "HBAcceptor"): [True, True, False],
+            ("LIG1.0", "ARG13.0", "VdWContact"): [True, False, False],
+        },
+        index=pd.Index([0, 1, 2], name="Frame"),
+    )
+    dataframe.columns = pd.MultiIndex.from_tuples(dataframe.columns, names=["ligand", "protein", "interaction"])
+    dataframe.to_csv(in_csv)
+
+    node = _make_contact_summary_node(tmp_path, min_occupancy=0.0)
+    node.input_artifacts = ArtifactContainer("sys", [ProLIFContactsCSVFile(in_csv)])
+    node._run(cwd=tmp_path, sysname="sys")
+
+    summary = pd.read_csv(node.work_dir / "contact-frequency-summary.csv")
+    assert summary["atoms"].isna().all()
+    assert dict(zip(summary["protein"], summary["n_frames"], strict=True)) == {"VAL93.0": 2, "ARG13.0": 1}
 
 
 def test_contact_frequency_summary_writes_block_summary_csv(tmp_path: Path) -> None:

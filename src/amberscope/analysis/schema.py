@@ -823,6 +823,7 @@ SCHEMAS: dict[type, AnalysisSchema] = {
         metrics=(Metric(column="round_trips_count", name="round_trips", label="Round trips", unit="count"),),
         columns=(
             Column("window", unit="", label="Starting window", role=ROLE_IDENTIFIER),
+            Column("traversals_count", unit="count", label="End-to-end traversals", role=ROLE_DETAIL),
             Column("round_trips_count", unit="count", label="Round trips", role=ROLE_METRIC),
         ),
     ),
@@ -848,6 +849,7 @@ SCHEMAS: dict[type, AnalysisSchema] = {
             Column("block_index", unit="", label="Block", role=ROLE_IDENTIFIER),
             Column("window", unit="", label="Window", role=ROLE_IDENTIFIER),
             Column("f_up_fraction", unit="fraction", label="Up-moving fraction", role=ROLE_METRIC),
+            Column("traversals_count", unit="count", label="End-to-end traversals", role=ROLE_DETAIL),
             Column("round_trips_count", unit="count", label="Round trips", role=ROLE_DETAIL),
         ),
     ),

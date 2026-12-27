@@ -161,7 +161,22 @@ salt_node = ProteinLigandSaltBridgeAnalysis(wnid="salt_bridges")
 water_node = ProteinLigandWaterBridgeAnalysis(wnid="water_bridges")
 ```
 
-Analyze salt and water bridge interactions between protein and ligand.
+Analyze salt and water bridge interactions between protein and ligand. Both nodes measure
+minimum-image distances whenever the trajectory carries a periodic box, so a wrapped water or ion is
+found next to the solute it touches.
+
+- **Salt bridge:** a charged protein side-chain atom (Arg `NE`/`NH1`/`NH2`, Lys `NZ`, `HIP`
+  `ND1`/`NE2`; Asp `OD1`/`OD2`, Glu `OE1`/`OE2`) within 4.0 Å of a ligand atom of the opposite role.
+  The ligand's net charge picks the role: at least `+ligand_charge_threshold` (0.5 e) searches the
+  ligand's N atoms against the anionic side chains, at most `-ligand_charge_threshold` searches its
+  O and S atoms against the cationic ones. A neutral ligand, and a zwitterion, gives an empty table;
+  pass `ligand_charge_threshold=None` with selections naming the charged groups to search anyway.
+- **Water bridge:** a water oxygen within 3.5 Å of any ligand atom and within 3.5 Å of any protein
+  atom in the same frame.
+
+`ProteinLigandContacts` reads the stored coordinates as they are. It logs a warning, counting the
+frames, when the ligand and the protein are stored in different periodic images
+(`amberscope.worknodes.analysis.bridges.split_image_frames`).
 
 **Input artifacts:** `BaseTopologyFile`, `BaseTrajectoryFile`
 
@@ -252,6 +267,11 @@ node = Watpocket(
 
 Analyzes water penetration into protein pockets using the `watpocket` library.
 
+`watpocket` (checked with 0.1.7) does not apply periodic images: on a wrapped trajectory (`iwrap=1`)
+a pocket water stored in another image is not counted, so `water_count` is typically an undercount,
+and a protein split across the cell can make it wrong in either direction. Re-image the trajectory
+around the protein first when the count matters.
+
 **Input artifacts (one of):**
 - Structure mode: `BaseStructureFile` (e.g., PDB)
 - Trajectory mode: `BaseTopologyFile` + `BaseTrajectoryFile`
@@ -311,8 +331,8 @@ one-predecessor invariant holds.
 | `ScopeREMOccupancy` | `ScopeREMOccupancyCSV` | occupancy profile per starting window |
 | `ScopeREMExchangeAcceptance` † | `ScopeREMExchangeAcceptanceCSV` | `P(accept \| walker, window)` and its attempt counts |
 | `ScopeREMExchangeFlux` | `ScopeREMExchangeFluxCSV` | per-window rate constants, per-boundary flux |
-| `ScopeREMReplicaFlow` | `ScopeREMReplicaFlowCSV` | Trebst–Troyer `f(lambda)` and suggested window density |
-| `ScopeREMRoundTrips` | `ScopeREMRoundTripCSV`, `ScopeREMTraversalTimeCSV` | round trips per window; pooled traversal durations |
+| `ScopeREMReplicaFlow` | `ScopeREMReplicaFlowCSV` | Trebst–Troyer `f(lambda)` and suggested window density (blank where `f` does not fall) |
+| `ScopeREMRoundTrips` | `ScopeREMRoundTripCSV`, `ScopeREMTraversalTimeCSV` | one-way traversals and round trips (two traversals by one walker) per starting window; pooled traversal durations |
 | `ScopeREMConvergence` | `ScopeREMConvergenceCSV` | replica flow per block, as a stationarity check |
 | `ScopeREMWalkerDrift` | `ScopeREMWalkerDriftCSV` | per-`(walker, window)` net drift `k_up - k_down` |
 

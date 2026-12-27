@@ -10,7 +10,7 @@ publishes to a private registry that cannot resolve a VCS pin.
 upstream changes, diff it against this module by hand and update the commit named
 above.
 
-Two deliberate divergences from upstream, both noted at their call sites:
+Four deliberate divergences from upstream, all noted at their call sites:
 
 1. :func:`read_log_text` decompresses ``.tar.zst`` with :mod:`zstandard` rather than
    shelling out to ``tar --use-compress-program=unzstd``.  amberscope already hard-imports
@@ -19,6 +19,11 @@ Two deliberate divergences from upstream, both noted at their call sites:
 2. :func:`exchange_flux` takes a ``warn`` callback instead of calling :func:`print`, so a
    work node can route its consistency check to ``node.log``.  The core keeps no logging
    dependency of its own.
+3. :func:`roundtrip_count` counts there-and-back round trips.  Upstream's function of that
+   name counts one-way end-to-end traversals, which is :func:`traversal_count` here.
+4. :func:`replica_flow` leaves ``diffusivity`` and ``optimal_density`` undefined (``nan``)
+   at a boundary where the up-moving fraction does not fall, instead of clipping the
+   drop to a tiny positive number and normalizing by the resulting outlier.
 
 Everything here is a pure function of its inputs -- no filesystem writes, no logging, no
 work node imports -- which is what keeps it unit-testable on synthetic logs.
@@ -75,6 +80,8 @@ __all__ = (
     "msd",
     "roundtrip_count",
     "roundtrips_by_window",
+    "traversal_count",
+    "traversals_by_window",
     "roundtrip_event_times",
     "traversal_times",
     "cumulative_round_trips",
@@ -156,9 +163,11 @@ class ReplicaFlow:
     f_drop: np.ndarray  #: ``f_up[i] - f_up[i+1]`` per boundary
     up_current: np.ndarray  #: net up-labeled current per boundary, per unit time
     mean_current: float  #: :attr:`up_current` averaged over boundaries
-    diffusivity: np.ndarray  #: relative ``D ~ 1/f_drop`` per boundary (mean 1)
-    optimal_density: np.ndarray  #: suggested relative window density (mean 1)
-    round_trips: int  #: completed end-to-end round trips, summed over walkers
+    diffusivity: np.ndarray  #: relative ``D ~ 1/f_drop`` per boundary (mean 1; ``nan`` where ``f_drop <= 0``)
+    optimal_density: np.ndarray  #: suggested relative window density (mean 1; ``nan`` where ``f_drop <= 0``)
+    traversals: int  #: one-way end-to-end traversals, summed over walkers
+    traversal_rate: float  #: traversals per unit time
+    round_trips: int  #: there-and-back round trips, summed over walkers
     round_trip_rate: float  #: round trips per unit time
     total_time: float  #: ``n_steps * exchange_interval``
     exchange_interval: float  #: time between exchange attempts
@@ -413,8 +422,12 @@ def msd(traj: np.ndarray) -> np.ndarray:
     return (disp.T) ** 2
 
 
-def roundtrip_count(pos: np.ndarray, total_windows: int) -> int:
-    """Count end-to-end round trips (window 1 <-> last window) for one walker."""
+def traversal_count(pos: np.ndarray, total_windows: int) -> int:
+    """Count one-way end-to-end traversals (window 1 to the last window, or back) for one walker.
+
+    A traversal is complete when the walker touches one end of the ladder having last
+    touched the other.  A walker that has only ever touched one end has made none.
+    """
     state = "mid"
     count = 0
     for p in pos:
@@ -429,17 +442,30 @@ def roundtrip_count(pos: np.ndarray, total_windows: int) -> int:
     return count
 
 
+def roundtrip_count(pos: np.ndarray, total_windows: int) -> int:
+    """Count there-and-back round trips for one walker: two traversals make one.
+
+    Upstream REMAnalysis gives this name to the traversal count; see :func:`traversal_count`.
+    """
+    return traversal_count(pos, total_windows) // 2
+
+
+def traversals_by_window(traj: np.ndarray) -> np.ndarray:
+    """One-way traversal count for each starting window."""
+    nw = n_windows(traj)
+    return np.array([traversal_count(traj[:, w], nw) for w in range(nw)])
+
+
 def roundtrips_by_window(traj: np.ndarray) -> np.ndarray:
     """Round-trip count for each starting window."""
-    nw = n_windows(traj)
-    return np.array([roundtrip_count(traj[:, w], nw) for w in range(nw)])
+    return traversals_by_window(traj) // 2
 
 
 def roundtrip_event_times(pos: np.ndarray, total_windows: int) -> list[int]:
     """Times at which a walker completes an endpoint-to-endpoint traversal.
 
-    Each returned time marks reaching one endpoint after last leaving the other (the events
-    counted by :func:`roundtrip_count`).  Gaps between consecutive events are traversal
+    Each returned time marks reaching one endpoint after last touching the other (the events
+    counted by :func:`traversal_count`).  Gaps between consecutive events are traversal
     times; a full round trip spans two of them.
     """
     state = "mid"
@@ -457,7 +483,13 @@ def roundtrip_event_times(pos: np.ndarray, total_windows: int) -> list[int]:
 
 
 def traversal_times(traj: np.ndarray) -> np.ndarray:
-    """Endpoint-to-endpoint traversal durations pooled over all walkers."""
+    """Endpoint-to-endpoint traversal durations pooled over all walkers.
+
+    A duration runs from the arrival at one end to the arrival at the other, so it includes
+    the time the walker lingered near the end it started from.  A walker's first traversal
+    has no earlier arrival to count from and contributes no duration, so there are fewer
+    durations than traversals: one fewer for each walker that completed any.
+    """
     nw = n_windows(traj)
     durations: list[int] = []
     for k in range(nw):
@@ -469,7 +501,7 @@ def traversal_times(traj: np.ndarray) -> np.ndarray:
 def cumulative_round_trips(traj: np.ndarray) -> np.ndarray:
     """Sorted traversal-completion times pooled over walkers.
 
-    The cumulative round-trip count over time is ``arange(1, len + 1)`` against these times;
+    The cumulative traversal count over time is ``arange(1, len + 1)`` against these times;
     a roughly constant slope indicates steady-state flow.
     """
     nw = n_windows(traj)
@@ -706,14 +738,22 @@ def replica_flow(traj: np.ndarray, exchange_interval: float = 1.0) -> ReplicaFlo
     up_current = (up_counts[:-1] - down_counts[1:]) / total_time
     mean_current = float(np.mean(up_current))
 
-    # Uniform occupancy -> D ~ 1/f_drop, optimal density ~ sqrt(f_drop).
-    pos_drop = np.clip(f_drop, 1e-9, None)
-    diffusivity = 1.0 / pos_drop
-    diffusivity /= np.mean(diffusivity)
-    optimal_density = np.sqrt(pos_drop)
-    optimal_density /= np.mean(optimal_density)
+    # Uniform occupancy -> D ~ 1/f_drop, optimal density ~ sqrt(f_drop).  Both are only
+    # defined where the up-moving fraction actually falls.  A flat or rising step is
+    # sampling noise in a poorly mixed ladder; it is left undefined and kept out of the
+    # normalization, where upstream's clip to 1e-9 let one such boundary set the scale
+    # of every other value.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        pos_drop = np.where(f_drop > 0, f_drop, np.nan)
+        diffusivity = 1.0 / pos_drop
+        optimal_density = np.sqrt(pos_drop)
+    if np.isfinite(pos_drop).any():
+        diffusivity = diffusivity / np.nanmean(diffusivity)
+        optimal_density = optimal_density / np.nanmean(optimal_density)
 
-    round_trips = int(sum(roundtrip_count(traj[:, k], nw) for k in range(nw)))
+    traversals_per_walker = np.array([traversal_count(traj[:, k], nw) for k in range(nw)])
+    traversals = int(traversals_per_walker.sum())
+    round_trips = int((traversals_per_walker // 2).sum())
 
     return ReplicaFlow(
         f_up=f_up,
@@ -726,6 +766,8 @@ def replica_flow(traj: np.ndarray, exchange_interval: float = 1.0) -> ReplicaFlo
         mean_current=mean_current,
         diffusivity=diffusivity,
         optimal_density=optimal_density,
+        traversals=traversals,
+        traversal_rate=traversals / total_time,
         round_trips=round_trips,
         round_trip_rate=round_trips / total_time,
         total_time=total_time,
