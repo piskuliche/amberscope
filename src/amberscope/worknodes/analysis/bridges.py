@@ -50,9 +50,66 @@ from amberscope.artifacts.analysis import (
 )
 
 __all__ = (
+    "PROTEIN_NEGATIVE_SELECTION",
+    "PROTEIN_POSITIVE_SELECTION",
     "ProteinLigandSaltBridgeAnalysis",
     "ProteinLigandWaterBridgeAnalysis",
+    "split_image_frames",
 )
+
+
+#: Default cationic protein atoms: the charged side-chain nitrogens.  ``HIP`` is Amber's
+#: doubly protonated histidine; ``HID`` / ``HIE`` / ``LYN`` are neutral and stay out.
+PROTEIN_POSITIVE_SELECTION = (
+    "protein and ((resname ARG and name NE NH1 NH2) or (resname LYS and name NZ) or (resname HIP and name ND1 NE2))"
+)
+
+#: Default anionic protein atoms: the carboxylate oxygens.  ``ASH`` / ``GLH`` are neutral
+#: and stay out.
+PROTEIN_NEGATIVE_SELECTION = "protein and ((resname ASP and name OD1 OD2) or (resname GLU and name OE1 OE2))"
+
+
+def _frame_box(ts: Any) -> Optional[np.ndarray]:
+    """Periodic box of one frame, or ``None`` when the frame carries no usable box.
+
+    Passing the box to :func:`~MDAnalysis.lib.distances.distance_array` makes every
+    distance a minimum-image one, which is what a wrapped trajectory needs: the engine
+    images each water into the primary cell, so the waters nearest the solute are
+    usually stored a lattice vector away from it.
+    """
+    box = getattr(ts, "dimensions", None)
+    if box is None:
+        return None
+    box = np.asarray(box, dtype=float)
+    return box if box.shape == (6,) and bool(np.all(box[:3] > 0)) else None
+
+
+def split_image_frames(frames: Any, ligand_atoms: Any, protein_atoms: Any) -> list[int]:
+    """Frames in which the ligand and the protein are stored in different periodic images.
+
+    An analysis that reads raw coordinates -- a contact fingerprint, a fitted RMSD --
+    is only right while the two are stored next to each other.  A frame counts as
+    split when their closest approach is shorter through the box than without it.
+    Frames without a box are never split.
+    """
+    split: list[int] = []
+    for ts in frames:
+        box = _frame_box(ts)
+        if box is None:
+            continue
+        direct = distance_array(ligand_atoms.positions, protein_atoms.positions).min()
+        imaged = distance_array(ligand_atoms.positions, protein_atoms.positions, box=box).min()
+        if direct - imaged > 1e-3:
+            split.append(int(ts.frame))
+    return split
+
+
+def _net_charge(group: Any) -> Optional[float]:
+    """Net charge of the residues a selection touches, or ``None`` without topology charges."""
+    try:
+        return float(np.sum(group.residues.atoms.charges))
+    except (AttributeError, ValueError):
+        return None
 
 
 class _EmptyAtomGroup:
@@ -73,24 +130,37 @@ class _EmptyAtomGroup:
 class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
     """Record oppositely charged protein-ligand atom pairs within a cutoff.
 
-    A salt bridge here is purely geometric: any atom from the protein's positive
-    selection within ``distance_cutoff`` of an atom from the ligand's negative
-    selection, or vice versa.  No protonation-state inference and no angular
-    criterion -- the charge assignment is entirely what the four selection strings
-    say it is.
+    A salt bridge here is geometric: any atom from the protein's positive selection
+    within ``distance_cutoff`` of an atom from the ligand's negative selection, or
+    vice versa.  Distances are minimum-image ones whenever the trajectory carries a
+    box.  There is no angular criterion.
+
+    Which atoms are charged comes from two places.  On the protein, the default
+    selections name the charged side-chain atoms (Arg, Lys and Amber's ``HIP``
+    nitrogens; Asp and Glu carboxylate oxygens); backbone atoms and chain termini are
+    not included.  On the ligand, the selections name candidate atoms and the ligand's
+    net charge decides which role is searched: a ligand whose net charge is at least
+    ``+ligand_charge_threshold`` is searched as a cation, one at most
+    ``-ligand_charge_threshold`` as an anion, and one in between (a neutral ligand,
+    and also a zwitterion) is not searched at all, which gives an empty table.
 
     Parameters
     ----------
     wnid : str
         Work node id.
-    protein_positive_selection : str, default ``"protein and (resname ARG LYS) and not name H*"``
-        **MDAnalysis** selection for cationic protein heavy atoms.
-    protein_negative_selection : str, default ``"protein and (resname ASP GLU) and not name H*"``
-        **MDAnalysis** selection for anionic protein heavy atoms.
+    protein_positive_selection : str, default :data:`PROTEIN_POSITIVE_SELECTION`
+        **MDAnalysis** selection for cationic protein atoms.
+    protein_negative_selection : str, default :data:`PROTEIN_NEGATIVE_SELECTION`
+        **MDAnalysis** selection for anionic protein atoms.
     ligand_positive_selection : str, optional, default ``"resname LIG and name N*"``
-        Cationic ligand atoms.  ``None`` skips the (ligand+, protein-) direction.
+        Candidate cationic ligand atoms.  ``None`` skips the (ligand+, protein-) direction.
     ligand_negative_selection : str, optional, default ``"resname LIG and (name O* or name S*)"``
-        Anionic ligand atoms.  ``None`` skips the (ligand-, protein+) direction.
+        Candidate anionic ligand atoms.  ``None`` skips the (ligand-, protein+) direction.
+    ligand_charge_threshold : float, optional, default ``0.5``
+        Net ligand charge, in units of e, beyond which the ligand counts as an ion.
+        ``None`` turns the test off, so both ligand selections are searched whatever
+        the ligand's charge; use it for a zwitterion, with selections that name the
+        charged groups.  The test is also skipped when the topology has no charges.
     distance_cutoff : float, default ``4.0``
         Heavy-atom distance cutoff, in angstrom.  Must be ``> 0``.
     start, stop : int, optional
@@ -132,10 +202,11 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
         self,
         wnid: str,
         *args,
-        protein_positive_selection: str = "protein and (resname ARG LYS) and not name H*",
-        protein_negative_selection: str = "protein and (resname ASP GLU) and not name H*",
+        protein_positive_selection: str = PROTEIN_POSITIVE_SELECTION,
+        protein_negative_selection: str = PROTEIN_NEGATIVE_SELECTION,
         ligand_positive_selection: Optional[str] = "resname LIG and name N*",
         ligand_negative_selection: Optional[str] = "resname LIG and (name O* or name S*)",
+        ligand_charge_threshold: Optional[float] = 0.5,
         distance_cutoff: float = 4.0,
         start: Optional[int] = None,
         stop: Optional[int] = None,
@@ -157,6 +228,7 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
         self.protein_negative_selection = protein_negative_selection
         self.ligand_positive_selection = ligand_positive_selection
         self.ligand_negative_selection = ligand_negative_selection
+        self.ligand_charge_threshold = ligand_charge_threshold
         self.distance_cutoff = distance_cutoff
         self.start = start
         self.stop = stop
@@ -195,6 +267,26 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
             self.node_logger.error(err_msg)
             raise ValueError(err_msg)
 
+        if self.ligand_charge_threshold is not None:
+            net_charge = next(
+                (
+                    charge
+                    for charge in (_net_charge(g) for g in (ligand_pos, ligand_neg) if len(g))
+                    if charge is not None
+                ),
+                None,
+            )
+            if net_charge is not None:
+                if net_charge < self.ligand_charge_threshold:
+                    ligand_pos = _EmptyAtomGroup()
+                if net_charge > -self.ligand_charge_threshold:
+                    ligand_neg = _EmptyAtomGroup()
+                if len(ligand_pos) == 0 and len(ligand_neg) == 0:
+                    self.node_logger.info(
+                        f"Ligand net charge is {net_charge:+.2f} e, within {self.ligand_charge_threshold} e of zero: "
+                        "no salt bridges searched. Set ligand_charge_threshold=None to search anyway."
+                    )
+
         rows: list[list[Any]] = []
         pair_specs = [
             ("protein_positive", protein_pos, "ligand_negative", ligand_neg),
@@ -204,7 +296,7 @@ class ProteinLigandSaltBridgeAnalysis(BaseSingleWorkNode):
             for protein_role, protein_group, ligand_role, ligand_group in pair_specs:
                 if len(protein_group) == 0 or len(ligand_group) == 0:
                     continue
-                distances = distance_array(protein_group.positions, ligand_group.positions)
+                distances = distance_array(protein_group.positions, ligand_group.positions, box=_frame_box(ts))
                 protein_indices, ligand_indices = np.where(distances <= self.distance_cutoff)
                 for protein_idx, ligand_idx in zip(protein_indices, ligand_indices, strict=False):
                     protein_atom = protein_group.atoms[int(protein_idx)]
@@ -290,7 +382,9 @@ class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
 
     A water bridge is one water oxygen that is simultaneously within
     ``ligand_distance_cutoff`` of the ligand and within ``protein_distance_cutoff``
-    of the protein, in the same frame.  This is the indirect complement to
+    of the protein, in the same frame.  Distances are minimum-image ones whenever the
+    trajectory carries a box, so a water the engine wrapped to the far side of the cell
+    is still found next to the solute.  This is the indirect complement to
     :class:`ProteinLigandSaltBridgeAnalysis`: a persistent bridging water is a
     binding-site feature that a direct-contact analysis cannot see at all, and one
     that a desolvation-blind scoring function routinely misses.
@@ -409,12 +503,17 @@ class ProteinLigandWaterBridgeAnalysis(BaseSingleWorkNode):
 
         rows: list[list[Any]] = []
         for ts in universe.trajectory[self.start : self.stop : self.step]:
-            ligand_distances = distance_array(water_atoms.positions, ligand_atoms.positions)
-            protein_distances = distance_array(water_atoms.positions, protein_atoms.positions)
-            for water_idx, water_atom in enumerate(water_atoms.atoms):
-                ligand_min = float(np.min(ligand_distances[water_idx]))
-                protein_min = float(np.min(protein_distances[water_idx]))
-                if ligand_min <= self.ligand_distance_cutoff and protein_min <= self.protein_distance_cutoff:
+            box = _frame_box(ts)
+            water_positions = water_atoms.positions
+            ligand_mins = distance_array(water_positions, ligand_atoms.positions, box=box).min(axis=1)
+            # Only waters already next to the ligand need their protein distance.
+            for water_idx in np.flatnonzero(ligand_mins <= self.ligand_distance_cutoff):
+                water_atom = water_atoms.atoms[int(water_idx)]
+                ligand_min = float(ligand_mins[water_idx])
+                protein_min = float(
+                    distance_array(water_positions[[water_idx]], protein_atoms.positions, box=box).min()
+                )
+                if protein_min <= self.protein_distance_cutoff:
                     rows.append(
                         [
                             int(ts.frame),
