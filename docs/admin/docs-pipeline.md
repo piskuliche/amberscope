@@ -33,7 +33,7 @@ requests build only.
 The tag-registration payload is emitted immediately after the S3 sync step, before the CloudFront
 invalidation. The workflow now follows the shared DocHub example more closely: it computes
 `VERSION="${{ github.ref_name }}"`, derives `VERSION_ID="${VERSION#*-}"`, and posts guides in the
-order `user`, `dev`, `admin`. amberscope tags are bare versions like `0.2.0`, so the `${VERSION#*-}`
+order `user`, `dev`, `admin`. amberscope tags are `v` plus the version, like `v0.2.0`, so the `${VERSION#*-}`
 expansion is currently a no-op here but keeps the payload template aligned with repositories whose
 tags include a project prefix.
 
