@@ -31,6 +31,24 @@ Or for a non-development install:
 pip install .
 ```
 
+## Releasing to PyPI
+
+`.github/workflows/publish-pypi.yml` publishes a release when a version tag (`v0.2.0`,
+`v0.2.0rc1`) reaches the `piskuliche/amberscope` mirror, which `mirror-to-remotes.yml` pushes it to
+when the tag is pushed to ATTMOS/amberscope. The job runs only in the mirror, and the tagged commit
+must be on `main`. The job builds the
+source archive and the wheel, checks that their names match the tag and that the wheel holds the
+package, and uploads them through PyPI trusted publishing from the `pypi` GitHub environment; no
+token is stored. The source archive carries `src/amberscope`, `pyproject.toml`, `README.rst` and
+`LICENSE.txt` only. The same tag also runs the GitLab registry job and the docs release.
+
+Two things are set up once, outside this repository: a trusted publisher for the `amberscope`
+project on PyPI that names the mirror, the workflow file and the `pypi` environment; and the `pypi`
+environment in the mirror. That environment accepts deployments from version tags only. It has no
+required reviewer (the mirror's plan does not offer one for a private repository), so a version tag
+that reaches the mirror publishes without a further approval step. A version cannot be uploaded to
+PyPI twice.
+
 amberscope is also available in the GitLab mirror (`gitlab.com/RutgersLBSR/amberscope`) for anyone who prefers to install from there, though the GitHub repository is the primary source.
 
 ## Required runtime dependencies
